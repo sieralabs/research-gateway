@@ -2977,13 +2977,13 @@ mod tests {
     use crate::core::{Deps, FetchFlight};
     use crate::metrics::Metrics;
     use crate::store::Store;
-    use crate::upstream::{FirecrawlClient, KeenableClient};
+    use crate::upstream::{FirecrawlClient, SearchProviderClient};
 
     /// Same shape as core::tests::TestHarness: unconfigured providers +
     /// a temp DB, so NOTHING here touches the network (the fetch used by
     /// scope_snapshot serves from the cache).
     struct TestHarness {
-        keenable: KeenableClient,
+        search: SearchProviderClient,
         firecrawl: FirecrawlClient,
         store: Store,
         limits: crate::auth::UpstreamLimits,
@@ -2997,7 +2997,7 @@ mod tests {
                 std::env::temp_dir().join(format!("rgw-triage-{}-{}.db", tag, std::process::id()));
             let _ = std::fs::remove_file(&path);
             TestHarness {
-                keenable: KeenableClient::new(String::new()),
+                search: SearchProviderClient::new(String::new(), String::new(), String::new()),
                 firecrawl: FirecrawlClient::new(Vec::new()),
                 store: Store::open(path.to_str().unwrap()).unwrap(),
                 limits: crate::auth::UpstreamLimits::new(),
@@ -3008,7 +3008,7 @@ mod tests {
 
         fn deps(&self) -> Deps<'_> {
             Deps {
-                keenable: &self.keenable,
+                search: &self.search,
                 firecrawl: &self.firecrawl,
                 store: &self.store,
                 limits: &self.limits,
@@ -3081,7 +3081,15 @@ mod tests {
         let h = TestHarness::new("scope");
         let url = "https://hackerone.com/example";
         let hash = Store::url_hash(url);
-        h.store.cache_put(&hash, url, None, Some("Example Program"), "# Example Program\n\n## Scope\n- *.example.com\n\n## Out of Scope\n- blog.example.com", "keenable-public", false);
+        h.store.cache_put(
+            &hash,
+            url,
+            None,
+            Some("Example Program"),
+            "# Example Program\n\n## Scope\n- *.example.com\n\n## Out of Scope\n- blog.example.com",
+            "search-public",
+            false,
+        );
 
         let req = ScopeCreateRequest {
             program_name: "Example".into(),
@@ -3158,7 +3166,7 @@ mod tests {
             None,
             Some("Doctolib Public Bug Bounty"),
             "# Doctolib policy\n\n## Rules\n- ...",
-            "keenable-public",
+            "search-public",
             true,
         );
 
@@ -3263,7 +3271,7 @@ mod tests {
             None,
             None,
             "# Acme policy v1",
-            "keenable-public",
+            "search-public",
             false,
         );
         let deps = h.deps();
@@ -3290,7 +3298,7 @@ mod tests {
             None,
             None,
             "# Acme policy v2 (revised rules)",
-            "keenable-public",
+            "search-public",
             false,
         );
         let deps = h.deps();
@@ -3320,7 +3328,7 @@ mod tests {
             None,
             None,
             "# Acme policy v3 (rules rewritten)",
-            "keenable-public",
+            "search-public",
             false,
         );
         let deps = h.deps();
@@ -3351,7 +3359,7 @@ mod tests {
             None,
             None,
             "# Policy\n\nScope tergantung konteks.",
-            "keenable-public",
+            "search-public",
             false,
         );
         let mut req = policy_req("acme", url);
@@ -3378,7 +3386,7 @@ mod tests {
             None,
             None,
             "# GitHub Bug Bounty Program Legal Safe Harbor\n\n...full text...",
-            "keenable-public",
+            "search-public",
             false,
         );
         let mut req = policy_req("github-bug-bounty", url);
@@ -3447,7 +3455,7 @@ mod tests {
             None,
             None,
             "# P",
-            "keenable-public",
+            "search-public",
             true,
         );
         let deps = h.deps();
@@ -3515,7 +3523,7 @@ mod tests {
             None,
             None,
             "# Acme policy",
-            "keenable-public",
+            "search-public",
             false,
         );
         let rule =
@@ -3562,7 +3570,7 @@ mod tests {
             None,
             None,
             "# Truncated policy",
-            "keenable-public",
+            "search-public",
             true,
         );
         let deps = h.deps();
@@ -3620,7 +3628,7 @@ mod tests {
             None,
             None,
             "# Trunc",
-            "keenable-public",
+            "search-public",
             true,
         );
         let deps = h.deps();

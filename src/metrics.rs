@@ -41,7 +41,7 @@ struct RouteCounters {
     fallback_fired: u64,
     /// reason -> count (unconfigured, disallowed_url, ...).
     fallback_skipped: HashMap<String, u64>,
-    /// provider -> count (keenable-public, keenable-keyed, firecrawl,
+    /// provider -> count (search-public, search-keyed, firecrawl,
     /// cache).
     providers: HashMap<String, u64>,
 }
@@ -193,7 +193,7 @@ impl Metrics {
     }
 
     /// The Firecrawl fallback scrape actually fired; `reason` says why
-    /// (keenable_inadequate | keenable_failed).
+    /// (search_inadequate | search_failed).
     pub fn record_fallback_fired(&self, route: &str, reason: &str) {
         self.with_route(route, |c| c.fallback_fired += 1);
         // Reason detail goes to the structured log; the counter is the
@@ -323,10 +323,10 @@ mod tests {
         m.record_cache(ROUTE_FETCH, false);
         m.record_upstream_429(ROUTE_FETCH);
         m.record_upstream_402(ROUTE_FETCH);
-        m.record_fallback_fired(ROUTE_FETCH, "keenable_inadequate");
+        m.record_fallback_fired(ROUTE_FETCH, "search_inadequate");
         m.record_fallback_skipped(ROUTE_FETCH, "unconfigured");
         m.record_fallback_skipped(ROUTE_FETCH, "unconfigured");
-        m.record_provider(ROUTE_SEARCH, "keenable-public");
+        m.record_provider(ROUTE_SEARCH, "search-public");
         m.record_agent_request("fable", ROUTE_SEARCH);
         m.record_agent_request("fable", ROUTE_FETCH);
         m.record_agent_request("fable", ROUTE_FETCH);
@@ -339,7 +339,7 @@ mod tests {
         assert_eq!(today["routes"][ROUTE_SEARCH]["requests"], json!(2));
         assert_eq!(today["routes"][ROUTE_SEARCH]["agent_429"], json!(1));
         assert_eq!(
-            today["routes"][ROUTE_SEARCH]["providers"]["keenable-public"],
+            today["routes"][ROUTE_SEARCH]["providers"]["search-public"],
             json!(1)
         );
         assert_eq!(today["routes"][ROUTE_FETCH]["cache_hits"], json!(1));

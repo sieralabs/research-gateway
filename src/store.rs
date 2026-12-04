@@ -36,8 +36,8 @@ pub struct CachedFetch {
     pub final_url: Option<String>,
     pub title: Option<String>,
     pub markdown: String,
-    /// Original upstream provider of the cached entry (keenable-public,
-    /// keenable-keyed, firecrawl) — used as the evidence source on cache
+    /// Original upstream provider of the cached entry (search-public,
+    /// search-keyed, firecrawl) — used as the evidence source on cache
     /// hits, where the fetch outcome's provider is just "cache".
     pub provider: String,
     /// The ORIGINAL upstream fetch time of this entry — the moment the
@@ -660,7 +660,7 @@ impl Store {
         let _ = conn.execute(
             "INSERT INTO fetch_cache
                  (url_hash, url, title, markdown, provider, fetched_at, truncated)
-             VALUES (?1, ?2, NULL, ?3, 'keenable-public', ?4, NULL)
+             VALUES (?1, ?2, NULL, ?3, 'search-public', ?4, NULL)
              ON CONFLICT(url_hash) DO UPDATE SET
                  url = excluded.url,
                  markdown = excluded.markdown,
@@ -3725,7 +3725,15 @@ mod tests {
         // the 24h TTL but never with max_age 0 (nothing is "younger"
         // than zero seconds).
         let h = Store::url_hash("https://example.com/a");
-        store.cache_put(&h, "https://example.com/a", None, None, "md", "keenable-public", false);
+        store.cache_put(
+            &h,
+            "https://example.com/a",
+            None,
+            None,
+            "md",
+            "search-public",
+            false,
+        );
         assert!(store.cache_get(&h, CACHE_TTL_SECS).is_some());
         assert!(store.cache_get(&h, 0).is_none());
         // A different cycle has no usage.
@@ -3816,7 +3824,7 @@ mod tests {
                 Some("t"),
                 None,
                 None,
-                "keenable",
+                "search",
                 "md-content",
                 None, // truncated: not under test here
             )
@@ -3849,7 +3857,7 @@ mod tests {
                 Some("t"),
                 None,
                 None,
-                "keenable",
+                "search",
                 "md-content",
                 None, // truncated: not under test here
             )
@@ -3888,8 +3896,15 @@ mod tests {
         // Insert with a truncated capture + a final URL after redirects.
         let id = store
             .evidence_put(
-                "vibe", "md-prov", "https://a", Some("https://final/a"),
-                None, None, None, "keenable", "md-prov",
+                "vibe",
+                "md-prov",
+                "https://a",
+                Some("https://final/a"),
+                None,
+                None,
+                None,
+                "search",
+                "md-prov",
                 Some(true),
             )
             .unwrap();
@@ -3901,8 +3916,15 @@ mod tests {
         // cache hit without a flag): the STORED flag survives.
         store
             .evidence_put(
-                "vibe", "md-prov", "https://a", Some("https://final/a"),
-                Some("t"), None, None, "keenable", "md-prov",
+                "vibe",
+                "md-prov",
+                "https://a",
+                Some("https://final/a"),
+                Some("t"),
+                None,
+                None,
+                "search",
+                "md-prov",
                 None,
             )
             .unwrap();
@@ -3913,8 +3935,15 @@ mod tests {
         // A later COMPLETE capture of the same content updates the flag.
         store
             .evidence_put(
-                "vibe", "md-prov", "https://a", Some("https://final/a"),
-                Some("t"), None, None, "keenable", "md-prov",
+                "vibe",
+                "md-prov",
+                "https://a",
+                Some("https://final/a"),
+                Some("t"),
+                None,
+                None,
+                "search",
+                "md-prov",
                 Some(false),
             )
             .unwrap();
@@ -3936,7 +3965,15 @@ mod tests {
         // The cache carries the same provenance: final_url + truncated
         // survive a put/get round-trip.
         let h = Store::url_hash("https://a");
-        store.cache_put(&h, "https://a", Some("https://final/a"), None, "md", "keenable-public", true);
+        store.cache_put(
+            &h,
+            "https://a",
+            Some("https://final/a"),
+            None,
+            "md",
+            "search-public",
+            true,
+        );
         let hit = store.cache_get(&h, 60).unwrap();
         assert_eq!(hit.truncated, Some(true));
         assert_eq!(hit.final_url.as_deref(), Some("https://final/a"));
@@ -3964,9 +4001,17 @@ mod tests {
         // entry's ORIGINAL fetch time, not "now".
         let id = store
             .evidence_put_preserving_fetch_time(
-                "vibe", "md-time", "https://a", None,
-                None, None, None, "keenable", "md-time",
-                Some(true), origin,
+                "vibe",
+                "md-time",
+                "https://a",
+                None,
+                None,
+                None,
+                None,
+                "search",
+                "md-time",
+                Some(true),
+                origin,
             )
             .unwrap();
         let ev = store.evidence_get(&id).unwrap();
@@ -3980,9 +4025,17 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let id2 = store
             .evidence_put_preserving_fetch_time(
-                "vibe", "md-time", "https://a", None,
-                None, None, None, "keenable", "md-time",
-                Some(true), origin,
+                "vibe",
+                "md-time",
+                "https://a",
+                None,
+                None,
+                None,
+                None,
+                "search",
+                "md-time",
+                Some(true),
+                origin,
             )
             .unwrap();
         assert_eq!(id2, id, "dedup: same content, same id");
@@ -4000,8 +4053,15 @@ mod tests {
         // fetched_at (the content was actually pulled from upstream).
         let id3 = store
             .evidence_put(
-                "vibe", "md-time", "https://a", None,
-                None, None, None, "keenable", "md-time",
+                "vibe",
+                "md-time",
+                "https://a",
+                None,
+                None,
+                None,
+                None,
+                "search",
+                "md-time",
                 Some(true),
             )
             .unwrap();
@@ -4042,7 +4102,7 @@ mod tests {
                 Some("Rust ownership"),
                 Some("all about rust"),
                 None,
-                "keenable",
+                "search",
                 "rust ownership rules",
                 None, // truncated: not under test here
             )
@@ -4056,7 +4116,7 @@ mod tests {
                 Some("Rust ownership"),
                 Some("all about rust"),
                 None,
-                "keenable",
+                "search",
                 "rust ownership rules",
                 None, // truncated: not under test here
             )

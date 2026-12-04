@@ -967,13 +967,13 @@ mod tests {
     use crate::core::{Deps, FetchFlight};
     use crate::metrics::Metrics;
     use crate::store::Store;
-    use crate::upstream::{FirecrawlClient, KeenableClient};
+    use crate::upstream::{FirecrawlClient, SearchProviderClient};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Same shape as the other harnesses: unconfigured providers + a
     /// temp DB — NOTHING here touches the network.
     struct TestHarness {
-        keenable: KeenableClient,
+        search: SearchProviderClient,
         firecrawl: FirecrawlClient,
         store: Store,
         limits: crate::auth::UpstreamLimits,
@@ -987,7 +987,7 @@ mod tests {
                 std::env::temp_dir().join(format!("rgw-llm-{}-{}.db", tag, std::process::id()));
             let _ = std::fs::remove_file(&path);
             TestHarness {
-                keenable: KeenableClient::new(String::new()),
+                search: SearchProviderClient::new(String::new(), String::new(), String::new()),
                 firecrawl: FirecrawlClient::new(Vec::new()),
                 store: Store::open(path.to_str().unwrap()).unwrap(),
                 limits: crate::auth::UpstreamLimits::new(),
@@ -998,7 +998,7 @@ mod tests {
 
         fn deps(&self) -> Deps<'_> {
             Deps {
-                keenable: &self.keenable,
+                search: &self.search,
                 firecrawl: &self.firecrawl,
                 store: &self.store,
                 limits: &self.limits,
@@ -1140,7 +1140,7 @@ mod tests {
                 Some("Judul Evidence"),
                 Some("potongan snippet"),
                 None,
-                "keenable",
+                "search",
                 markdown,
                 None, // truncated: not under test here
             )
@@ -1170,7 +1170,7 @@ mod tests {
                 None,
                 None,
                 None,
-                "keenable",
+                "search",
                 "isi evidence lain",
                 None, // truncated: not under test here
             )

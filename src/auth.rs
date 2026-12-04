@@ -13,7 +13,7 @@
 //!   windows) — METRICS-ONLY (revised #2): requests are always counted
 //!   per agent and "over reference rate" is recorded as a metric, but
 //!   NOTHING is ever rejected.
-//! - Keenable global caps (enforced BEFORE any upstream call): 5 req/sec
+//! - Search provider global caps (enforced BEFORE any upstream call): 5 req/sec
 //!   + 800/hour per endpoint, search and fetch counted separately.
 //!   Exceeded -> 429 without calling upstream.
 //! - Firecrawl: 5 req/min + max 2 parallel scrapes (semaphore). Credits
@@ -37,10 +37,10 @@ use tokio::sync::Semaphore;
 
 /// Per-agent per-route requests per fixed 60s window.
 const AGENT_ROUTE_PER_MIN: u32 = 10;
-/// Keenable global: requests per second, per endpoint.
-const KEENABLE_PER_SEC: u32 = 5;
-/// Keenable global: requests per hour, per endpoint.
-const KEENABLE_PER_HOUR: u32 = 800;
+/// Search provider global: requests per second, per endpoint.
+const SEARCH_GLOBAL_PER_SEC: u32 = 5;
+/// Search provider global: requests per hour, per endpoint.
+const SEARCH_GLOBAL_PER_HOUR: u32 = 800;
 /// Firecrawl global: scrapes per minute.
 const FIRECRAWL_PER_MIN: u32 = 5;
 /// Firecrawl global: max parallel scrapes.
@@ -49,9 +49,9 @@ const FIRECRAWL_PARALLEL: usize = 2;
 /// call bills the owner's AIsa wallet).
 pub const AISA_PER_MIN: u32 = 5;
 
-/// Keenable endpoints tracked separately in the global counters.
+/// Search provider endpoints tracked separately in the global counters.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum KeenableEndpoint {
+pub enum SearchEndpoint {
     Search,
     Fetch,
 }
@@ -153,13 +153,13 @@ impl AuthState {
 }
 
 // ---------------------------------------------------------------------------
-// Upstream limits (Keenable global caps, Firecrawl rate + parallelism)
+// Upstream limits (search provider global caps, Firecrawl rate + parallelism)
 // ---------------------------------------------------------------------------
 
 pub struct UpstreamLimits {
-    /// Keenable global counters behind one lock so the sec + hour checks
+    /// Search provider global counters behind one lock so the sec + hour checks
     /// and increments are atomic together.
-    keenable: Mutex<KeenableCounters>,
+    search: Mutex<SearchCounters>,
     /// window = now/60 -> scrapes this minute.
     firecrawl_min: Mutex<HashMap<u64, u32>>,
     /// Max 2 parallel scrapes.
@@ -169,45 +169,45 @@ pub struct UpstreamLimits {
 }
 
 #[derive(Default)]
-struct KeenableCounters {
+struct SearchCounters {
     /// (window = now/1, endpoint) -> count this second.
-    sec: HashMap<(u64, KeenableEndpoint), u32>,
+    sec: HashMap<(u64, SearchEndpoint), u32>,
     /// (window = now/3600, endpoint) -> count this hour.
-    hour: HashMap<(u64, KeenableEndpoint), u32>,
+    hour: HashMap<(u64, SearchEndpoint), u32>,
 }
 
 impl UpstreamLimits {
     pub fn new() -> Self {
         UpstreamLimits {
-            keenable: Mutex::new(KeenableCounters::default()),
+            search: Mutex::new(SearchCounters::default()),
             firecrawl_min: Mutex::new(HashMap::new()),
             firecrawl_parallel: Arc::new(Semaphore::new(FIRECRAWL_PARALLEL)),
             aisa_min: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Check-and-increment the Keenable global caps (5/sec + 800/hour per
+    /// Check-and-increment the search provider global caps (5/sec + 800/hour per
     /// endpoint) BEFORE any upstream call. Returns Some(retry_after_s)
     /// when the limit is hit; the caller returns 429 without calling
-    /// Keenable.
-    pub fn check_keenable(&self, endpoint: KeenableEndpoint) -> Option<u64> {
+    /// the search provider.
+    pub fn check_search_global(&self, endpoint: SearchEndpoint) -> Option<u64> {
         let now = now_secs();
         let sec_window = now;
         let hour_window = now / 3600;
         let sec_retry = sec_window + 1 - now;
         let hour_retry = (hour_window + 1) * 3600 - now;
 
-        let Ok(mut c) = self.keenable.lock() else {
+        let Ok(mut c) = self.search.lock() else {
             return Some(sec_retry); // fail closed
         };
         c.sec.retain(|(w, _), _| *w == sec_window);
         c.hour.retain(|(w, _), _| *w == hour_window);
         let sec_count = *c.sec.entry((sec_window, endpoint)).or_insert(0);
-        if sec_count >= KEENABLE_PER_SEC {
+        if sec_count >= SEARCH_GLOBAL_PER_SEC {
             return Some(sec_retry);
         }
         let hour_count = *c.hour.entry((hour_window, endpoint)).or_insert(0);
-        if hour_count >= KEENABLE_PER_HOUR {
+        if hour_count >= SEARCH_GLOBAL_PER_HOUR {
             return Some(hour_retry);
         }
         *c.sec.entry((sec_window, endpoint)).or_insert(0) += 1;
@@ -292,7 +292,7 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
             axum::routing::post(crate::handle_fetch),
         )
         // AIsa search provider (review/complaint discovery via AIsa's
-        // Tavily passthrough) — same auth middleware + request_id /
+        // search passthrough) — same auth middleware + request_id /
         // error shape; per-agent daily cap + global caps enforced in
         // aisa.rs (owner's key rule: caps on, lookups only).
         .route(
@@ -559,20 +559,20 @@ pub fn secs_until_utc_midnight() -> u64 {
 mod tests {
     use super::*;
 
-    /// Keenable global 5/sec cap: the 6th call within the same second is
+    /// Search provider global 5/sec cap: the 6th call within the same second is
     /// rejected with a retry hint, without touching upstream.
     #[test]
-    fn keenable_global_per_second_cap() {
+    fn search_global_per_second_cap() {
         let limits = UpstreamLimits::new();
-        for _ in 0..KEENABLE_PER_SEC {
-            assert!(limits.check_keenable(KeenableEndpoint::Search).is_none());
+        for _ in 0..SEARCH_GLOBAL_PER_SEC {
+            assert!(limits.check_search_global(SearchEndpoint::Search).is_none());
         }
         let retry = limits
-            .check_keenable(KeenableEndpoint::Search)
+            .check_search_global(SearchEndpoint::Search)
             .expect("over the per-second cap");
         assert!(retry >= 1);
         // Fetch is counted separately from search.
-        assert!(limits.check_keenable(KeenableEndpoint::Fetch).is_none());
+        assert!(limits.check_search_global(SearchEndpoint::Fetch).is_none());
     }
 
     /// Per-agent per-route 10/min is a METRICS-ONLY reference rate

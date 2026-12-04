@@ -7,31 +7,31 @@
 //! webhook front-end (v2).
 //!
 //! Flows:
-//!   search: validate -> Keenable global cap -> Keenable public search ->
+//!   search: validate -> search provider global cap -> public search ->
 //!          on 429/error, retry once with the keyed endpoint (if a key
 //!          is configured) -> map results.
 //!   fetch:  validate URL -> SQLite cache (24h TTL) -> SSRF check ->
-//!          Keenable global cap -> Keenable public fetch -> keyed retry
-//!          on 429/error -> Firecrawl ONLY if the Keenable content is
+//!          search provider global cap -> public fetch -> keyed retry
+//!          on 429/error -> Firecrawl ONLY if the search provider content is
 //!          inadequate (empty, or under 200 chars after trim, or error)
 //!          AND Firecrawl is configured AND the fallback allowlist
 //!          passes (credit usage is recorded in SQLite — accounting
 //!          only, never a block; revised #2). Firecrawl keys ROTATE on
 //!          402/429 so agents never stop while a key remains.
-//!          When Firecrawl is unconfigured, the Keenable result is
+//!          When Firecrawl is unconfigured, the search provider result is
 //!          returned as-is (never an error just because Firecrawl is
 //!          unconfigured).
 
-use crate::auth::{utc_year_month, KeenableEndpoint, UpstreamLimits};
+use crate::auth::{utc_year_month, SearchEndpoint, UpstreamLimits};
 use crate::metrics::{Metrics, ROUTE_FETCH, ROUTE_SEARCH};
 use crate::singleflight::Singleflight;
 use crate::store::{Store, CACHE_TTL_SECS};
 use crate::upstream::{
-    FirecrawlClient, KeenableClient, KeenableSearchBody, UpstreamOutcome, MAX_MARKDOWN_CHARS,
+    FirecrawlClient, ProviderSearchBody, SearchProviderClient, UpstreamOutcome, MAX_MARKDOWN_CHARS,
 };
 use serde::{Deserialize, Serialize};
 
-/// Keenable content below this many chars (after trim) is "inadequate"
+/// Search provider content below this many chars (after trim) is "inadequate"
 /// and triggers the Firecrawl fallback decision.
 const MIN_ADEQUATE_CHARS: usize = 200;
 
@@ -187,7 +187,7 @@ fn upstream_error(outcome_retry: Option<u64>, timeout: bool, message: String) ->
 pub type FetchFlight = Singleflight<Result<FetchOutcome, CoreError>>;
 
 pub struct Deps<'a> {
-    pub keenable: &'a KeenableClient,
+    pub search: &'a SearchProviderClient,
     pub firecrawl: &'a FirecrawlClient,
     pub store: &'a Store,
     pub limits: &'a UpstreamLimits,
@@ -425,31 +425,31 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
         }
     }
 
-    let body = KeenableSearchBody {
+    let body = ProviderSearchBody {
         query: query.to_string(),
         site: req.site.as_deref().map(|s| s.trim().to_string()),
         published_after: req.published_after.as_deref().map(|s| s.trim().to_string()),
         max_results: limit,
     };
 
-    // Global Keenable cap BEFORE any upstream call.
-    if let Some(retry) = deps.limits.check_keenable(KeenableEndpoint::Search) {
+    // Global search provider cap BEFORE any upstream call.
+    if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Search) {
         return Err(CoreError::rate_limited(
-            "keenable global rate limit exceeded, try again shortly",
+            "search provider global rate limit exceeded, try again shortly",
             Some(retry),
         ));
     }
 
-    match deps.keenable.search_public(&body).await {
+    match deps.search.search_public(&body).await {
         UpstreamOutcome::Ok(items) => {
-            deps.metrics.record_provider(ROUTE_SEARCH, "keenable-public");
+            deps.metrics.record_provider(ROUTE_SEARCH, "search-public");
             let results = map_search_items(items);
             // Each search result is saved as LIGHT evidence (url, title,
             // snippet, published_at; no full fetch of the page — Fable's
             // auto-fetch ban).
             save_search_evidence(deps, &results);
             Ok(SearchOutcome {
-                provider: "keenable-public".into(),
+                provider: "search-public".into(),
                 results,
             })
         }
@@ -457,23 +457,23 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
             record_upstream_failure(deps.metrics, ROUTE_SEARCH, &public);
             // Public endpoint was rate-limited or failed: retry once with
             // the KEYED endpoint when a key is configured.
-            if !deps.keenable.has_key() {
+            if !deps.search.has_key() {
                 return Err(public_failure(public));
             }
-            if let Some(retry) = deps.limits.check_keenable(KeenableEndpoint::Search) {
+            if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Search) {
                 return Err(CoreError::rate_limited(
-                    "keenable global rate limit exceeded, try again shortly",
+                    "search provider global rate limit exceeded, try again shortly",
                     Some(retry),
                 ));
             }
-            match deps.keenable.search_keyed(&body).await {
+            match deps.search.search_keyed(&body).await {
                 UpstreamOutcome::Ok(items) => {
-                    deps.metrics.record_provider(ROUTE_SEARCH, "keenable-keyed");
+                    deps.metrics.record_provider(ROUTE_SEARCH, "search-keyed");
                     let results = map_search_items(items);
                     // Light evidence for keyed results too (no auto-fetch).
                     save_search_evidence(deps, &results);
                     Ok(SearchOutcome {
-                        provider: "keenable-keyed".into(),
+                        provider: "search-keyed".into(),
                         results,
                     })
                 }
@@ -486,7 +486,7 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
     }
 }
 
-fn map_search_items(items: Vec<crate::upstream::KeenableSearchItem>) -> Vec<SearchResult> {
+fn map_search_items(items: Vec<crate::upstream::ProviderSearchItem>) -> Vec<SearchResult> {
     items
         .into_iter()
         .map(|i| SearchResult {
@@ -499,20 +499,20 @@ fn map_search_items(items: Vec<crate::upstream::KeenableSearchItem>) -> Vec<Sear
 }
 
 /// Failure when only the public endpoint was tried (no key configured).
-fn public_failure(public: UpstreamOutcome<Vec<crate::upstream::KeenableSearchItem>>) -> CoreError {
+fn public_failure(public: UpstreamOutcome<Vec<crate::upstream::ProviderSearchItem>>) -> CoreError {
     match public {
         UpstreamOutcome::RateLimited { retry_after_s } => CoreError::rate_limited(
-            "keenable public endpoint rate limited and no keyed retry available",
+            "search provider public endpoint rate limited and no keyed retry available",
             retry_after_s,
         ),
-        UpstreamOutcome::Timeout => CoreError::timeout("keenable search timed out"),
-        UpstreamOutcome::QuotaExhausted => {
-            CoreError::upstream("keenable search quota exhausted")
-        }
+        UpstreamOutcome::Timeout => CoreError::timeout("search provider timed out"),
+        UpstreamOutcome::QuotaExhausted => CoreError::upstream("search provider quota exhausted"),
         UpstreamOutcome::Status { status } => {
-            CoreError::upstream(format!("keenable search returned status {}", status))
+            CoreError::upstream(format!("search provider returned status {}", status))
         }
-        UpstreamOutcome::Transport(e) => CoreError::upstream(format!("keenable search failed: {}", e)),
+        UpstreamOutcome::Transport(e) => {
+            CoreError::upstream(format!("search provider failed: {}", e))
+        }
         UpstreamOutcome::Ok(_) => unreachable!("called only on failure"),
     }
 }
@@ -520,8 +520,8 @@ fn public_failure(public: UpstreamOutcome<Vec<crate::upstream::KeenableSearchIte
 /// Both endpoints failed: surface the more informative failure, honoring
 /// any Retry-After.
 fn public_or_keyed_failure(
-    public: UpstreamOutcome<Vec<crate::upstream::KeenableSearchItem>>,
-    keyed: UpstreamOutcome<Vec<crate::upstream::KeenableSearchItem>>,
+    public: UpstreamOutcome<Vec<crate::upstream::ProviderSearchItem>>,
+    keyed: UpstreamOutcome<Vec<crate::upstream::ProviderSearchItem>>,
 ) -> CoreError {
     let retry = match (&public, &keyed) {
         (UpstreamOutcome::RateLimited { retry_after_s: a }, _)
@@ -532,14 +532,14 @@ fn public_or_keyed_failure(
         || matches!(keyed, UpstreamOutcome::Timeout);
     let message = match keyed {
         UpstreamOutcome::RateLimited { .. } => {
-            "keenable rate limited on both public and keyed endpoints".to_string()
+            "search provider rate limited on both public and keyed endpoints".to_string()
         }
-        UpstreamOutcome::QuotaExhausted => "keenable keyed quota exhausted".to_string(),
-        UpstreamOutcome::Timeout => "keenable search timed out".to_string(),
+        UpstreamOutcome::QuotaExhausted => "search provider keyed quota exhausted".to_string(),
+        UpstreamOutcome::Timeout => "search provider timed out".to_string(),
         UpstreamOutcome::Status { status } => {
-            format!("keenable search returned status {}", status)
+            format!("search provider returned status {}", status)
         }
-        UpstreamOutcome::Transport(e) => format!("keenable search failed: {}", e),
+        UpstreamOutcome::Transport(e) => format!("search provider failed: {}", e),
         UpstreamOutcome::Ok(_) => unreachable!("called only on keyed failure"),
     };
     upstream_error(retry, timeout, message)
@@ -549,7 +549,7 @@ fn public_or_keyed_failure(
 // fetch
 // ---------------------------------------------------------------------------
 
-/// A usable page pulled from Keenable.
+/// A usable page pulled from the search provider.
 struct Page {
     provider: String,
     /// Final URL after redirects, when the item reported one.
@@ -559,7 +559,7 @@ struct Page {
     truncated: bool,
 }
 
-/// What went wrong on the Keenable leg (used to build the final error
+/// What went wrong on the search provider leg (used to build the final error
 /// when no page data and no fallback are available).
 struct Failure {
     rate_limited: Option<u64>,
@@ -572,27 +572,27 @@ fn fetch_failure<T>(outcome: UpstreamOutcome<T>, what: &str) -> Failure {
         UpstreamOutcome::RateLimited { retry_after_s } => Failure {
             rate_limited: retry_after_s,
             timeout: false,
-            message: format!("keenable {} rate limited", what),
+            message: format!("search provider {} rate limited", what),
         },
         UpstreamOutcome::Timeout => Failure {
             rate_limited: None,
             timeout: true,
-            message: format!("keenable {} timed out", what),
+            message: format!("search provider {} timed out", what),
         },
         UpstreamOutcome::QuotaExhausted => Failure {
             rate_limited: None,
             timeout: false,
-            message: format!("keenable {} quota exhausted", what),
+            message: format!("search provider {} quota exhausted", what),
         },
         UpstreamOutcome::Status { status } => Failure {
             rate_limited: None,
             timeout: false,
-            message: format!("keenable {} returned status {}", what, status),
+            message: format!("search provider {} returned status {}", what, status),
         },
         UpstreamOutcome::Transport(e) => Failure {
             rate_limited: None,
             timeout: false,
-            message: format!("keenable {} failed: {}", what, e),
+            message: format!("search provider {} failed: {}", what, e),
         },
         UpstreamOutcome::Ok(_) => unreachable!("called only on failure"),
     }
@@ -606,12 +606,9 @@ fn failure_to_core_error(f: Failure) -> CoreError {
     }
 }
 
-/// Extract the first usable page from a Keenable fetch response.
+/// Extract the first usable page from a search provider fetch response.
 /// A result item carrying an "error" object counts as no page data.
-fn keenable_page(
-    items: Vec<crate::upstream::KeenableFetchItem>,
-    provider: &str,
-) -> Option<Page> {
+fn provider_page(items: Vec<crate::upstream::ProviderFetchItem>, provider: &str) -> Option<Page> {
     let item = items.into_iter().find(|i| i.error.is_none())?;
     Some(Page {
         provider: provider.to_string(),
@@ -655,10 +652,10 @@ fn page_as_outcome(page: Page, url: String) -> FetchOutcome {
     }
 }
 
-/// Cache a returned Keenable page (used when the result is final: adequate
+/// Cache a returned search provider page (used when the result is final: adequate
 /// content, or content returned as-is because the Firecrawl fallback is
 /// unavailable/disallowed). Caching the as-is result keeps repeated
-/// requests for the same URL from burning Keenable quota.
+/// requests for the same URL from burning search provider quota.
 fn cache_page(deps: &Deps<'_>, hash: &str, outcome: &FetchOutcome) {
     deps.store.cache_put(
         hash,
@@ -759,7 +756,7 @@ pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, 
     result
 }
 
-/// The uncached fetch pipeline: SSRF check, Keenable (public, keyed on
+/// The uncached fetch pipeline: SSRF check, search provider (public, keyed on
 /// keyless 429), Firecrawl fallback. Runs at most once per URL at a
 /// time — callers arrive through the singleflight in `fetch`.
 async fn fetch_uncached(
@@ -771,22 +768,22 @@ async fn fetch_uncached(
     // 2. SSRF protection before any upstream call.
     ssrf_check(&parsed).await?;
 
-    // 3. Keenable global cap.
-    if let Some(retry) = deps.limits.check_keenable(KeenableEndpoint::Fetch) {
+    // 3. Search provider global cap.
+    if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
         return Err(CoreError::rate_limited(
-            "keenable global rate limit exceeded, try again shortly",
+            "search provider global rate limit exceeded, try again shortly",
             Some(retry),
         ));
     }
 
-    // 4. Keenable public fetch; keyed retry on 429/error.
+    // 4. Search provider public fetch; keyed retry on 429/error.
     let public = deps
-        .keenable
+        .search
         .fetch_public(&url, MAX_MARKDOWN_CHARS as u32)
         .await;
     record_upstream_failure(deps.metrics, ROUTE_FETCH, &public);
     let (mut page, failure): (Option<Page>, Option<Failure>) = match public {
-        UpstreamOutcome::Ok(items) => match keenable_page(items, "keenable-public") {
+        UpstreamOutcome::Ok(items) => match provider_page(items, "search-public") {
             Some(p) => (Some(p), None),
             // 200 with only per-URL error items (e.g. a dead page):
             // no usable page data.
@@ -795,26 +792,26 @@ async fn fetch_uncached(
                 Some(Failure {
                     rate_limited: None,
                     timeout: false,
-                    message: "keenable fetch returned no usable page".to_string(),
+                    message: "search provider fetch returned no usable page".to_string(),
                 }),
             ),
         },
         other => (None, Some(fetch_failure(other, "fetch"))),
     };
-    if page.is_none() && deps.keenable.has_key() {
-        if let Some(retry) = deps.limits.check_keenable(KeenableEndpoint::Fetch) {
+    if page.is_none() && deps.search.has_key() {
+        if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
             return Err(CoreError::rate_limited(
-                "keenable global rate limit exceeded, try again shortly",
+                "search provider global rate limit exceeded, try again shortly",
                 Some(retry),
             ));
         }
         let keyed = deps
-            .keenable
+            .search
             .fetch_keyed(&url, MAX_MARKDOWN_CHARS as u32)
             .await;
         record_upstream_failure(deps.metrics, ROUTE_FETCH, &keyed);
         match keyed {
-            UpstreamOutcome::Ok(items) => page = keenable_page(items, "keenable-keyed"),
+            UpstreamOutcome::Ok(items) => page = provider_page(items, "search-keyed"),
             // Keep the original public failure for error reporting; the
             // public endpoint is the primary path.
             other => {
@@ -823,7 +820,7 @@ async fn fetch_uncached(
         }
     }
 
-    // 5. Is the Keenable content adequate?
+    // 5. Is the search provider content adequate?
     let adequate = page
         .as_ref()
         .map(|p| p.content.trim().chars().count() >= MIN_ADEQUATE_CHARS)
@@ -868,9 +865,10 @@ async fn fetch_uncached(
             "unconfigured"
         };
         deps.metrics.record_fallback_skipped(ROUTE_FETCH, reason);
-        // Return the Keenable result as-is (never error just because
-        // Firecrawl is unconfigured; disallowed URLs keep Keenable's
-        // result too). If Keenable produced nothing at all, surface its
+        // Return the search provider result as-is (never error just because
+        // Firecrawl is unconfigured; disallowed URLs keep the search
+        // provider result too). If the search provider produced nothing at
+        // all, surface its
         // failure.
         return match page {
             Some(page) => {
@@ -899,11 +897,11 @@ async fn fetch_uncached(
 
     // 8. Call Firecrawl (max 2 parallel).
     let _slot = deps.limits.acquire_firecrawl_slot().await;
-    // Reason the fallback fired: thin Keenable content vs no page at all.
+    // Reason the fallback fired: thin search provider content vs no page at all.
     let fallback_reason = if page.is_some() {
-        "keenable_inadequate"
+        "search_inadequate"
     } else {
-        "keenable_failed"
+        "search_failed"
     };
     deps.metrics.record_fallback_fired(ROUTE_FETCH, fallback_reason);
     match deps.firecrawl.scrape(&url).await {
@@ -950,7 +948,7 @@ async fn fetch_uncached(
             ))
         }
         fc => {
-            // Firecrawl failed; degrade gracefully to whatever Keenable
+            // Firecrawl failed; degrade gracefully to whatever the search provider
             // produced (as-is, cached), or surface the combined failure.
             match page {
                 Some(page) => {
@@ -965,7 +963,7 @@ async fn fetch_uncached(
                     Err(upstream_error(
                         None,
                         timeout,
-                        "keenable fetch failed and firecrawl fallback failed".to_string(),
+                        "search provider fetch failed and firecrawl fallback failed".to_string(),
                     ))
                 }
             }
@@ -995,19 +993,19 @@ const MAX_DIFF_CHARS: usize = 4_000;
 /// check bounded even on pathological captures.
 const MAX_DIFF_LCS_CELLS: usize = 4_000_000;
 
-/// Map an internal provider label (keenable-public, keenable-keyed,
+/// Map an internal provider label (search-public, search-keyed,
 /// cache, firecrawl) onto the evidence source vocabulary
-/// (keenable / firecrawl / manual).
+/// (search / firecrawl / manual).
 fn evidence_source_from_provider(provider: &str) -> &str {
-    if provider.starts_with("keenable") {
-        "keenable"
+    if provider.starts_with("search") {
+        "search"
     } else if provider.starts_with("firecrawl") {
         "firecrawl"
     } else if provider == "manual" {
         "manual"
     } else {
         // "cache" and anything else came through the fetch pipeline.
-        "keenable"
+        "search"
     }
 }
 
@@ -1090,7 +1088,7 @@ fn save_search_evidence(deps: &Deps<'_>, results: &[SearchResult]) {
             Some(&r.title),
             Some(&r.snippet),
             r.published_at.as_deref(),
-            "keenable",
+            "search",
             "",
             None, // light rows carry no capture (nothing was fetched)
         ) {
@@ -1253,11 +1251,11 @@ pub fn evidence_save_manual(
     }
     let source = match req.source.as_deref().map(str::trim) {
         None | Some("") | Some("manual") => "manual",
-        Some("keenable") => "keenable",
+        Some("search") => "search",
         Some("firecrawl") => "firecrawl",
         Some(other) => {
             return Err(CoreError::BadInput(format!(
-                "source must be keenable, firecrawl, or manual (got {})",
+                "source must be search, firecrawl, or manual (got {})",
                 other
             )))
         }
@@ -1896,11 +1894,11 @@ pub fn evidence_intake_review(
     }
     let source = match req.source.as_deref().map(str::trim) {
         None | Some("") | Some("manual") => "manual",
-        Some("keenable") => "keenable",
+        Some("search") => "search",
         Some("firecrawl") => "firecrawl",
         Some(other) => {
             return Err(CoreError::BadInput(format!(
-                "source must be keenable, firecrawl, or manual (got {})",
+                "source must be search, firecrawl, or manual (got {})",
                 other
             )))
         }
@@ -2512,7 +2510,7 @@ mod tests {
     /// -> no fallback, no keyed overflow) + a temp DB, so the cache and
     /// validation paths below exercise NO network.
     struct TestHarness {
-        keenable: KeenableClient,
+        search: SearchProviderClient,
         firecrawl: FirecrawlClient,
         store: Store,
         limits: UpstreamLimits,
@@ -2526,7 +2524,7 @@ mod tests {
                 std::env::temp_dir().join(format!("rgw-core-{}-{}.db", tag, std::process::id()));
             let _ = std::fs::remove_file(&path);
             TestHarness {
-                keenable: KeenableClient::new(String::new()),
+                search: SearchProviderClient::new(String::new(), String::new(), String::new()),
                 firecrawl: FirecrawlClient::new(Vec::new()),
                 store: Store::open(path.to_str().unwrap()).unwrap(),
                 limits: UpstreamLimits::new(),
@@ -2537,7 +2535,7 @@ mod tests {
 
         fn deps(&self) -> Deps<'_> {
             Deps {
-                keenable: &self.keenable,
+                search: &self.search,
                 firecrawl: &self.firecrawl,
                 store: &self.store,
                 limits: &self.limits,
@@ -2571,8 +2569,15 @@ mod tests {
         let deps = h.deps();
         let url = "https://example.com/cached";
         let hash = Store::url_hash(url);
-        h.store
-            .cache_put(&hash, url, None, Some("title"), "cached-md", "keenable-public", false);
+        h.store.cache_put(
+            &hash,
+            url,
+            None,
+            Some("title"),
+            "cached-md",
+            "search-public",
+            false,
+        );
         let req = FetchRequest {
             url: url.into(),
             max_age_s: None,
@@ -2593,8 +2598,15 @@ mod tests {
         let deps = h.deps();
         let url = "https://no-such-host.invalid/x";
         let hash = Store::url_hash(url);
-        h.store
-            .cache_put(&hash, url, None, None, "stale-anyway", "keenable-public", false);
+        h.store.cache_put(
+            &hash,
+            url,
+            None,
+            None,
+            "stale-anyway",
+            "search-public",
+            false,
+        );
         let req = FetchRequest {
             url: url.into(),
             max_age_s: Some(0),
@@ -2613,8 +2625,15 @@ mod tests {
         let h = TestHarness::new("evidence");
         let url = "https://example.com/evidenced";
         let hash = Store::url_hash(url);
-        h.store
-            .cache_put(&hash, url, None, Some("title"), "evidence-md", "keenable-public", false);
+        h.store.cache_put(
+            &hash,
+            url,
+            None,
+            Some("title"),
+            "evidence-md",
+            "search-public",
+            false,
+        );
         let req = FetchRequest {
             url: url.into(),
             max_age_s: None,
@@ -2630,7 +2649,7 @@ mod tests {
         let full = h.store.evidence_get(&items[0].id).unwrap();
         assert_eq!(full.markdown, "evidence-md");
         assert_eq!(full.workspace, "tester");
-        assert_eq!(full.source.as_deref(), Some("keenable"));
+        assert_eq!(full.source.as_deref(), Some("search"));
         assert_eq!(full.title.as_deref(), Some("title"));
         assert_eq!(full.url, url);
 
@@ -2658,7 +2677,7 @@ mod tests {
             Some("https://final.example.com/moved"),
             Some("title"),
             "long-md",
-            "keenable-public",
+            "search-public",
             true,
         );
         let deps = h.deps();
@@ -2671,7 +2690,7 @@ mod tests {
         let ev = h.store.evidence_get(out.evidence_id.as_deref().unwrap()).unwrap();
         assert_eq!(ev.truncated, Some(true), "evidence row carries the flag");
         assert_eq!(ev.final_url.as_deref(), Some("https://final.example.com/moved"));
-        assert_eq!(ev.source.as_deref(), Some("keenable"), "provider stored");
+        assert_eq!(ev.source.as_deref(), Some("search"), "provider stored");
         assert!(!ev.content_hash.is_empty(), "content hash stored");
         assert!(ev.fetched_at > 0, "fetch time stored");
     }
@@ -2781,7 +2800,7 @@ mod tests {
         assert_eq!(total, 2);
         let first = h.store.evidence_get(&items[0].id).unwrap();
         assert_eq!(first.markdown, "", "light evidence has no markdown");
-        assert_eq!(first.source.as_deref(), Some("keenable"));
+        assert_eq!(first.source.as_deref(), Some("search"));
         let urls: Vec<&str> = items.iter().map(|i| i.url.as_str()).collect();
         assert!(urls.contains(&"https://example.com/1"));
         assert!(urls.contains(&"https://example.com/2"));

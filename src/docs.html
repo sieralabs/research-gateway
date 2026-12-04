@@ -86,7 +86,7 @@ ini dulu sebelum punya key.</p>
 (UUID v4) di setiap respons:</p>
 
 <pre><code>{
-  "provider": "keenable-public",
+  "provider": "search-public",
   "results": [ ... ],
   "request_id": "e3fd0bde-8bd9-4b18-a453-a467e4f46145"
 }</code></pre>
@@ -113,9 +113,9 @@ selama itu sebelum mencoba lagi.</p>
   <tr><td>404</td><td><code>not_found</code></td><td>Rute tak dikenal, atau id tidak ada di workspace Anda (pesan identik untuk id milik workspace lain)</td></tr>
   <tr><td>405</td><td><code>method_not_allowed</code></td><td>Method tidak cocok untuk rute (header <code>Allow</code> direspons)</td></tr>
   <tr><td>409</td><td><code>conflict</code></td><td>Cap monitor (20/workspace) tercapai; evidence masih dirujuk finding (hapus/verify dulu)</td></tr>
-  <tr><td>429</td><td><code>rate_limited</code></td><td>Rate limit global Keenable (5/dtk, 800/jam per endpoint), Firecrawl habis/telah rate limit upstream, atau cap AIsa per-agen per-hari / rate global AIsa (5/menit) terlampaui — selalu dengan <code>retry_after_s</code></td></tr>
+  <tr><td>429</td><td><code>rate_limited</code></td><td>Rate limit global search provider (5/dtk, 800/jam per endpoint), Firecrawl habis/telah rate limit upstream, atau cap AIsa per-agen per-hari / rate global AIsa (5/menit) terlampaui — selalu dengan <code>retry_after_s</code></td></tr>
   <tr><td>500</td><td><code>internal</code></td><td>Kesalahan internal (jarang)</td></tr>
-  <tr><td>502</td><td><code>upstream_error</code> / <code>llm_bad_output</code></td><td>Upstream (Keenable/Firecrawl/Muse/AIsa) gagal; jawaban LLM bukan JSON valid setelah retry</td></tr>
+  <tr><td>502</td><td><code>upstream_error</code> / <code>llm_bad_output</code></td><td>Upstream (search provider/Firecrawl/Muse/AIsa) gagal; jawaban LLM bukan JSON valid setelah retry</td></tr>
   <tr><td>503</td><td><code>llm_not_configured</code> / <code>aisa_not_configured</code></td><td>Endpoint LLM/AIsa dipanggil saat provider belum dikonfigurasi di server</td></tr>
   <tr><td>504</td><td><code>upstream_timeout</code></td><td>Upstream kehabisan waktu</td></tr>
 </table>
@@ -135,7 +135,7 @@ selama itu sebelum mencoba lagi.</p>
   <tr><td>Paket per scan</td><td>maksimum 100</td><td><code>advisory/scan</code></td></tr>
   <tr><td>Detail advisori per scan</td><td>maksimum 50 vuln (sekuensial, cache 7 hari)</td><td><code>advisory/scan</code> (bagian fetch detail OSV)</td></tr>
   <tr><td>Cache fetch</td><td>TTL 24 jam (86.400 detik)</td><td><code>fetch</code></td></tr>
-  <tr><td>Rate global Keenable</td><td>5 req/detik + 800 req/jam, per endpoint (search dan fetch dihitung terpisah)</td><td><code>search</code>, <code>fetch</code> → 429 + <code>retry_after_s</code></td></tr>
+  <tr><td>Rate global search provider</td><td>5 req/detik + 800 req/jam, per endpoint (search dan fetch dihitung terpisah)</td><td><code>search</code>, <code>fetch</code> → 429 + <code>retry_after_s</code></td></tr>
   <tr><td>Firecrawl (fallback fetch)</td><td>5 scrape/menit global, maksimum 2 paralel</td><td><code>fetch</code></td></tr>
   <tr><td>Kredit Firecrawl</td><td>150/agen + 900 total per siklus bulanan (UTC)</td><td>Referensi akunting saja — bukan blok keras; lihat <code>GET metrics</code></td></tr>
   <tr><td>Referensi per agen per rute</td><td>10 req/menit</td><td>HANYA metrik — tidak pernah menolak request</td></tr>
@@ -167,7 +167,7 @@ memiliki cache — selalu query upstream):</p>
   <tr><td>GET <code>/docs</code></td><td>—</td><td>Halaman ini (tanpa auth)</td></tr>
   <tr><td>GET <code>/openapi.json</code></td><td>—</td><td>Spesifikasi OpenAPI 3.0 (tanpa auth)</td></tr>
   <tr><td>POST <code>/v1/research/search</code></td><td><code>{query, limit?, site?, published_after?}</code></td><td><code>{provider, results[{url,title,snippet,published_at?}], request_id}</code> — hasil otomatis tersimpan sebagai evidence ringan</td></tr>
-  <tr><td>POST <code>/v1/research/aisa/search</code></td><td><code>{query, limit?}</code></td><td><code>{provider:"aisa-tavily", query, results[{url,title,snippet,score?}], cost_usd, cost_known, lookups_today, daily_cap, request_id}</code> — pencarian web ber-sitasi via AIsa (Tavily) untuk review/keluhan pengguna; hasil tersimpan sebagai evidence ringan; cap per-agen 50 lookup/hari diterapkan</td></tr>
+  <tr><td>POST <code>/v1/research/aisa/search</code></td><td><code>{query, limit?}</code></td><td><code>{provider:"aisa-search", query, results[{url,title,snippet,score?}], cost_usd, cost_known, lookups_today, daily_cap, request_id}</code> — pencarian web ber-sitasi via AIsa untuk review/keluhan pengguna; hasil tersimpan sebagai evidence ringan; cap per-agen 50 lookup/hari diterapkan</td></tr>
   <tr><td>POST <code>/v1/research/fetch</code></td><td><code>{url, max_age_s?}</code></td><td><code>{provider, url, final_url?, title?, markdown, truncated, cached, evidence_id?, request_id}</code></td></tr>
   <tr><td>GET <code>/v1/research/metrics</code></td><td>—</td><td>Metrik rute 7 hari + status kunci Firecrawl + kredit per agen</td></tr>
   <tr><td>GET <code>/v1/research/evidence</code></td><td>query <code>workspace?, limit?, since?</code></td><td><code>{workspace, total, evidence[], request_id}</code> (baris ringan, terbaru dulu)</td></tr>
@@ -223,7 +223,7 @@ paket versi lama yang diketahui rentan — di sini <code>regex 1.5.1</code>
 <pre><code>POST /v1/research/search
 {"query":"rust regex crate CVE-2022-24713","limit":3}
 
-200 {"provider":"keenable-public","request_id":"e3fd0bde-8bd9-4b18-a453-a467e4f46145",
+200 {"provider":"search-public","request_id":"e3fd0bde-8bd9-4b18-a453-a467e4f46145",
      "results":[{"url":"https://blog.rust-lang.org/2022/03/08/cve-2022-24713.html",
                 "title":"Security advisory for the regex crate (CVE-2022-24713) | Rust Blog",
                 "snippet":"... All versions of the regex crate before or equal to 1.5.4 are affected ...",
@@ -236,7 +236,7 @@ paket versi lama yang diketahui rentan — di sini <code>regex 1.5.1</code>
 <pre><code>POST /v1/research/fetch
 {"url":"https://blog.rust-lang.org/2022/03/08/cve-2022-24713.html"}
 
-200 {"provider":"keenable-public",
+200 {"provider":"search-public",
      "url":"https://blog.rust-lang.org/2022/03/08/cve-2022-24713.html",
      "final_url":"https://blog.rust-lang.org/2022/03/08/cve-2022-24713.html",
      "title":"Security advisory for the regex crate (CVE-2022-24713) | Rust Blog",
@@ -331,7 +331,7 @@ fetch (atau <code>max_age_s:0</code> untuk paksa fresh) → id sama (dedup konte
      "citations":[{"evidence_id":"ev_5273fff63482",
                    "url":"https://blog.rust-lang.org/2022/03/08/cve-2022-24713.html",
                    "final_url":"https://blog.rust-lang.org/2022/03/08/cve-2022-24713.html",
-                   "provider":"keenable",
+                   "provider":"search",
                    "fetched_at":1795927656,
                    "content_hash":"ab42113c62da1fc0a8e58e2bba71b77471f6c8623da9bb51fc19231190d3ca4d",
                    "truncated":false}],
@@ -345,7 +345,7 @@ fetch (atau <code>max_age_s:0</code> untuk paksa fresh) → id sama (dedup konte
 <ul>
   <li><code>429</code>: baca <code>error.retry_after_s</code>, tunggu minimal
   sebanyak itu, lalu ulangi — request tidak dijalankan.</li>
-  <li><code>502/504</code> di search/fetch: kegagalan upstream (Keenable/Firecrawl),
+  <li><code>502/504</code> di search/fetch: kegagalan upstream (search provider/Firecrawl),
   aman diulangi setelah beberapa detik.</li>
   <li><code>502 llm_bad_output</code> jarang; jalankan ulang summarize.</li>
   <li><code>summarize</code> membalas id yang tak dikenal via <code>skipped[]</code>

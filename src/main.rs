@@ -1,7 +1,7 @@
 //! Research gateway — HTTP layer only (axum routes, middleware wiring).
 //!
 //! All business logic lives in the transport-agnostic core (src/core.rs).
-//! Upstream clients (Keenable, Firecrawl) live in src/upstream.rs.
+//! Upstream clients (search provider, Firecrawl) live in src/upstream.rs.
 //! Auth (Bearer + X-Api-Key), rate limiting and request logging live in
 //! src/auth.rs. SQLite (cache + credits) lives in src/store.rs.
 //! Configuration lives in src/config.rs.
@@ -46,7 +46,7 @@ use std::sync::Arc;
 pub(crate) struct AppState {
     limits: Arc<auth::UpstreamLimits>,
     store: Arc<store::Store>,
-    keenable: Arc<upstream::KeenableClient>,
+    search: Arc<upstream::SearchProviderClient>,
     firecrawl: Arc<upstream::FirecrawlClient>,
     metrics: Arc<metrics::Metrics>,
     /// Coalesces identical concurrent fetches (one upstream fetch per
@@ -60,7 +60,7 @@ pub(crate) struct AppState {
     /// summarizer; when META_API_KEY is empty the LLM endpoints answer
     /// 503 llm_not_configured. The key never leaves this client.
     llm: Arc<llm::MetaMuseClient>,
-    /// AIsa search client (Tavily passthrough). Read-only lookups with
+    /// AIsa search client (search passthrough). Read-only lookups with
     /// a per-call price ceiling; when AISA_API_KEY is empty the AIsa
     /// endpoint answers 503 aisa_not_configured. The key never leaves
     /// this client.
@@ -119,7 +119,11 @@ async fn main() {
     let app_state = Arc::new(AppState {
         limits: Arc::new(auth::UpstreamLimits::new()),
         store,
-        keenable: Arc::new(upstream::KeenableClient::new(cfg.keenable_api_key.clone())),
+        search: Arc::new(upstream::SearchProviderClient::new(
+            cfg.search_api_base_url.clone(),
+            cfg.search_api_title_header.clone(),
+            cfg.search_api_key.clone(),
+        )),
         firecrawl: Arc::new(upstream::FirecrawlClient::new(cfg.firecrawl_api_keys.clone())),
         metrics: metrics.clone(),
         singleflight: Arc::new(core::FetchFlight::new()),
@@ -129,6 +133,7 @@ async fn main() {
         aisa: Arc::new(aisa::AisaClient::new(
             cfg.aisa_api_key.clone(),
             cfg.aisa_base_url.clone(),
+            cfg.aisa_search_path.clone(),
             cfg.aisa_max_call_usd,
             cfg.aisa_agent_daily_cap,
         )),
@@ -304,7 +309,7 @@ pub(crate) async fn handle_search(State(state): State<Arc<AppState>>, req: Reque
         Err(resp) => return resp,
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -338,7 +343,7 @@ pub(crate) async fn handle_fetch(State(state): State<Arc<AppState>>, req: Reques
         Err(resp) => return resp,
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -423,7 +428,7 @@ fn aisa_error_response(request_id: &str, err: aisa::AisaError) -> Response {
 }
 
 /// POST /v1/research/aisa/search — cited web results (title, URL,
-/// snippet) for review/complaint discovery via AIsa's Tavily
+/// snippet) for review/complaint discovery via AIsa's search
 /// passthrough. Read-only lookups; per-call price ceiling + per-agent
 /// daily cap + global per-minute cap enforced (owner's AIsa key rule).
 pub(crate) async fn handle_aisa_search(
@@ -439,7 +444,7 @@ pub(crate) async fn handle_aisa_search(
         Err(resp) => return resp,
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -644,6 +649,7 @@ mod tests {
         test_app_inner(Arc::new(aisa::AisaClient::new(
             String::new(),
             "https://api.aisa.one".to_string(),
+            "/search".to_string(),
             aisa::AISA_DEFAULT_MAX_CALL_USD,
             aisa::AISA_DEFAULT_AGENT_DAILY_CAP,
         )))
@@ -673,7 +679,11 @@ mod tests {
         let app_state = Arc::new(AppState {
             limits: Arc::new(auth::UpstreamLimits::new()),
             store: Arc::new(store::Store::open(db_path.to_str().unwrap()).unwrap()),
-            keenable: Arc::new(upstream::KeenableClient::new(String::new())),
+            search: Arc::new(upstream::SearchProviderClient::new(
+                String::new(),
+                String::new(),
+                String::new(),
+            )),
             firecrawl: Arc::new(upstream::FirecrawlClient::new(Vec::new())),
             metrics,
             singleflight: Arc::new(core::FetchFlight::new()),
@@ -718,7 +728,7 @@ mod tests {
             None,
             Some("Doctolib Public Bug Bounty"),
             "# Doctolib policy\n\n## Rules\n- ...",
-            "keenable-public",
+            "search-public",
             true,
         );
         let client = reqwest::Client::new();
@@ -1424,7 +1434,7 @@ mod tests {
         // unknown state is contractual: validate a truncated:null
         // fixture against the published schema.
         let fetch_fixture = serde_json::json!({
-            "provider": "keenable",
+            "provider": "search",
             "url": "https://target.example/legacy",
             "markdown": "poc body",
             "truncated": null,
@@ -1525,7 +1535,7 @@ mod tests {
         (format!("http://{}", addr), key)
     }
 
-    /// A local mock of the AIsa upstream (POST /apis/v1/tavily/search).
+    /// A local mock of the AIsa upstream (POST the configured search route).
     /// Records every Authorization / X-AISA-Max-Price-USD header pair and
     /// request body it saw; answers with `status`, the given response
     /// headers and the given JSON body.
@@ -1539,7 +1549,7 @@ mod tests {
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_req = seen.clone();
         let app = axum::Router::new().route(
-            "/apis/v1/tavily/search",
+            "/search",
             axum::routing::post(
                 move |headers: axum::http::HeaderMap, req: axum::Json<serde_json::Value>| {
                     let seen_req = seen_req.clone();
@@ -1575,7 +1585,7 @@ mod tests {
         (format!("http://{}", addr), seen)
     }
 
-    /// A canned successful AIsa answer (Tavily shape).
+    /// A canned successful AIsa answer (search response shape).
     fn aisa_ok_body() -> serde_json::Value {
         json!({
             "query": "acme smartwatch complaints",
@@ -1650,6 +1660,7 @@ mod tests {
         let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
             "aisa-test-key".into(),
             mock_base,
+            "/search".into(),
             0.05,
             50,
         )))
@@ -1696,6 +1707,7 @@ mod tests {
         let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
             "aisa-test-key".into(),
             mock_base,
+            "/search".into(),
             0.05,
             50,
         )))
@@ -1712,7 +1724,7 @@ mod tests {
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert!(uuid::Uuid::parse_str(body["request_id"].as_str().unwrap()).is_ok());
-        assert_eq!(body["provider"], serde_json::json!("aisa-tavily"));
+        assert_eq!(body["provider"], serde_json::json!("aisa-search"));
         assert_eq!(body["query"], serde_json::json!("acme smartwatch complaints"));
         assert_eq!(body["results"].as_array().unwrap().len(), 2);
         let first = &body["results"][0];
@@ -1784,6 +1796,7 @@ mod tests {
         let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
             "aisa-test-key".into(),
             mock_base,
+            "/search".into(),
             0.05,
             50,
         )))
@@ -1818,6 +1831,7 @@ mod tests {
         let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
             "aisa-test-key".into(),
             mock_base,
+            "/search".into(),
             0.05,
             1, // cap 1: the refunded reservation must allow a retry
         )))
@@ -1872,6 +1886,7 @@ mod tests {
         let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
             "aisa-test-key".into(),
             mock_base,
+            "/search".into(),
             0.05,
             50,
         )))
@@ -1900,6 +1915,7 @@ mod tests {
         let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
             "aisa-test-key".into(),
             mock_base,
+            "/search".into(),
             0.05,
             2, // daily cap 2
         )))
@@ -2163,6 +2179,7 @@ mod tests {
         let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
             cfg.aisa_api_key.clone(),
             cfg.aisa_base_url.clone(),
+            cfg.aisa_search_path.clone(),
             cfg.aisa_max_call_usd,
             cfg.aisa_agent_daily_cap,
         )))
@@ -2187,7 +2204,7 @@ mod tests {
             body["results"].as_array().map(|r| r.len()).unwrap_or(0)
         );
         assert_eq!(status, reqwest::StatusCode::OK);
-        assert_eq!(body["provider"], serde_json::json!("aisa-tavily"));
+        assert_eq!(body["provider"], serde_json::json!("aisa-search"));
         assert!(
             !body["results"].as_array().unwrap().is_empty(),
             "live query must return results"
@@ -2236,7 +2253,7 @@ mod tests {
                 None,
                 None,
                 body,
-                "keenable-public",
+                "search-public",
                 false,
             );
         }
@@ -3088,7 +3105,7 @@ pub(crate) async fn handle_evidence_list(
         },
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3116,7 +3133,7 @@ pub(crate) async fn handle_evidence_create(
         Err(resp) => return resp,
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3149,7 +3166,7 @@ pub(crate) async fn handle_evidence_intake_review(
             Err(resp) => return resp,
         };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3175,7 +3192,7 @@ pub(crate) async fn handle_evidence_get(
         None => return missing_ctx_response(),
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3206,7 +3223,7 @@ pub(crate) async fn handle_evidence_patch(
         Err(resp) => return resp,
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3232,7 +3249,7 @@ pub(crate) async fn handle_evidence_delete(
         None => return missing_ctx_response(),
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3261,7 +3278,7 @@ pub(crate) async fn handle_evidence_search(
         Err(resp) => return resp,
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3289,7 +3306,7 @@ pub(crate) async fn handle_retention_list(
     };
     let workspace = query_param(req.uri(), "workspace");
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3319,7 +3336,7 @@ pub(crate) async fn handle_retention_policy_set(
         Err(resp) => return resp,
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3349,7 +3366,7 @@ pub(crate) async fn handle_retention_close(
         Err(resp) => return resp,
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3393,7 +3410,7 @@ pub(crate) async fn handle_audit_events(
         },
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3428,7 +3445,7 @@ pub(crate) async fn handle_monitor_create(
         Err(resp) => return resp,
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3452,7 +3469,7 @@ pub(crate) async fn handle_monitor_list(
         None => return missing_ctx_response(),
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3478,7 +3495,7 @@ pub(crate) async fn handle_monitor_delete(
         None => return missing_ctx_response(),
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3504,7 +3521,7 @@ pub(crate) async fn handle_monitor_check(
         None => return missing_ctx_response(),
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3569,7 +3586,7 @@ pub(crate) async fn handle_scope_create(
         Err(resp) => return resp,
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3594,7 +3611,7 @@ pub(crate) async fn handle_scope_list(
     };
     let workspace = query_param(req.uri(), "workspace");
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3619,7 +3636,7 @@ pub(crate) async fn handle_scope_get(
         None => return missing_ctx_response(),
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3644,7 +3661,7 @@ pub(crate) async fn handle_scope_delete(
         None => return missing_ctx_response(),
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3682,7 +3699,7 @@ pub(crate) async fn handle_policy_version_create(
         Err(resp) => return resp,
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3708,7 +3725,7 @@ pub(crate) async fn handle_policy_version_list(
     };
     let workspace = query_param(req.uri(), "workspace");
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3734,7 +3751,7 @@ pub(crate) async fn handle_policy_version_get(
         None => return missing_ctx_response(),
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3761,7 +3778,7 @@ pub(crate) async fn handle_authorization_review_list(
     let workspace = query_param(req.uri(), "workspace");
     let status = query_param(req.uri(), "status");
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3787,7 +3804,7 @@ pub(crate) async fn handle_authorization_review_get(
         None => return missing_ctx_response(),
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3821,7 +3838,7 @@ pub(crate) async fn handle_authorization_review_resolve(
             Err(resp) => return resp,
         };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3853,7 +3870,7 @@ pub(crate) async fn handle_advisory_scan(
             Err(resp) => return resp,
         };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3888,7 +3905,7 @@ pub(crate) async fn handle_advisory_verify(
         Err(resp) => return resp,
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3915,7 +3932,7 @@ pub(crate) async fn handle_findings_list(
     let workspace = query_param_decoded(req.uri(), "workspace");
     let status = query_param_decoded(req.uri(), "status");
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -3944,7 +3961,7 @@ pub(crate) async fn handle_report_draft(
         Err(resp) => return resp,
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -4043,7 +4060,7 @@ pub(crate) async fn handle_summarize(
         Err(resp) => return resp,
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -4080,7 +4097,7 @@ pub(crate) async fn handle_triage_draft(
         Err(resp) => return resp,
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -4126,7 +4143,7 @@ pub(crate) async fn handle_disclosure_create(
             Err(resp) => return resp,
         };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -4154,7 +4171,7 @@ pub(crate) async fn handle_disclosure_list(
     let status = query_param_decoded(req.uri(), "status");
     let channel = query_param(req.uri(), "channel");
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -4184,7 +4201,7 @@ pub(crate) async fn handle_disclosure_get(
         None => return missing_ctx_response(),
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -4217,7 +4234,7 @@ pub(crate) async fn handle_disclosure_patch(
             Err(resp) => return resp,
         };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
@@ -4244,7 +4261,7 @@ pub(crate) async fn handle_disclosure_export(
         None => return missing_ctx_response(),
     };
     let deps = core::Deps {
-        keenable: &state.keenable,
+        search: &state.search,
         firecrawl: &state.firecrawl,
         store: &state.store,
         limits: &state.limits,
