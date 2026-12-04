@@ -354,6 +354,45 @@ pub(crate) fn validate_history(req: &HistoryRequest) -> Result<HistoryQuery, Cor
 }
 
 /// POST /v1/research/history.
+/// Query parameters for one CDX lookup.
+///
+/// The limit is NEGATIVE on purpose: CDX reads a positive limit as "the
+/// first N captures" (oldest first), so a long-lived URL would answer with
+/// its ancient captures. `-N` returns the LAST N — the newest — which is
+/// what a history reader wants and what `dedupe_cap` keeps. One extra row
+/// is requested so a full window is detectable as truncated.
+///
+/// `gzip=false` because CDX gzips every answer by default, whatever the
+/// request headers say: the client sends no Accept-Encoding and has no
+/// decoder, so a gzipped body would parse as "no history" instead of
+/// failing loudly.
+pub(crate) fn cdx_query(
+    url: &str,
+    limit: u32,
+    collapse: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let want = limit.saturating_add(1);
+    let mut query: Vec<(&'static str, String)> = vec![
+        ("url", url.to_string()),
+        ("output", "json".into()),
+        ("fl", "timestamp,original,statuscode,digest,mimetype".into()),
+        ("limit", format!("-{}", want)),
+        ("gzip", "false".into()),
+    ];
+    if collapse != "none" {
+        query.push(("collapse", collapse.to_string()));
+    }
+    if let Some(f) = from {
+        query.push(("from", f.to_string()));
+    }
+    if let Some(t) = to {
+        query.push(("to", t.to_string()));
+    }
+    query
+}
+
 pub async fn history(
     deps: &Deps<'_>,
     req: &HistoryRequest,
@@ -361,24 +400,7 @@ pub async fn history(
 ) -> Result<HistoryOutcome, CoreError> {
     let (limit, collapse, from, to, nearest_to) = validate_history(req)?;
     let url = req.url.trim().to_string();
-
-    // Ask for one extra row so a full window is detectable as truncated.
-    let want = limit.saturating_add(1);
-    let mut query: Vec<(&str, String)> = vec![
-        ("url", url.clone()),
-        ("output", "json".into()),
-        ("fl", "timestamp,original,statuscode,digest,mimetype".into()),
-        ("limit", want.to_string()),
-    ];
-    if collapse != "none" {
-        query.push(("collapse", collapse.to_string()));
-    }
-    if let Some(f) = &from {
-        query.push(("from", f.clone()));
-    }
-    if let Some(t) = &to {
-        query.push(("to", t.clone()));
-    }
+    let query = cdx_query(&url, limit, collapse, from.as_deref(), to.as_deref());
 
     let resp = wayback_http()
         .get(cdx_url)
@@ -418,11 +440,10 @@ pub async fn history(
     // CDX answers an empty 200 with an empty body when there are no
     // captures; that is a valid "no history", not an error.
     let rows = parse_cdx(body.trim());
-    let total_before = rows.len();
-    let (snapshots, mut truncated) = dedupe_cap(rows, limit);
-    if total_before > want as usize {
-        truncated = true;
-    }
+    // CDX caps the answer at `want`, so `dedupe_cap`'s own overflow check
+    // is what detects a cut window; nothing to compare against the raw
+    // length here.
+    let (snapshots, truncated) = dedupe_cap(rows, limit);
     deps.metrics.record_provider(ROUTE_HISTORY, "wayback");
     let nearest = nearest_to.as_deref().and_then(|t| nearest(&snapshots, t));
     Ok(HistoryOutcome {
@@ -609,6 +630,38 @@ pub async fn map(deps: &Deps<'_>, req: &MapRequest) -> Result<MapOutcome, CoreEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The request must ask for the newest captures and for a plain body.
+    #[test]
+    fn cdx_query_asks_for_newest_captures_uncompressed() {
+        let q = cdx_query("https://acme.example/pricing", 10, "digest", None, None);
+        let get = |k: &str| {
+            q.iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(get("limit").as_deref(), Some("-11"), "newest window");
+        assert_eq!(get("gzip").as_deref(), Some("false"), "plain body");
+        assert_eq!(get("collapse").as_deref(), Some("digest"));
+        // A full window of 11 rows keeps 10 versions, so the extra row is
+        // what makes "there may be older captures" detectable.
+        assert_eq!(get("output").as_deref(), Some("json"));
+        let none = cdx_query(
+            "https://acme.example/pricing",
+            3,
+            "none",
+            Some("20240101"),
+            None,
+        );
+        let names: Vec<&str> = none.iter().map(|(n, _)| *n).collect();
+        assert!(!names.contains(&"collapse"), "collapse=none is omitted");
+        assert_eq!(
+            none.iter()
+                .find(|(n, _)| *n == "from")
+                .map(|(_, v)| v.as_str()),
+            Some("20240101")
+        );
+    }
 
     fn snap(ts: &str, digest: &str) -> Snapshot {
         Snapshot {

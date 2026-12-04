@@ -1971,6 +1971,11 @@ pub fn evidence_search(
 /// identical message (no cross-workspace existence leak). program ""
 /// clears the tag (untagged -> never purged by retention). Returns
 /// the updated record, same shape as GET.
+///
+/// The endpoint now goes through `intel::patch_with_intel`, which writes
+/// metadata, share and entity in one transaction; this metadata-only path
+/// stays as the unit-tested baseline for the PATCH semantics.
+#[cfg(test)]
 pub fn evidence_patch(
     deps: &Deps<'_>,
     id: &str,

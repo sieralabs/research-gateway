@@ -1320,6 +1320,12 @@ impl Store {
     /// one workspace. `program`: None = leave unchanged, Some("") =
     /// CLEAR the tag (untagged), Some(p) = set the tag. Id, url,
     /// markdown and content_hash are never touched.
+    ///
+    /// The PATCH endpoint no longer calls this: it writes metadata, share
+    /// and entity in one transaction (`evidence_patch_intel`) so a row is
+    /// never briefly shared with pre-sanitised text. Kept for the unit
+    /// tests that pin the metadata semantics on their own.
+    #[cfg(test)]
     pub fn evidence_update_meta(
         &self,
         workspace: &str,
@@ -4301,6 +4307,78 @@ impl Store {
         Ok(true)
     }
 
+    /// Patch one owned row in a SINGLE transaction: base metadata
+    /// (title/snippet/program), the share level and the entity tag land
+    /// together or not at all. The intel fields must not commit first: a
+    /// reader of a row that is being shared as `team` would otherwise see
+    /// the pre-sanitised text while the row is already shared. Returns
+    /// false when the id is unknown or owned by another workspace, with
+    /// nothing written.
+    // The wide signature mirrors `evidence_put`: one parameter per field
+    // keeps the SQL mapping explicit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evidence_patch_intel(
+        &self,
+        workspace: &str,
+        id: &str,
+        title: Option<&str>,
+        snippet: Option<&str>,
+        program: Option<&str>,
+        share: Option<&str>,
+        entity: Option<Option<&str>>,
+    ) -> Result<bool, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("evidence patch begin failed: {}", e))?;
+        // Ownership is checked before any write so a foreign id is a
+        // clean miss, never a partial intel update.
+        let owned: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM evidence WHERE id = ?1 AND workspace = ?2",
+                params![id, workspace],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("evidence patch lookup failed: {}", e))?;
+        if owned.is_none() {
+            return Ok(false);
+        }
+        if let Some(visibility) = share {
+            tx.execute(
+                "UPDATE evidence SET visibility = ?3 WHERE id = ?1 AND workspace = ?2",
+                params![id, workspace, visibility],
+            )
+            .map_err(|e| format!("visibility update failed: {}", e))?;
+        }
+        if let Some(entity) = entity {
+            tx.execute(
+                "UPDATE evidence SET entity = ?3 WHERE id = ?1 AND workspace = ?2",
+                params![id, workspace, entity],
+            )
+            .map_err(|e| format!("entity update failed: {}", e))?;
+        }
+        if title.is_some() || snippet.is_some() || program.is_some() {
+            tx.execute(
+                "UPDATE evidence SET
+                     title   = COALESCE(?1, title),
+                     snippet = COALESCE(?2, snippet),
+                     program = CASE WHEN ?3 IS NULL THEN program
+                                    WHEN ?3 = ''  THEN NULL
+                                    ELSE ?3 END
+                 WHERE id = ?4 AND workspace = ?5",
+                params![title, snippet, program, id, workspace],
+            )
+            .map_err(|e| format!("evidence meta update failed: {}", e))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("evidence patch commit failed: {}", e))?;
+        Ok(true)
+    }
+
     /// Evidence list under a read scope ("own", "team", "all") with the
     /// optional entity/source filters. `team` means rows OTHER agents
     /// shared; `all` is the caller's own rows plus every shared row.
@@ -5546,6 +5624,98 @@ mod intel_tests {
         let row = store.evidence_get(&id).unwrap();
         assert_eq!(row.visibility, "team");
         assert_eq!(row.entity.as_deref(), Some("acme.example"));
+    }
+
+    /// Text, share level and entity must land in one transaction: a
+    /// teammate never sees sanitised-in-place text on a row that was still
+    /// private mid-write, and a refused (foreign) patch writes nothing.
+    #[test]
+    fn patch_intel_applies_text_share_and_entity_together() {
+        let store = store("patch-intel");
+        let id = save(
+            &store,
+            "alpha",
+            "https://acme.example/p",
+            "P",
+            "raw intake notes",
+        );
+        assert!(
+            !store
+                .evidence_patch_intel(
+                    "beta",
+                    &id,
+                    Some("sanitised title"),
+                    Some("sanitised snippet"),
+                    None,
+                    Some("team"),
+                    Some(Some("acme.example")),
+                )
+                .unwrap(),
+            "another workspace cannot patch the row"
+        );
+        let row = store.evidence_get(&id).unwrap();
+        assert_eq!(row.visibility, "private", "the refused patch wrote nothing");
+        assert_eq!(row.snippet.as_deref(), Some("raw intake notes"));
+        assert!(row.entity.is_none());
+
+        assert!(store
+            .evidence_patch_intel(
+                "alpha",
+                &id,
+                Some("sanitised title"),
+                Some("sanitised snippet"),
+                None,
+                Some("team"),
+                Some(Some("acme.example")),
+            )
+            .unwrap());
+        let row = store.evidence_get(&id).unwrap();
+        assert_eq!(row.visibility, "team");
+        assert_eq!(row.title.as_deref(), Some("sanitised title"));
+        assert_eq!(row.snippet.as_deref(), Some("sanitised snippet"));
+        assert_eq!(row.entity.as_deref(), Some("acme.example"));
+    }
+
+    /// A failure in a later statement of the same patch rolls back the
+    /// share level too, so a row is never left shared after a failed PATCH.
+    #[test]
+    fn patch_intel_rolls_back_every_field_on_failure() {
+        let store = store("patch-intel-rollback");
+        let id = save(
+            &store,
+            "alpha",
+            "https://acme.example/r",
+            "R",
+            "raw intake notes",
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER patch_intel_boom BEFORE UPDATE OF title ON evidence
+                 WHEN new.title = 'boom'
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+
+        let err = store
+            .evidence_patch_intel(
+                "alpha",
+                &id,
+                Some("boom"),
+                Some("sanitised snippet"),
+                None,
+                Some("team"),
+                Some(Some("acme.example")),
+            )
+            .unwrap_err();
+        assert!(err.contains("evidence meta update failed"), "got: {}", err);
+
+        let row = store.evidence_get(&id).unwrap();
+        assert_eq!(row.visibility, "private", "the share level rolled back");
+        assert_eq!(row.snippet.as_deref(), Some("raw intake notes"));
+        assert!(row.entity.is_none(), "the entity rolled back");
     }
 
     /// Merging into an alias must land on the canonical name, and a merge

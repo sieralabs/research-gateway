@@ -154,6 +154,20 @@ pub(crate) fn parse_urls(raw: &str) -> Result<Vec<String>, CoreError> {
     Ok(urls)
 }
 
+/// Resolve the raw `entity` value of a request to the canonical name of
+/// the caller, or `None` when the field is absent or blank (leave the tag
+/// unchanged). Aliases resolve to their canonical target before writing.
+fn resolve_entity(deps: &Deps<'_>, entity: Option<&str>) -> Option<Option<String>> {
+    entity.map(|raw| {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            None
+        } else {
+            Some(deps.store.entity_resolve(deps.agent, raw))
+        }
+    })
+}
+
 /// Apply sharing/entity to one already-saved row (shared intel). Called
 /// after create and from the patch wrapper; `share` is validated by
 /// `parse_share` before this runs, so a bad value never reaches the DB.
@@ -164,14 +178,7 @@ pub fn apply_intel_meta(
     entity: Option<&str>,
 ) -> Result<(), CoreError> {
     let share = parse_share(share)?;
-    let entity = entity.map(|raw| {
-        let raw = raw.trim();
-        if raw.is_empty() {
-            None
-        } else {
-            Some(deps.store.entity_resolve(deps.agent, raw))
-        }
-    });
+    let entity = resolve_entity(deps, entity);
     if deps
         .store
         .evidence_set_intel_meta(
@@ -222,20 +229,31 @@ pub fn patch_with_intel(
     let has_meta =
         ext.base.title.is_some() || ext.base.snippet.is_some() || ext.base.program.is_some();
     let share = parse_share(ext.share.as_deref())?;
-    let entity = ext.entity.as_deref();
+    let entity = resolve_entity(deps, ext.entity.as_deref());
     if !has_meta && share.is_none() && entity.is_none() {
         return Err(CoreError::BadInput(
             "body must include at least one of title, snippet, program, share, or entity".into(),
         ));
     }
-    // Narrow the row before replacing its metadata: when this request makes
-    // a row private again, no reader may see the new text while the row is
-    // still shared. The store call is owner-scoped and atomic, so it also
-    // proves ownership: a teammate may read a shared row but never re-share
-    // it, and share+entity land together or not at all.
-    apply_intel_meta(deps, id, share.as_deref(), entity)?;
-    if has_meta {
-        crate::core::evidence_patch(deps, id, &ext.base)?;
+    // Text, share level and entity commit in ONE owner-scoped transaction:
+    // a reader sees the old text while the row is private, or the new text
+    // once it is shared — never the pre-sanitised text on a row that is
+    // already shared. It also proves ownership: a teammate may read a
+    // shared row but never patch (or re-share) it.
+    let applied = deps
+        .store
+        .evidence_patch_intel(
+            deps.agent,
+            id,
+            ext.base.title.as_deref().map(str::trim),
+            ext.base.snippet.as_deref().map(str::trim),
+            ext.base.program.as_deref().map(str::trim),
+            share.as_deref(),
+            entity.as_ref().map(|e| e.as_deref()),
+        )
+        .map_err(store_err)?;
+    if !applied {
+        return Err(CoreError::NotFound(format!("evidence {} not found", id)));
     }
     deps.store
         .evidence_get(id)
