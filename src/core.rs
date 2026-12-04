@@ -453,7 +453,7 @@ pub struct ParsedUrl {
     pub url: String,
 }
 
-fn parse_http_url(raw: &str) -> Option<ParsedUrl> {
+pub(crate) fn parse_http_url(raw: &str) -> Option<ParsedUrl> {
     // Minimal absolute-URL parser: scheme://host[:port]/path...
     let raw = raw.trim();
     let (scheme, rest) = raw.split_once("://")?;
@@ -531,6 +531,15 @@ async fn ssrf_check(parsed: &ParsedUrl) -> Result<(), CoreError> {
         return Err(CoreError::BadInput("url host does not resolve".to_string()));
     }
     Ok(())
+}
+
+/// Public-address guard for a caller-supplied URL that is about to be handed
+/// to an upstream crawler from the shared key pool (map): the same target
+/// boundary the fetch path applies before it scrapes.
+pub(crate) async fn guard_public_target(raw: &str) -> Result<(), CoreError> {
+    let parsed = parse_http_url(raw)
+        .ok_or_else(|| CoreError::BadInput("url must be an absolute http(s) URL".to_string()))?;
+    ssrf_check(&parsed).await
 }
 
 /// Firecrawl fallback allowlist: fallback ONLY for HTML pages. Skip for

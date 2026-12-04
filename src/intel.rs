@@ -154,16 +154,18 @@ pub(crate) fn parse_urls(raw: &str) -> Result<Vec<String>, CoreError> {
     Ok(urls)
 }
 
-/// Resolve the raw `entity` value of a request to the canonical name of
-/// the caller, or `None` when the field is absent or blank (leave the tag
-/// unchanged). Aliases resolve to their canonical target before writing.
-pub(crate) fn resolve_entity(deps: &Deps<'_>, entity: Option<&str>) -> Option<Option<String>> {
+/// Normalise the raw `entity` value of a request to the tag that will be
+/// written, or `None` when the field is absent or blank (leave the tag
+/// unchanged). Alias resolution is deliberately NOT done here: it happens
+/// inside the store's write transaction, so a concurrent `entity_merge`
+/// cannot land between resolution and write.
+pub(crate) fn resolve_entity(_deps: &Deps<'_>, entity: Option<&str>) -> Option<Option<String>> {
     entity.map(|raw| {
         let raw = raw.trim();
         if raw.is_empty() {
             None
         } else {
-            Some(deps.store.entity_resolve(deps.agent, raw))
+            Some(raw.to_string())
         }
     })
 }

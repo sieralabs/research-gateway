@@ -1099,6 +1099,13 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("cannot begin tx: {}", e))?;
 
+        // Alias resolution happens inside this IMMEDIATE transaction, so a
+        // concurrent entity_merge cannot commit between "resolve the name"
+        // and "write the tag": the row lands on the canonical entity the
+        // merge produced, never on a name that went stale in between.
+        let entity = entity.and_then(|raw| canonical_in_tx(&tx, workspace, raw));
+        let entity = entity.as_deref();
+
         let existing: Option<String> = tx
             .query_row(
                 "SELECT id FROM evidence WHERE content_hash = ?1 AND workspace = ?2",
@@ -4112,21 +4119,35 @@ fn intel_filters(
         vals.push(Value::Text(source.to_string()));
     }
     if let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) {
-        // Exact host, no subdomain wildcard: the four shapes of one host.
-        sql.push_str(
-            " AND (lower(e.url) = 'http://' || lower(?) \
-                OR lower(e.url) = 'https://' || lower(?) \
-                OR lower(e.url) LIKE 'http://' || lower(?) || '/%' \
-                OR lower(e.url) LIKE 'https://' || lower(?) || '/%')",
-        );
-        for _ in 0..4 {
+        // Exact host, no subdomain wildcard: every shape one host can take
+        // in a stored URL — bare, '/path', '?query', '#fragment', ':port'.
+        // Missing the query/fragment shapes hid the root page of a site
+        // whose evidence URL carried one.
+        let shapes = ["", "/%", "?%", "#%", ":%"];
+        let mut clauses: Vec<String> = Vec::with_capacity(shapes.len() * 2);
+        for scheme in ["http://", "https://"] {
+            for shape in shapes {
+                // '%' is a LIKE wildcard here on purpose; the host itself
+                // is bound as a parameter, never spliced into the SQL.
+                clauses.push(format!(
+                    "lower(e.url) LIKE '{}' || lower(?) || '{}'",
+                    scheme, shape
+                ));
+            }
+        }
+        sql.push_str(" AND (");
+        sql.push_str(&clauses.join(" OR "));
+        sql.push(')');
+        for _ in 0..clauses.len() {
             vals.push(Value::Text(host.to_string()));
         }
     }
     if let Some(url) = url.map(str::trim).filter(|u| !u.is_empty()) {
         // URL filter is a case-insensitive substring, which covers both
         // "this page" (exact url=) and "this section" (path fragment).
-        sql.push_str(" AND lower(e.url) LIKE '%' || lower(?) || '%'");
+        // instr() compares literally: a URL containing '%' or '_' must not
+        // behave like a LIKE pattern.
+        sql.push_str(" AND instr(lower(e.url), lower(?)) > 0");
         vals.push(Value::Text(url.to_string()));
     }
     (sql, vals)
@@ -4143,6 +4164,18 @@ fn intel_terms(query: &str) -> Vec<String> {
         .take(8)
         .map(|t| t.to_string())
         .collect()
+}
+
+/// True when the FTS index actually holds rows. A database created before
+/// the index existed has the virtual table but no rows: `MATCH` then answers
+/// "nothing" for every query, so an empty result must fall through to LIKE
+/// instead of answering a false empty page.
+fn fts_index_populated(conn: &Connection) -> bool {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM evidence_fts)", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map(|v| v != 0)
+    .unwrap_or(true)
 }
 
 /// Escape HTML metacharacters so stored page text can never inject markup
@@ -4253,6 +4286,17 @@ fn resolve_alias(conn: &Connection, workspace: &str, name: &str) -> String {
     .ok()
     .flatten()
     .unwrap_or_else(|| name.to_string())
+}
+
+/// Canonical entity name for a raw tag, resolved on the caller's
+/// transaction so the read and the write it feeds cannot be separated by a
+/// concurrent `entity_merge`. A blank tag clears the tag (`None`).
+fn canonical_in_tx(tx: &Connection, workspace: &str, raw: &str) -> Option<String> {
+    let raw = raw.trim().to_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(resolve_alias(tx, workspace, &raw))
 }
 
 impl Store {
@@ -4415,9 +4459,13 @@ impl Store {
             .map_err(|e| format!("visibility update failed: {}", e))?;
         }
         if let Some(entity) = entity {
+            // Resolve the alias inside the transaction: a concurrent merge
+            // cannot commit between resolving and writing, so the row is
+            // tagged with the canonical name the merge produced.
+            let resolved = entity.and_then(|raw| canonical_in_tx(&tx, workspace, raw));
             tx.execute(
                 "UPDATE evidence SET entity = ?3 WHERE id = ?1 AND workspace = ?2",
-                params![id, workspace, entity],
+                params![id, workspace, resolved],
             )
             .map_err(|e| format!("entity update failed: {}", e))?;
         }
@@ -4490,55 +4538,66 @@ impl Store {
         let mut fts_vals = base_vals.clone();
         fts_vals.push(Value::Text(expr.clone()));
 
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT e.id, e.workspace, e.url, e.title, e.snippet, e.fetched_at,
-                        e.published_at, e.source, e.visibility, e.entity,
-                        -bm25(evidence_fts, 10.0, 5.0, 1.0) AS rank,
-                        snippet(evidence_fts, 1, '<em>', '</em>', '…', 16) AS hl
-                 FROM evidence e{}{} AND evidence_fts MATCH ?
-                 ORDER BY rank DESC, e.fetched_at DESC, e.id DESC LIMIT ?",
-                join, base_sql
-            ))
-            .map_err(|e| format!("intel search prepare failed: {}", e))?;
-        let mut args = fts_vals.clone();
-        args.push(Value::Integer(limit as i64));
-        let ranked: rusqlite::Result<Vec<IntelHit>> = stmt
-            .query_map(params_from_iter(args), |r| {
-                Ok(IntelHit {
-                    id: r.get(0)?,
-                    workspace: r.get(1)?,
-                    url: r.get(2)?,
-                    title: r.get(3)?,
-                    snippet: r.get(4)?,
-                    fetched_at: r.get(5)?,
-                    published_at: r.get(6)?,
-                    source: r.get(7)?,
-                    visibility: r
-                        .get::<_, Option<String>>(8)?
-                        .unwrap_or_else(|| EVIDENCE_VISIBILITY_PRIVATE.to_string()),
-                    entity: r.get(9)?,
-                    score: r
-                        .get::<_, Option<f64>>(10)?
-                        .map(|s| (s * 1000.0).round() / 1000.0),
-                    highlight: r.get::<_, Option<String>>(11)?,
+        // snippet() marks the matched range with U+0001 / U+0002 instead of
+        // literal tags, so escape_html() can run over the whole string
+        // (stored text is untrusted) before the markers become <em>.
+        let mut fts_hits: Option<(Vec<IntelHit>, i64)> = None;
+        if let Ok(mut stmt) = conn.prepare(&format!(
+            "SELECT e.id, e.workspace, e.url, e.title, e.snippet, e.fetched_at,
+                    e.published_at, e.source, e.visibility, e.entity,
+                    -bm25(evidence_fts, 10.0, 5.0, 1.0) AS rank,
+                    snippet(evidence_fts, 1, char(1), char(2), '…', 16) AS hl
+             FROM evidence e{}{} AND evidence_fts MATCH ?
+             ORDER BY rank DESC, e.fetched_at DESC, e.id DESC LIMIT ?",
+            join, base_sql
+        )) {
+            let mut args = fts_vals.clone();
+            args.push(Value::Integer(limit as i64));
+            if let Ok(rows) = stmt
+                .query_map(params_from_iter(args), |r| {
+                    Ok(IntelHit {
+                        id: r.get(0)?,
+                        workspace: r.get(1)?,
+                        url: r.get(2)?,
+                        title: r.get(3)?,
+                        snippet: r.get(4)?,
+                        fetched_at: r.get(5)?,
+                        published_at: r.get(6)?,
+                        source: r.get(7)?,
+                        visibility: r
+                            .get::<_, Option<String>>(8)?
+                            .unwrap_or_else(|| EVIDENCE_VISIBILITY_PRIVATE.to_string()),
+                        entity: r.get(9)?,
+                        score: r
+                            .get::<_, Option<f64>>(10)?
+                            .map(|s| (s * 1000.0).round() / 1000.0),
+                        highlight: r.get::<_, Option<String>>(11)?.map(|s| {
+                            escape_html(&s)
+                                .replace('\u{1}', "<em>")
+                                .replace('\u{2}', "</em>")
+                        }),
+                    })
                 })
-            })
-            .and_then(|rows| rows.collect());
-        if let Ok(mut rows) = ranked {
-            let total: i64 = conn
-                .query_row(
-                    &format!(
-                        "SELECT count(*) FROM evidence e{}{} AND evidence_fts MATCH ?",
-                        join, base_sql
-                    ),
-                    params_from_iter(fts_vals),
-                    |r| r.get(0),
-                )
-                .unwrap_or(rows.len() as i64);
-            // The FTS table may be present but empty (DB created before
-            // the index was built): fall through to LIKE in that case.
-            if !rows.is_empty() || total == 0 {
+                .and_then(|rows| rows.collect())
+            {
+                let total: i64 = conn
+                    .query_row(
+                        &format!(
+                            "SELECT count(*) FROM evidence e{}{} AND evidence_fts MATCH ?",
+                            join, base_sql
+                        ),
+                        params_from_iter(fts_vals),
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                fts_hits = Some((rows, total));
+            }
+        }
+        if let Some((mut rows, total)) = fts_hits {
+            // A present-but-empty index (DB created before the index was
+            // ever filled) answers "no match" for every query: that state
+            // must fall through to LIKE instead of returning an empty page.
+            if !rows.is_empty() || total > 0 || fts_index_populated(&conn) {
                 rows.truncate(limit as usize);
                 return Ok((rows, total as usize, "fts"));
             }
@@ -6117,6 +6176,106 @@ mod intel_tests {
             )
             .unwrap();
         assert!(host_hits.is_empty());
+    }
+
+    /// Host filter covers every shape an authority can take in a stored URL
+    /// (bare, '/', '?', '#', ':port') without letting a subdomain or a
+    /// lookalike host in, and the url filter compares literally instead of
+    /// treating '%' / '_' in a URL as LIKE wildcards.
+    #[test]
+    fn host_filter_matches_every_authority_shape() {
+        let store = store("hostshapes");
+        for (i, url) in [
+            "https://acme.example",
+            "https://acme.example/",
+            "https://acme.example?utm=1",
+            "https://acme.example#top",
+            "https://acme.example:8443/x",
+            "https://blog.acme.example/x",
+            "https://acme.example.evil/x",
+            "https://acme.example/sale-100%off",
+        ]
+        .iter()
+        .enumerate()
+        {
+            save(
+                &store,
+                "alpha",
+                url,
+                &format!("Policy page {}", i),
+                &format!("pricing policy {} {}", i, url),
+            );
+        }
+
+        let hits = |filter: IntelFilter<'_>| {
+            let (rows, _, _) = store
+                .evidence_search_ranked("alpha", &filter, "policy", 20)
+                .unwrap();
+            let mut urls: Vec<String> = rows.into_iter().map(|r| r.url).collect();
+            urls.sort();
+            urls
+        };
+
+        let mine = hits(IntelFilter {
+            host: Some("acme.example"),
+            ..intel_scope(EVIDENCE_SCOPE_ALL)
+        });
+        assert_eq!(
+            mine,
+            vec![
+                "https://acme.example".to_string(),
+                "https://acme.example#top".to_string(),
+                "https://acme.example/".to_string(),
+                "https://acme.example/sale-100%off".to_string(),
+                "https://acme.example:8443/x".to_string(),
+                "https://acme.example?utm=1".to_string(),
+            ],
+            "exact host only: no subdomain, no lookalike suffix"
+        );
+
+        let literal = hits(IntelFilter {
+            url: Some("%off"),
+            ..intel_scope(EVIDENCE_SCOPE_ALL)
+        });
+        assert_eq!(
+            literal,
+            vec!["https://acme.example/sale-100%off".to_string()]
+        );
+    }
+
+    /// Stored page text is untrusted: the highlight may add <em> around the
+    /// matched words, but any markup the page itself contained is escaped.
+    /// The highlighted column is `snippet` (FTS column 1), which is why the
+    /// markup sits in the body here.
+    #[test]
+    fn search_highlight_escapes_stored_markup() {
+        let store = store("highlight");
+        save(
+            &store,
+            "alpha",
+            "https://acme.example/x",
+            "Policy page",
+            "<script>alert('pricing')</script> pricing note",
+        );
+        let (rows, _, engine) = store
+            .evidence_search_ranked("alpha", &intel_scope(EVIDENCE_SCOPE_ALL), "pricing", 5)
+            .unwrap();
+        assert_eq!(engine, "fts");
+        let hl = rows[0]
+            .highlight
+            .clone()
+            .expect("a hit carries a highlight");
+        assert!(
+            !hl.contains("<script>"),
+            "stored markup must be escaped: {}",
+            hl
+        );
+        assert!(
+            hl.contains("&lt;script&gt;"),
+            "escaped markup stays: {}",
+            hl
+        );
+        assert!(hl.contains("<em>"), "the match is still marked: {}", hl);
     }
 
     /// Entity merge: one transaction re-tags evidence, repoints aliases

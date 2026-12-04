@@ -559,6 +559,13 @@ pub(crate) fn validate_map(req: &MapRequest) -> Result<(u32, bool), CoreError> {
 /// POST /v1/research/map.
 pub async fn map(deps: &Deps<'_>, req: &MapRequest) -> Result<MapOutcome, CoreError> {
     let (limit, sitemap_only) = validate_map(req)?;
+    let url = req.url.trim().to_string();
+    // Same target boundary as the fetch path: a caller-chosen URL is handed
+    // to a crawler that runs from the gateway's shared upstream credentials,
+    // so private/loopback/link-local targets are refused here too — before
+    // the key check, so a private target is refused even when map is
+    // unconfigured.
+    crate::core::guard_public_target(&url).await?;
     if !deps.firecrawl.is_configured() {
         return Err(CoreError::Upstream {
             timeout: false,
@@ -566,7 +573,6 @@ pub async fn map(deps: &Deps<'_>, req: &MapRequest) -> Result<MapOutcome, CoreEr
             retry_after_s: None,
         });
     }
-    let url = req.url.trim().to_string();
     // Same admission controls as the scrape fallback: map is a Firecrawl
     // call, so it spends the shared per-minute budget, takes one of the
     // parallel slots, and is counted in the per-agent credit ledger.

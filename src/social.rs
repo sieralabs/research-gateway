@@ -653,10 +653,23 @@ pub async fn x_search(
     }
 
     let body = call.body.unwrap_or(Value::Null);
+    // The call reached the upstream and was billed, so its cost is booked
+    // before any branch that answers from the fallback: an unrecognised
+    // envelope must not erase real spend from the ledger.
+    if let Some(micros) = call.cost_micros {
+        if let Err(e) = deps.store.aisa_add_cost(deps.agent, &day, micros as i64) {
+            tracing::warn!(event = "aisa_cost_record_failed", error = %e, "x");
+        }
+    }
     if envelope_items(&body).is_none() {
         // A 200 with an envelope we do not recognise is a route failure;
         // answering "0 posts" would silently claim the topic has no posts.
         tracing::warn!(event = "x_envelope_unrecognised", "x");
+        // No usable result came back, so the daily lookup is refunded; the
+        // monetary cost above stays because the upstream did the work.
+        if let Err(e) = deps.store.aisa_refund_lookup(deps.agent, &day) {
+            tracing::warn!(event = "aisa_usage_refund_failed", error = %e, "x");
+        }
         return fallback_search(
             deps,
             &query,
@@ -667,11 +680,6 @@ pub async fn x_search(
             client.daily_cap(),
         )
         .await;
-    }
-    if let Some(micros) = call.cost_micros {
-        if let Err(e) = deps.store.aisa_add_cost(deps.agent, &day, micros as i64) {
-            tracing::warn!(event = "aisa_cost_record_failed", error = %e, "x");
-        }
     }
     deps.metrics.record_provider(ROUTE_SOCIAL_X, "aisa-x");
 
