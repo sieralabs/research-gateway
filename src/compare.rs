@@ -234,7 +234,9 @@ pub struct WatchListOutcome {
 #[derive(Debug, Clone, Serialize)]
 pub struct ChangeItem {
     pub item_id: String,
-    pub evidence_id: String,
+    /// None when the capture behind this change was purged and the poll
+    /// must not recreate it; clients see an explicit null.
+    pub evidence_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -498,10 +500,24 @@ fn is_empty_value(value: &Value, field_schema: Option<&Value>) -> bool {
             let sentinel = t.eq_ignore_ascii_case("null") || t.eq_ignore_ascii_case("unknown");
             sentinel && !schema_allows(field_schema, t)
         }
-        Value::Array(a) => a.is_empty(),
-        Value::Object(o) => o.is_empty(),
+        Value::Array(a) => a.is_empty() && !schema_allows_value(field_schema, value),
+        Value::Object(o) => o.is_empty() && !schema_allows_value(field_schema, value),
         _ => false,
     }
+}
+
+/// True when the field schema names this exact JSON value as an answer
+/// (enum member or const), so `[]` for `{"const":[]}` is data, not a miss.
+fn schema_allows_value(field_schema: Option<&Value>, candidate: &Value) -> bool {
+    let Some(schema) = field_schema else {
+        return false;
+    };
+    if let Some(list) = schema.get("enum").and_then(Value::as_array) {
+        if list.iter().any(|v| v == candidate) {
+            return true;
+        }
+    }
+    schema.get("const").map(|c| c == candidate).unwrap_or(false)
 }
 
 /// True when the field schema lists this exact string as an allowed value
@@ -813,7 +829,10 @@ async fn profile_one(
     } else {
         match deps.store.evidence_put(
             deps.agent,
-            &markdown,
+            // The requested URL is part of the dedup key: two pages that
+            // return byte-identical markdown keep their own row, so a
+            // profile never cites the other page's capture.
+            &format!("{}\n{}", requested, markdown),
             requested,
             Some(final_url.as_str()),
             item.title.as_deref(),
@@ -880,13 +899,26 @@ async fn profile_one(
     // that was stored reports the citations that were actually committed
     // (a capture purged mid-request leaves none), never the pre-insert view.
     let (profile_id, status, error, evidence_id, fields) = match stored {
-        Ok(row) => (
-            row.id,
-            status,
-            error,
-            row.evidence_id,
-            parse_fields(&row.fields_json),
-        ),
+        Ok(row) => {
+            // The row is authoritative: when its citation was gone at insert
+            // time the store downgraded it, and the caller is told to retry
+            // rather than handed an uncited "ok".
+            let downgraded = status != "failed" && row.status == "failed";
+            (
+                row.id,
+                row.status.clone(),
+                if downgraded {
+                    Some(profile_error(
+                        "evidence_purged",
+                        "the capture behind this profile was purged mid-request; retry the extraction",
+                    ))
+                } else {
+                    error
+                },
+                row.evidence_id,
+                parse_fields(&row.fields_json),
+            )
+        }
         Err(e) => {
             tracing::warn!(event = "profile_save_failed", error = %e, "profiles");
             (
@@ -1494,7 +1526,11 @@ async fn page_changes(
             version.id.clone()
         };
         let evidence_id = match deps.store.watch_item_get(&watch.id, &item_id) {
-            Some(id) => id,
+            // Already linked by an earlier page: reuse the citation.
+            Some(Some(id)) => Some(id),
+            // The capture was purged and a purge marker is in place: report
+            // the change with no citation instead of recreating it.
+            Some(None) => None,
             None => {
                 let capture = version_capture(&watch.target, &item_id, version);
                 match deps.store.evidence_put(
@@ -1513,17 +1549,19 @@ async fn page_changes(
                         // The mapping is what makes a later poll idempotent:
                         // if it is not stored, stop before the cursor moves
                         // and let the retry serve this change again.
-                        if let Err(e) = deps
+                        match deps
                             .store
                             .watch_item_put(deps.agent, &watch.id, &item_id, &id)
                         {
-                            tracing::warn!(event = "watch_item_save_failed", error = %e, "watch");
-                            return Err(CoreError::upstream(format!(
-                                "could not record change {} for this watch; retry this page with the same cursor: {}",
-                                item_id, e
-                            )));
+                            Ok(citation) => citation,
+                            Err(e) => {
+                                tracing::warn!(event = "watch_item_save_failed", error = %e, "watch");
+                                return Err(CoreError::upstream(format!(
+                                    "could not record change {} for this watch; retry this page with the same cursor: {}",
+                                    item_id, e
+                                )));
+                            }
                         }
-                        id
                     }
                     Err(e) => {
                         // Stop before the cursor moves past this change: a
@@ -1588,7 +1626,8 @@ async fn topic_changes(
         }
         let item_id = format!("{}|{}", result.url, result.matched_at);
         let evidence_id = match deps.store.watch_item_get(&watch.id, &item_id) {
-            Some(id) => id,
+            Some(Some(id)) => Some(id),
+            Some(None) => None,
             None => {
                 let title = result.title.clone().unwrap_or_default();
                 let snippet = result.summary.clone().unwrap_or_default();
@@ -1609,17 +1648,19 @@ async fn topic_changes(
                         // The mapping is what makes a later poll idempotent:
                         // if it is not stored, stop before the cursor moves
                         // and let the retry serve this change again.
-                        if let Err(e) = deps
+                        match deps
                             .store
                             .watch_item_put(deps.agent, &watch.id, &item_id, &id)
                         {
-                            tracing::warn!(event = "watch_item_save_failed", error = %e, "watch");
-                            return Err(CoreError::upstream(format!(
-                                "could not record change {} for this watch; retry this page with the same cursor: {}",
-                                item_id, e
-                            )));
+                            Ok(citation) => citation,
+                            Err(e) => {
+                                tracing::warn!(event = "watch_item_save_failed", error = %e, "watch");
+                                return Err(CoreError::upstream(format!(
+                                    "could not record change {} for this watch; retry this page with the same cursor: {}",
+                                    item_id, e
+                                )));
+                            }
                         }
-                        id
                     }
                     Err(e) => {
                         // Stop before the cursor moves past this change: a
@@ -1856,6 +1897,22 @@ mod tests {
         assert!(is_empty_value(&json!("null"), Some(&allows_unknown)));
         let allows_null = json!({ "const": "null" });
         assert!(!is_empty_value(&json!("null"), Some(&allows_null)));
+    }
+
+    /// Round 6: `[]` and `{}` are answers when the schema names them, so a
+    /// "no public prices" extraction is data rather than a missing field.
+    #[test]
+    fn a_schema_allowed_empty_container_is_a_real_answer() {
+        let allows_empty_list = json!({ "type": "array", "const": [] });
+        assert!(!is_empty_value(&json!([]), Some(&allows_empty_list)));
+        assert!(!is_empty_value(&json!([1]), Some(&allows_empty_list)));
+
+        let allows_empty_object = json!({ "type": "object", "enum": [{}] });
+        assert!(!is_empty_value(&json!({}), Some(&allows_empty_object)));
+
+        // Without a matching schema the empty container stays a miss.
+        assert!(is_empty_value(&json!([]), Some(&allows_empty_object)));
+        assert!(is_empty_value(&json!([]), None));
     }
 
     #[test]

@@ -4906,14 +4906,29 @@ mod tests {
         spawn_mock_compare_provider_counting_deletes().await.0
     }
 
+    /// The mock plus its captured `/v1/monitors` create bodies.
+    async fn spawn_mock_compare_provider_capturing_creates(
+    ) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let (base, _, creates) = spawn_mock_compare_provider_counting_deletes().await;
+        (base, creates)
+    }
+
     /// The same mock, plus a counter of `DELETE /v1/monitors/{id}` calls so a
     /// test can prove an orphaned monitor is cleaned up.
-    async fn spawn_mock_compare_provider_counting_deletes(
-    ) -> (String, Arc<std::sync::atomic::AtomicU64>) {
+    async fn spawn_mock_compare_provider_counting_deletes() -> (
+        String,
+        Arc<std::sync::atomic::AtomicU64>,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
         use std::sync::atomic::{AtomicU64, Ordering};
         let counter = Arc::new(AtomicU64::new(0));
         let deletes = Arc::new(AtomicU64::new(0));
         let delete_counter = deletes.clone();
+        // Create bodies, so a test can prove the domain filter really was
+        // serialized rather than dropped on the way to the provider.
+        let creates: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let create_bodies = creates.clone();
 
         async fn mock_fetch(
             axum::Json(body): axum::Json<serde_json::Value>,
@@ -5023,6 +5038,10 @@ mod tests {
                 "/v1/monitors",
                 axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
                     let n = create_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    create_bodies
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(body.clone());
                     async move {
                         // Enforce the contract the live provider enforces
                         // (probed 2026-12-04): the schedule is `{type,
@@ -5100,7 +5119,7 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        (format!("http://{}", addr), deletes)
+        (format!("http://{}", addr), deletes, creates)
     }
 
     async fn spawn_test_app_with_provider(
@@ -5322,7 +5341,7 @@ mod tests {
     /// upstream monitor behind: the create call deletes it before returning.
     #[tokio::test]
     async fn watch_create_cleans_up_the_monitor_when_the_store_refuses() {
-        let (provider, deletes) = spawn_mock_compare_provider_counting_deletes().await;
+        let (provider, deletes, _creates) = spawn_mock_compare_provider_counting_deletes().await;
         let (base, key, state) = spawn_test_app_with_provider(provider).await;
         for i in 0..store::WATCH_CAP_PER_WORKSPACE {
             state
@@ -5470,7 +5489,7 @@ mod tests {
 
     #[tokio::test]
     async fn watch_topic_honours_the_importance_floor() {
-        let provider = spawn_mock_compare_provider().await;
+        let (provider, creates) = spawn_mock_compare_provider_capturing_creates().await;
         let (base, key, _state) = spawn_test_app_with_provider(provider).await;
         let client = reqwest::Client::new();
 
@@ -5491,6 +5510,16 @@ mod tests {
         let watch_id = body["watch"]["watch_id"].as_str().unwrap();
         assert_eq!(body["watch"]["min_importance"], serde_json::json!(4));
         assert_eq!(body["watch"]["interval"], serde_json::json!("12h"));
+
+        // The domain filter has to reach the provider: the mock only
+        // rejects the wrong field name, so assert the value itself.
+        let sent = creates.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(sent.len(), 1, "one monitor was created");
+        assert_eq!(
+            sent[0]["search"]["include_domains"],
+            serde_json::json!(["rival.example"]),
+            "the topic domain filter must be serialized as search.include_domains"
+        );
 
         let resp = client
             .get(format!("{}/v1/research/watch/{}/changes", base, watch_id))

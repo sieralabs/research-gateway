@@ -345,7 +345,12 @@ pub struct ProviderAnswerError {
 // ---------------------------------------------------------------------------
 
 pub struct SearchProviderClient {
+    /// Public endpoints: ordinary redirects are followed.
     http: reqwest::Client,
+    /// Keyed endpoints: redirects are never followed, because the API key
+    /// rides in a header and reqwest only strips Authorization-style
+    /// headers on a cross-host hop (x-api-key would travel with it).
+    http_keyed: reqwest::Client,
     /// API root of the search provider (SEARCH_API_BASE_URL; operator
     /// set, no default in this repo). All endpoint URLs are derived
     /// from it. Not a secret.
@@ -365,6 +370,11 @@ impl SearchProviderClient {
                 .timeout(Duration::from_secs(30))
                 .build()
                 .expect("reqwest client"),
+            http_keyed: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("reqwest keyed client"),
             base_url: base_url.trim().trim_end_matches('/').to_string(),
             title_header: title_header.trim().to_string(),
             api_key,
@@ -425,7 +435,7 @@ impl SearchProviderClient {
         body: &ProviderSearchBody,
     ) -> UpstreamOutcome<Vec<ProviderSearchItem>> {
         let out: UpstreamOutcome<ProviderSearchResponse> = send_json(
-            &self.http,
+            &self.http_keyed,
             &self.url(SEARCH_KEYED_SEARCH_PATH),
             self.keyed_headers(),
             body,
@@ -479,7 +489,7 @@ impl SearchProviderClient {
                 .map(|max_age_hours| ProviderFetchRetrieval { max_age_hours }),
         };
         let out: UpstreamOutcome<ProviderFetchResponse> = send_json(
-            &self.http,
+            &self.http_keyed,
             &self.url(SEARCH_KEYED_FETCH_PATH),
             self.keyed_headers(),
             &body,
@@ -532,7 +542,7 @@ impl SearchProviderClient {
             retrieval: None,
         };
         let out: UpstreamOutcome<ProviderFetchResponse> = send_json(
-            &self.http,
+            &self.http_keyed,
             &self.url(SEARCH_KEYED_FETCH_PATH),
             self.keyed_headers(),
             &body,
@@ -550,7 +560,7 @@ impl SearchProviderClient {
             };
         }
         let req = self
-            .http
+            .http_keyed
             .post(self.monitor_url(""))
             .headers(self.keyed_headers())
             .json(body);
@@ -564,7 +574,7 @@ impl SearchProviderClient {
             };
         }
         let req = self
-            .http
+            .http_keyed
             .delete(self.monitor_url(&format!("/{}", encode_seg(id))))
             .headers(self.keyed_headers());
         monitor_unit(req).await
@@ -591,7 +601,7 @@ impl SearchProviderClient {
             url.push_str("&cursor=");
             url.push_str(&encode_seg(c));
         }
-        let req = self.http.get(url).headers(self.keyed_headers());
+        let req = self.http_keyed.get(url).headers(self.keyed_headers());
         monitor_json(req).await
     }
 
@@ -621,7 +631,7 @@ impl SearchProviderClient {
             url.push_str("&cursor=");
             url.push_str(&encode_seg(c));
         }
-        let req = self.http.get(url).headers(self.keyed_headers());
+        let req = self.http_keyed.get(url).headers(self.keyed_headers());
         monitor_json(req).await
     }
 
@@ -825,7 +835,8 @@ async fn monitor_json<T: serde::de::DeserializeOwned>(
         // Keep what the provider actually said about the quota instead of
         // flattening every 402 into one fixed sentence.
         let (provider_code, provider_message) = provider_error_of(&body);
-        let code = if provider_code == "upstream_rejected" {
+        let generic = provider_code == "upstream_rejected";
+        let code = if generic {
             "provider_quota".to_string()
         } else {
             provider_code
@@ -833,10 +844,11 @@ async fn monitor_json<T: serde::de::DeserializeOwned>(
         return MonitorCall::Rejected {
             status,
             code,
-            message: format!(
-                "provider credits are exhausted for this organization: {}",
+            message: if generic {
+                "provider credits are exhausted for this organization".to_string()
+            } else {
                 provider_message
-            ),
+            },
         };
     }
     if !(200..300).contains(&status) {

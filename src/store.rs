@@ -553,6 +553,7 @@ impl Store {
                  watch_id    TEXT NOT NULL,
                  item_key    TEXT NOT NULL,
                  evidence_id TEXT,
+                 purged      INTEGER NOT NULL DEFAULT 0,
                  saved_at    INTEGER NOT NULL,
                  PRIMARY KEY (watch_id, item_key)
              );
@@ -627,6 +628,13 @@ impl Store {
                  added_at  INTEGER NOT NULL,
                  PRIMARY KEY (workspace, alias)
              )",
+            [],
+        );
+        // watch_items.purged: 1 marks a change whose capture retention
+        // removed, so a later /changes poll reports it without a citation
+        // instead of recreating the evidence as an untagged row.
+        let _ = conn.execute(
+            "ALTER TABLE watch_items ADD COLUMN purged INTEGER NOT NULL DEFAULT 0",
             [],
         );
         let store = Store {
@@ -1535,10 +1543,14 @@ impl Store {
         )
         .map_err(|e| format!("profile citation update failed: {}", e))?;
         tx.execute(
-            "DELETE FROM watch_items WHERE evidence_id = ?1",
+            // Purge marker, not a delete: a later /changes poll must report
+            // the change with no citation rather than recreate the capture.
+            "UPDATE watch_items
+                SET evidence_id = NULL, purged = 1
+              WHERE evidence_id = ?1",
             params![id],
         )
-        .map_err(|e| format!("watch item delete failed: {}", e))?;
+        .map_err(|e| format!("watch item purge marker failed: {}", e))?;
         tx.execute(
             "DELETE FROM evidence WHERE id = ?1 AND workspace = ?2",
             params![id, workspace],
@@ -1967,10 +1979,12 @@ impl Store {
                 // drop the change links and null the profile citations in
                 // the same transaction, so nothing points at a purged row.
                 tx.execute(
-                    "DELETE FROM watch_items WHERE evidence_id = ?1",
+                    "UPDATE watch_items
+                        SET evidence_id = NULL, purged = 1
+                      WHERE evidence_id = ?1",
                     params![ev_id],
                 )
-                .map_err(|e| format!("retention watch item delete failed: {}", e))?;
+                .map_err(|e| format!("retention watch item purge marker failed: {}", e))?;
                 // profiles.fields_json is compact serde output, so a
                 // citation is a literal fragment rather than a legend.
                 let needle = format!("\"evidence_id\":\"{}\"", ev_id);
@@ -5141,6 +5155,7 @@ impl Store {
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| format!("profile tx failed: {}", e))?;
+        let mut effective_status = status.to_string();
         let evidence_id = match evidence_id {
             Some(ev) => {
                 let exists: i64 = tx
@@ -5153,6 +5168,10 @@ impl Store {
                 if exists > 0 {
                     Some(ev.to_string())
                 } else {
+                    // The capture the status was decided from is gone, so an
+                    // `ok` row would be uncited: store and report it failed
+                    // instead, with a retryable error the caller can surface.
+                    effective_status = "failed".to_string();
                     None
                 }
             }
@@ -5177,7 +5196,7 @@ impl Store {
                 schema_json,
                 fields_json,
                 evidence_id,
-                status,
+                effective_status,
                 created_at
             ],
         )
@@ -5190,7 +5209,7 @@ impl Store {
             profile_kind: profile_kind.to_string(),
             fields_json,
             evidence_id,
-            status: status.to_string(),
+            status: effective_status,
         })
     }
 
@@ -5370,9 +5389,10 @@ impl Store {
         Ok(removed > 0)
     }
 
-    /// Evidence id already saved for one provider change (dedup: a
-    /// second /changes call returns the same evidence ids).
-    pub fn watch_item_get(&self, watch_id: &str, item_key: &str) -> Option<String> {
+    /// Save state for one provider change: `Some(id)` = cited capture,
+    /// `Some(None)` = the capture was purged (report, never recreate),
+    /// `None` = this change was never saved.
+    pub fn watch_item_get(&self, watch_id: &str, item_key: &str) -> Option<Option<String>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
             "SELECT evidence_id FROM watch_items WHERE watch_id = ?1 AND item_key = ?2",
@@ -5380,23 +5400,36 @@ impl Store {
             |r| r.get::<_, Option<String>>(0),
         )
         .ok()
-        .flatten()
     }
 
+    /// Link one change to its capture and return the citation that really
+    /// exists afterwards: `Some(id)` when linked, `None` when the watch or
+    /// the capture disappeared while the poll was running.
     pub fn watch_item_put(
         &self,
         workspace: &str,
         watch_id: &str,
         item_key: &str,
         evidence_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        // The capture can be purged between saving it and linking it here,
-        // so existence is checked in the same transaction: a change is
-        // stored with no citation rather than a citation to a gone row.
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| format!("watch item tx failed: {}", e))?;
+        // The watch and the capture can both go away between the provider
+        // call and this write, so both are checked in the same
+        // transaction: no row is stored for a deleted watch, and a change
+        // is stored with no citation rather than one to a gone row.
+        let watch_exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM watches WHERE id = ?1 AND workspace = ?2",
+                params![watch_id, workspace],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("watch item watch check failed: {}", e))?;
+        if watch_exists == 0 {
+            return Ok(None);
+        }
         let exists: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM evidence WHERE id = ?1 AND workspace = ?2",
@@ -5410,17 +5443,18 @@ impl Store {
             None
         };
         tx.execute(
-            "INSERT INTO watch_items (watch_id, item_key, evidence_id, saved_at)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO watch_items (watch_id, item_key, evidence_id, purged, saved_at)
+             VALUES (?1, ?2, ?3, 0, ?4)
              ON CONFLICT(watch_id, item_key) DO UPDATE SET
                  evidence_id = excluded.evidence_id,
+                 purged = 0,
                  saved_at = excluded.saved_at",
             params![watch_id, item_key, citation, now_secs() as i64],
         )
         .map_err(|e| format!("watch item insert failed: {}", e))?;
         tx.commit()
             .map_err(|e| format!("watch item commit failed: {}", e))?;
-        Ok(())
+        Ok(citation)
     }
 
 }
@@ -6236,6 +6270,148 @@ mod tests {
             store.evidence_get_scoped("tester", &ev).is_none(),
             "purged on the retry"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Round 6: a profile whose capture was purged between extraction and
+    /// insert must be stored as `failed` with no citation (and no dangling
+    /// field citations), not as an `ok` row pointing at a missing row.
+    #[test]
+    fn profile_put_downgrades_a_purged_capture() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-profile-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        let ev = store
+            .evidence_put(
+                "tester",
+                "profile body",
+                "https://rival.example/p",
+                None,
+                Some("rival"),
+                None,
+                None,
+                "extract",
+                "profile body",
+                Some(false),
+            )
+            .unwrap();
+        let fields = serde_json::json!([{ "key": "pricing", "value": "free", "evidence_id": ev }])
+            .to_string();
+
+        // The live capture is kept as the citation.
+        let kept = store
+            .profile_put(
+                "tester",
+                "https://rival.example/p",
+                "company",
+                "{}",
+                &fields,
+                Some(&ev),
+                "ok",
+            )
+            .unwrap();
+        assert_eq!(kept.status, "ok");
+        assert_eq!(kept.evidence_id.as_deref(), Some(ev.as_str()));
+
+        store.evidence_delete("tester", &ev).unwrap();
+
+        let gone = store
+            .profile_put(
+                "tester",
+                "https://rival.example/q",
+                "company",
+                "{}",
+                &fields,
+                Some(&ev),
+                "ok",
+            )
+            .unwrap();
+        assert_eq!(gone.status, "failed", "a purged capture cannot be cited");
+        assert!(gone.evidence_id.is_none());
+        assert!(
+            !gone.fields_json.contains(&ev),
+            "field citations are cleared with the column: {}",
+            gone.fields_json
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Round 6: the watch mapping reports what really exists — no row for a
+    /// watch deleted mid-poll, and a purge marker instead of a stale id.
+    #[test]
+    fn watch_item_put_reports_what_survives_the_poll() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-watch-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        let ev = store
+            .evidence_put(
+                "tester",
+                "change body",
+                "https://rival.example/changes",
+                None,
+                Some("changes"),
+                None,
+                None,
+                "watch",
+                "change body",
+                Some(false),
+            )
+            .unwrap();
+        let watch = store
+            .watch_put(
+                "tester",
+                "url",
+                "https://rival.example/changes",
+                None,
+                None,
+                None,
+                "24h",
+                0,
+                "mon_test",
+                "active",
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .watch_item_put("tester", &watch.id, "v1", &ev)
+                .unwrap(),
+            Some(ev.clone())
+        );
+        assert_eq!(
+            store.watch_item_get(&watch.id, "v1"),
+            Some(Some(ev.clone()))
+        );
+
+        // Retention purges the capture: the change is remembered, uncited.
+        store.evidence_delete("tester", &ev).unwrap();
+        assert_eq!(
+            store.watch_item_get(&watch.id, "v1"),
+            Some(None),
+            "a purged change is reported, never recreated"
+        );
+
+        // A change arriving after the purge is stored without a citation.
+        assert_eq!(
+            store
+                .watch_item_put("tester", &watch.id, "v2", &ev)
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.watch_item_get(&watch.id, "v2"), Some(None));
+
+        // A watch deleted mid-poll takes no rows with it.
+        store.watch_delete("tester", &watch.id).unwrap();
+        assert_eq!(
+            store
+                .watch_item_put("tester", &watch.id, "v3", &ev)
+                .unwrap(),
+            None
+        );
+        assert!(store.watch_item_get(&watch.id, "v3").is_none());
         let _ = std::fs::remove_file(&path);
     }
 }

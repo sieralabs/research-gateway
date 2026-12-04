@@ -302,6 +302,7 @@ pub fn openapi_json() -> serde_json::Value {
                 "get": {
                     "tags": ["watch"],
                     "summary": "Daftar watch milik agen pemanggil (maks 100/workspace) + status provider",
+                    "description": "status adalah nilai yang tercatat saat watch dibuat atau terakhir disinkronkan, bukan pembacaan langsung ke provider: watch yang di-pause di sisi provider tetap tampil active sampai ada panggilan /changes atau delete.",
                     "responses": std_responses("WatchListResponse")
                 },
                 "post": {
@@ -1766,7 +1767,7 @@ fn response_schemas_compare() -> serde_json::Value {
                 "profile_id": { "type": "string", "description": "prof_..." },
                 "url": { "type": "string" },
                 "status": { "type": "string", "enum": ["ok", "partial", "failed"] },
-                "evidence_id": { "type": "string", "description": "capture halaman; absen saat status=failed" },
+                "evidence_id": { "type": "string", "nullable": true, "description": "capture halaman; null saat status=failed" },
                 "error": {
                     "type": "object",
                     "properties": {
@@ -1901,7 +1902,7 @@ fn response_schemas_compare() -> serde_json::Value {
             "required": ["item_id", "evidence_id"],
             "properties": {
                 "item_id": { "type": "string", "description": "id versi (page) atau url|matched_at (topic)" },
-                "evidence_id": { "type": "string", "description": "evidence capture perubahan ini" },
+                "evidence_id": { "type": "string", "nullable": true, "description": "evidence capture perubahan ini; null bila capture-nya sudah dipurge retention" },
                 "version": { "type": "integer" },
                 "url": { "type": "string" },
                 "title": { "type": "string" },
