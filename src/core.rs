@@ -2060,6 +2060,13 @@ pub fn evidence_delete(deps: &Deps<'_>, id: &str) -> Result<(), CoreError> {
                 id, n
             )))
         }
+        crate::store::EvidenceDeleteOutcome::ReferencedByProfiles(n) => {
+            Err(CoreError::Conflict(format!(
+                "evidence {} is still cited by {} stored profile(s); \
+                 delete or refresh the profile(s) first",
+                id, n
+            )))
+        }
     }
 }
 

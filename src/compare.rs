@@ -571,30 +571,28 @@ fn normalize_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// Match response items to requested URLs. The provider returns the final
-/// URL after redirects, so a normalized match comes first, then the next
-/// unclaimed slot — the provider answers one item per requested URL in
-/// request order, so position is the fallback when the reported URL is
-/// spelled differently (`https://alt.example/` for `https://alt.example`).
-/// Every item is consumed at most once.
+/// Match response items to requested URLs. The provider answers one item
+/// per requested URL in request order, so position decides when the counts
+/// agree; otherwise a normalized URL match (case and a trailing slash are
+/// not meaningful differences) decides. Never hand a row the result of a
+/// different requested URL just because the provider reordered the list.
 fn take_item_for(
     requested: &str,
+    position: usize,
     slots: &mut [Option<ProviderFetchItem>],
     by_url: &HashMap<String, Vec<usize>>,
-    next_slot: &mut usize,
+    positional: bool,
 ) -> Option<ProviderFetchItem> {
+    if positional {
+        if let Some(slot) = slots.get_mut(position) {
+            return slot.take();
+        }
+    }
     if let Some(indices) = by_url.get(&normalize_url(requested)) {
         for &i in indices {
             if slots[i].is_some() {
                 return slots[i].take();
             }
-        }
-    }
-    while *next_slot < slots.len() {
-        let idx = *next_slot;
-        *next_slot += 1;
-        if slots[idx].is_some() {
-            return slots[idx].take();
         }
     }
     None
@@ -660,11 +658,11 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
         }
     }
     let mut slots: Vec<Option<ProviderFetchItem>> = items.into_iter().map(Some).collect();
-    let mut next_slot = 0usize;
+    let positional = slots.len() == urls.len();
 
     let mut profiles = Vec::with_capacity(urls.len());
-    for requested in &urls {
-        let item = take_item_for(requested, &mut slots, &by_url, &mut next_slot);
+    for (position, requested) in urls.iter().enumerate() {
+        let item = take_item_for(requested, position, &mut slots, &by_url, positional);
         profiles.push(profile_one(deps, requested, item, &profile, &schema, &names).await);
     }
     let failed = profiles.iter().filter(|p| p.status == "failed").count();
@@ -808,7 +806,7 @@ async fn profile_one(
 
     let structured = item.structured.as_ref().and_then(Value::as_object);
     let mut fields = Vec::with_capacity(names.len());
-    let mut all_empty = true;
+    let mut any_empty = false;
     for name in names {
         let value = structured
             .and_then(|o| o.get(name))
@@ -816,7 +814,7 @@ async fn profile_one(
             .unwrap_or(Value::Null);
         let field_schema = schema.get("properties").and_then(|p| p.get(name));
         let empty = is_empty_value(&value, field_schema);
-        all_empty &= empty;
+        any_empty |= empty;
         fields.push(ExtractField {
             name: name.clone(),
             value: if empty { Value::Null } else { value },
@@ -837,7 +835,7 @@ async fn profile_one(
                 "the provider returned neither content nor a structured result",
             )),
         ),
-        (None, true) if all_empty => ("partial".to_string(), None),
+        (None, true) if any_empty => ("partial".to_string(), None),
         (None, true) => ("ok".to_string(), None),
     };
 

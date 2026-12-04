@@ -200,6 +200,8 @@ pub enum EvidenceDeleteOutcome {
     NotFound,
     /// Kept: findings in the same workspace still cite it.
     ReferencedByFindings(usize),
+    /// Kept: stored profiles in the same workspace still cite it.
+    ReferencedByProfiles(usize),
 }
 
 /// Outcome of a case close (retention): the dates are stamped once.
@@ -1520,6 +1522,21 @@ impl Store {
         if refs > 0 {
             return Ok(EvidenceDeleteOutcome::ReferencedByFindings(refs));
         }
+        // Profiles cite the capture they were built from; deleting it
+        // would leave comparison columns pointing at a missing row, so a
+        // cited capture is kept and the caller is told why.
+        let profile_refs: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM profiles WHERE workspace = ?1 AND evidence_id = ?2",
+                params![workspace, id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("profile refs count failed: {}", e))?;
+        if profile_refs > 0 {
+            return Ok(EvidenceDeleteOutcome::ReferencedByProfiles(
+                profile_refs as usize,
+            ));
+        }
         tx.execute(
             "DELETE FROM watch_items WHERE evidence_id = ?1",
             params![id],
@@ -1949,6 +1966,26 @@ impl Store {
                     params![ev_id, workspace],
                 )
                 .map_err(|e| format!("retention evidence delete failed: {}", e))?;
+                // Watch changes and stored profiles cite the capture too:
+                // drop the change links and null the profile citations in
+                // the same transaction, so nothing points at a purged row.
+                tx.execute(
+                    "DELETE FROM watch_items WHERE evidence_id = ?1",
+                    params![ev_id],
+                )
+                .map_err(|e| format!("retention watch item delete failed: {}", e))?;
+                // profiles.fields_json is compact serde output, so a
+                // citation is a literal fragment rather than a legend.
+                let needle = format!("\"evidence_id\":\"{}\"", ev_id);
+                let replacement = "\"evidence_id\":null";
+                tx.execute(
+                    "UPDATE profiles
+                        SET evidence_id = NULL,
+                            fields_json = replace(fields_json, ?1, ?4)
+                      WHERE workspace = ?2 AND evidence_id = ?3",
+                    params![needle, workspace, ev_id, replacement],
+                )
+                .map_err(|e| format!("retention profile citation update failed: {}", e))?;
                 // Derivative in the cache layer: the same URL's cached
                 // fetch is a copy of the purged evidence content.
                 let deleted = tx

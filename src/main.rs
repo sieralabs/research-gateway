@@ -5153,7 +5153,9 @@ mod tests {
         assert_eq!(body["profiles"].as_array().unwrap().len(), 2);
 
         let good = &body["profiles"][0];
-        assert_eq!(good["status"], serde_json::json!("ok"));
+        // One preset field (headquarters) is unanswered, so the row is
+        // partial: "ok" means every field was answered.
+        assert_eq!(good["status"], serde_json::json!("partial"));
         let evidence_id = good["evidence_id"].as_str().unwrap();
         assert!(evidence_id.starts_with("ev_"));
         let fields = good["fields"].as_array().unwrap();
