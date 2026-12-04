@@ -1635,8 +1635,16 @@ mod tests {
     fn profiles_from(store: &Store, rows: &[(&str, &str, &str)]) -> Vec<ProfileRow> {
         rows.iter()
             .map(|(url, kind, fields)| {
+                // Cite a real capture: profile_put clears a citation to an
+                // id that does not exist, so the fixture stores one first.
+                let ev = store
+                    .evidence_put(
+                        "agent-a", "", url, None, None, None, None, "fetch", "body", None,
+                    )
+                    .expect("evidence put");
+                let fields = fields.replace("ev_x", &ev).replace("ev_2", &ev);
                 store
-                    .profile_put("agent-a", url, kind, "{}", fields, Some("ev_x"), "ok")
+                    .profile_put("agent-a", url, kind, "{}", &fields, Some(&ev), "ok")
                     .expect("profile put")
             })
             .collect()
@@ -1844,8 +1852,14 @@ mod tests {
             "a field the schema lacks is an explicit empty"
         );
         assert_eq!(founded.cells[1].value, Value::Null);
-        assert_eq!(matrix.rows[2].cells[0].evidence_id.as_deref(), Some("ev_x"));
-        assert_eq!(matrix.rows[2].cells[1].evidence_id.as_deref(), Some("ev_2"));
+        assert_eq!(
+            matrix.rows[2].cells[0].evidence_id.as_deref(),
+            rows[0].evidence_id.as_deref()
+        );
+        assert_eq!(
+            matrix.rows[2].cells[1].evidence_id.as_deref(),
+            rows[1].evidence_id.as_deref()
+        );
         assert_eq!(matrix.empty_cells, 3);
     }
 

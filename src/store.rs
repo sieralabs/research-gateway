@@ -200,8 +200,6 @@ pub enum EvidenceDeleteOutcome {
     NotFound,
     /// Kept: findings in the same workspace still cite it.
     ReferencedByFindings(usize),
-    /// Kept: stored profiles in the same workspace still cite it.
-    ReferencedByProfiles(usize),
 }
 
 /// Outcome of a case close (retention): the dates are stamped once.
@@ -1522,21 +1520,20 @@ impl Store {
         if refs > 0 {
             return Ok(EvidenceDeleteOutcome::ReferencedByFindings(refs));
         }
-        // Profiles cite the capture they were built from; deleting it
-        // would leave comparison columns pointing at a missing row, so a
-        // cited capture is kept and the caller is told why.
-        let profile_refs: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM profiles WHERE workspace = ?1 AND evidence_id = ?2",
-                params![workspace, id],
-                |r| r.get(0),
-            )
-            .map_err(|e| format!("profile refs count failed: {}", e))?;
-        if profile_refs > 0 {
-            return Ok(EvidenceDeleteOutcome::ReferencedByProfiles(
-                profile_refs as usize,
-            ));
-        }
+        // Profiles cite the capture they were built from. Blocking the
+        // delete would leave a remedy the API cannot carry out, so the
+        // citations are cleared in the same transaction instead; a column
+        // without a capture is already a documented state.
+        let needle = format!("\"evidence_id\":\"{}\"", id);
+        let replacement = "\"evidence_id\":null";
+        tx.execute(
+            "UPDATE profiles
+                SET evidence_id = NULL,
+                    fields_json = replace(fields_json, ?1, ?4)
+              WHERE workspace = ?2 AND evidence_id = ?3",
+            params![needle, workspace, id, replacement],
+        )
+        .map_err(|e| format!("profile citation update failed: {}", e))?;
         tx.execute(
             "DELETE FROM watch_items WHERE evidence_id = ?1",
             params![id],
@@ -5094,6 +5091,22 @@ fn watch_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchRow> {
     })
 }
 
+/// Clear every per-field evidence citation in a serialized profile, for
+/// the case where the capture behind it no longer exists.
+fn strip_evidence_ids(fields_json: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(fields_json) else {
+        return fields_json.to_string();
+    };
+    if let Some(list) = value.as_array_mut() {
+        for field in list.iter_mut() {
+            if let Some(obj) = field.as_object_mut() {
+                obj.insert("evidence_id".to_string(), serde_json::Value::Null);
+            }
+        }
+    }
+    value.to_string()
+}
+
 fn new_row_id(prefix: &str, workspace: &str, seed: &str) -> String {
     let nonce = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -5122,7 +5135,36 @@ impl Store {
         let id = new_row_id("prof", workspace, url);
         let created_at = now_secs() as i64;
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
+        // The capture can be purged between saving it and storing the row;
+        // a citation to a row that no longer exists is worse than none, so
+        // the check and the insert share one transaction.
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("profile tx failed: {}", e))?;
+        let evidence_id = match evidence_id {
+            Some(ev) => {
+                let exists: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM evidence WHERE id = ?1 AND workspace = ?2",
+                        params![ev, workspace],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| format!("profile evidence check failed: {}", e))?;
+                if exists > 0 {
+                    Some(ev.to_string())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let fields_json = match evidence_id.as_deref() {
+            Some(_) => fields_json.to_string(),
+            // No stored capture: the field citations in fields_json would
+            // dangle too, so they are cleared with the column.
+            None => strip_evidence_ids(fields_json),
+        };
+        tx.execute(
             "INSERT INTO profiles
                  (id, workspace, url, profile_kind, schema_json, fields_json,
                   evidence_id, status, created_at)
@@ -5140,12 +5182,14 @@ impl Store {
             ],
         )
         .map_err(|e| format!("profile insert failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("profile commit failed: {}", e))?;
         Ok(ProfileRow {
             id,
             url: url.to_string(),
             profile_kind: profile_kind.to_string(),
-            fields_json: fields_json.to_string(),
-            evidence_id: evidence_id.map(|s| s.to_string()),
+            fields_json,
+            evidence_id,
             status: status.to_string(),
         })
     }
