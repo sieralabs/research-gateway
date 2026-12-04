@@ -61,8 +61,15 @@ pub const FIRECRAWL_WAIT_FOR_MS: u32 = 5_000;
 /// connection before Firecrawl answers.
 pub const FIRECRAWL_CLIENT_TIMEOUT_SECS: u64 = 150;
 
-/// Fetch markdown is capped at 20,000 characters (also the API contract).
-pub const MAX_MARKDOWN_CHARS: usize = 20_000;
+/// Fetch markdown is capped at 50,000 characters per page, the search
+/// provider's own HTTP default (`content.max_chars`). The previous 20,000
+/// cut long reference pages (RFCs, changelogs, docs indexes) in half.
+pub const MAX_MARKDOWN_CHARS: usize = 50_000;
+
+/// Most links the provider returns per page (`content.links` range is
+/// 1..=1,000). Requested on every fetch so callers can follow nav and
+/// reference pages without a second call.
+pub const FETCH_LINKS_PER_PAGE: u32 = 50;
 
 // ---------------------------------------------------------------------------
 // Call outcomes (shared by both clients)
@@ -151,6 +158,20 @@ pub struct ProviderSearchBody {
     pub site: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub published_after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_before: Option<String>,
+    /// Provider field name for "indexed at/after"; the gateway's public
+    /// parameter is `indexed_after` but the wire field is `acquired_after`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acquired_after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acquired_before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_domains: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet_max_length: Option<u32>,
     pub max_results: u32,
 }
 
@@ -158,11 +179,33 @@ pub struct ProviderSearchBody {
 struct ProviderFetchBody {
     urls: Vec<String>,
     content: ProviderFetchContent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retrieval: Option<ProviderFetchRetrieval>,
 }
 
 #[derive(Debug, Serialize)]
 struct ProviderFetchContent {
     max_chars: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    links: Option<u32>,
+}
+
+/// `max_age_hours` 0 reads the page live from its source; the field is
+/// omitted when the caller did not ask for freshness, which lets the
+/// provider serve a usable indexed copy.
+#[derive(Debug, Serialize)]
+struct ProviderFetchRetrieval {
+    max_age_hours: u8,
+}
+
+/// Per-call fetch options shared by the single and batch paths.
+#[derive(Debug, Clone, Copy)]
+pub struct ProviderFetchOptions {
+    pub max_chars: u32,
+    /// `Some(0)` = force a live read; `None` = accept the indexed copy.
+    pub max_age_hours: Option<u8>,
+    /// Most links to return per page; `None` = no links.
+    pub links: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,12 +224,26 @@ pub struct ProviderSearchItem {
     pub snippet: String,
     #[serde(default)]
     pub published_at: Option<String>,
+    /// When the provider's copy of the page was acquired. This is what
+    /// `indexed_after` / `indexed_before` filter on, and it is the only
+    /// honest answer to "how old is this snippet".
+    #[serde(default)]
+    pub acquired_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ProviderFetchResponse {
     #[serde(default)]
     results: Vec<ProviderFetchItem>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProviderFetchLink {
+    #[serde(default)]
+    pub url: String,
+    /// Null for links the provider could not label (bare nav links).
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -199,6 +256,14 @@ pub struct ProviderFetchItem {
     pub title: Option<String>,
     #[serde(default)]
     pub content: String,
+    /// Length of the page as the provider measured it before `max_chars`
+    /// was applied; equal to `content` length means nothing was cut.
+    #[serde(default)]
+    pub total_chars: Option<u64>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub links: Vec<ProviderFetchLink>,
     #[serde(default)]
     pub truncated: bool,
     /// Per-URL failure object ({"url":..., "error":{...}}) — the call itself
@@ -303,12 +368,18 @@ impl SearchProviderClient {
 
     pub async fn fetch_public(
         &self,
-        url: &str,
-        max_chars: u32,
+        urls: &[String],
+        opts: ProviderFetchOptions,
     ) -> UpstreamOutcome<Vec<ProviderFetchItem>> {
         let body = ProviderFetchBody {
-            urls: vec![url.to_string()],
-            content: ProviderFetchContent { max_chars },
+            urls: urls.to_vec(),
+            content: ProviderFetchContent {
+                max_chars: opts.max_chars,
+                links: opts.links,
+            },
+            retrieval: opts
+                .max_age_hours
+                .map(|max_age_hours| ProviderFetchRetrieval { max_age_hours }),
         };
         let out: UpstreamOutcome<ProviderFetchResponse> = send_json(
             &self.http,
@@ -322,12 +393,18 @@ impl SearchProviderClient {
 
     pub async fn fetch_keyed(
         &self,
-        url: &str,
-        max_chars: u32,
+        urls: &[String],
+        opts: ProviderFetchOptions,
     ) -> UpstreamOutcome<Vec<ProviderFetchItem>> {
         let body = ProviderFetchBody {
-            urls: vec![url.to_string()],
-            content: ProviderFetchContent { max_chars },
+            urls: urls.to_vec(),
+            content: ProviderFetchContent {
+                max_chars: opts.max_chars,
+                links: opts.links,
+            },
+            retrieval: opts
+                .max_age_hours
+                .map(|max_age_hours| ProviderFetchRetrieval { max_age_hours }),
         };
         let out: UpstreamOutcome<ProviderFetchResponse> = send_json(
             &self.http,

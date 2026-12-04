@@ -74,6 +74,24 @@ pub struct AisaSearchRequest {
     /// Default 5, max 10 (same contract as /v1/research/search).
     #[serde(default)]
     pub limit: Option<u32>,
+    /// "general" (default) or "news". News results carry `published_date`.
+    #[serde(default)]
+    pub topic: Option<String>,
+    /// Relative window: "day", "week", "month", "year", or "d..d".
+    #[serde(default)]
+    pub time_range: Option<String>,
+    /// YYYY-MM-DD; takes precedence over a relative time_range upstream.
+    #[serde(default)]
+    pub start_date: Option<String>,
+    /// YYYY-MM-DD.
+    #[serde(default)]
+    pub end_date: Option<String>,
+    /// Only results from these domains.
+    #[serde(default)]
+    pub include_domains: Option<Vec<String>>,
+    /// Never return results from these domains.
+    #[serde(default)]
+    pub exclude_domains: Option<Vec<String>>,
 }
 
 /// One cited result: title + URL + excerpt.
@@ -85,6 +103,9 @@ pub struct AisaResult {
     /// Upstream relevance score (0..1), when the upstream reported one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
+    /// Publication date, present on news results.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -117,9 +138,46 @@ struct AisaSearchBody {
     include_raw_content: bool,
     include_images: bool,
     include_favicon: bool,
+    // Filters. Absent fields are omitted, so an unfiltered call sends
+    // exactly what it sent before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_range: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    include_domains: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exclude_domains: Option<Vec<String>>,
 }
 
 impl AisaSearchBody {
+    fn from_request(req: &AisaSearchRequest, limit: u32) -> Self {
+        Self {
+            query: req.query.trim().to_string(),
+            max_results: limit,
+            search_depth: "basic".to_string(),
+            topic: req
+                .topic
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or("general")
+                .to_string(),
+            include_answer: false,
+            include_raw_content: false,
+            include_images: false,
+            include_favicon: false,
+            time_range: req.time_range.as_deref().map(|v| v.trim().to_string()),
+            start_date: req.start_date.as_deref().map(|v| v.trim().to_string()),
+            end_date: req.end_date.as_deref().map(|v| v.trim().to_string()),
+            include_domains: req.include_domains.clone(),
+            exclude_domains: req.exclude_domains.clone(),
+        }
+    }
+
+    #[cfg(test)]
     fn new(query: &str, limit: u32) -> Self {
         Self {
             query: query.to_string(),
@@ -130,6 +188,11 @@ impl AisaSearchBody {
             include_raw_content: false,
             include_images: false,
             include_favicon: false,
+            time_range: None,
+            start_date: None,
+            end_date: None,
+            include_domains: None,
+            exclude_domains: None,
         }
     }
 }
@@ -151,6 +214,9 @@ struct AisaItem {
     content: String,
     #[serde(default)]
     score: Option<f64>,
+    /// Present on news results: when the page was published.
+    #[serde(default)]
+    published_date: Option<String>,
 }
 
 /// The result of one AIsa HTTP call, transport reality mapped.
@@ -367,7 +433,7 @@ pub async fn search(
         }
     };
 
-    let body = AisaSearchBody::new(query, limit);
+    let body = AisaSearchBody::from_request(req, limit);
     match client.call_search(&body).await {
         AisaCall::Ok(parsed, cost_micros) => {
             // Settled cost accounting (best-effort; never fails the call).
@@ -386,6 +452,7 @@ pub async fn search(
                     title: i.title,
                     snippet: truncate_chars(&i.content, AISA_SNIPPET_MAX_CHARS),
                     score: i.score.filter(|s| s.is_finite()),
+                    published_at: i.published_date.filter(|d| !d.trim().is_empty()),
                 })
                 .collect();
             // Light evidence for every result (url, title, snippet — no

@@ -131,3 +131,45 @@ journalctl -u research-gateway -n 50 --no-pager   # look for the boot error
 - Remove the `.bak` files once the deploy is confirmed stable (optional;
   they contain no secrets — the keys backup DOES, keep it 600 or delete
   it after confirming).
+
+## 6. Behaviour notes for the read-cap release (50k / links / batch)
+
+Agent-visible changes that ride along with the next code deploy. No config
+or env change is required for any of them.
+
+- `POST /v1/research/fetch` — the markdown cap is 50,000 characters (was
+  20,000). The response now also carries `links[{url,text}]` (default 50
+  links, `links: 0` turns them off), `total_chars` and `published_at`.
+  `max_age_s: 0` forces a live read instead of the 24h cache.
+- `POST /v1/research/fetch/batch` — up to 10 URLs per call without a
+  provider key, 20 when `SEARCH_API_KEY` is set in
+  `/root/research-gateway.env`. A dead URL comes back inline as
+  `{url, error}` and the rest of the batch still succeeds. Exceeding the
+  cap is a 400: `urls accepts at most 20 URLs per call`.
+- `POST /v1/research/search` — `limit` is capped at 50 (default 10). New
+  filters: `published_before`, `indexed_after` / `indexed_before` (the
+  provider's wire names are `acquired_*`; the gateway maps them), plus
+  `exclude_domains`, `site` (now accepts host + path), `mode` and
+  `snippet_max_length`. Results carry `acquired_at`.
+- `POST /v1/research/aisa/search` — new `topic`, `time_range`,
+  `start_date`, `end_date`, `include_domains`, `exclude_domains`; results
+  carry `published_at`.
+- A cache hit (entry younger than 24h) returns the stored markdown only:
+  `links: []`, `total_chars: null`, `published_at: null`. A caller that
+  needs the links must send `max_age_s: 0`.
+
+Operational consequences:
+
+- To drop the 24h fetch cache without touching evidence (e.g. upstream
+  changed a page and agents keep reading the old copy):
+  ```bash
+  sqlite3 /var/lib/research-gateway/gateway.db "DELETE FROM fetch_cache;"
+  systemctl restart research-gateway   # clears the in-memory singleflight map
+  ```
+  Evidence rows live in `evidence` and are not affected. A restart alone
+  does NOT clear the cache — only the DELETE does.
+- `links` and `total_chars` are response-only and are not written to the
+  evidence table. `published_at` IS stored when evidence is saved.
+- Rollback is a plain `git revert <sha>` followed by step 2 (build) and
+  step 4 (verify). No schema migration was added, so the previous binary
+  reads the same DB without changes.

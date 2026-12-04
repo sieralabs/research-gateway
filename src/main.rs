@@ -371,6 +371,47 @@ pub(crate) async fn handle_fetch(State(state): State<Arc<AppState>>, req: Reques
     }
 }
 
+/// POST /v1/research/fetch/batch — up to 10 URLs per call (20 with a
+/// provider key). Cache hits are served per URL, the misses go upstream
+/// in one call, and a page that fails comes back as `{url, error}` while
+/// the rest of the batch succeeds.
+pub(crate) async fn handle_fetch_batch(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let wire = match parse_json_body::<core::BatchFetchRequest>(&ctx.request_id, req).await {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
+    let deps = core::Deps {
+        search: &state.search,
+        firecrawl: &state.firecrawl,
+        store: &state.store,
+        limits: &state.limits,
+        metrics: &state.metrics,
+        singleflight: &state.singleflight,
+        agent: &ctx.agent,
+    };
+    let started = std::time::Instant::now();
+    let result = core::fetch_batch(&deps, &wire).await;
+    state
+        .metrics
+        .record_latency(metrics::ROUTE_FETCH, started.elapsed().as_micros() as u64);
+    match result {
+        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Err(e) => {
+            if matches!(e, core::CoreError::RateLimited { .. }) {
+                state.metrics.record_agent_429(metrics::ROUTE_FETCH);
+            }
+            core_error_response(&ctx.request_id, e)
+        }
+    }
+}
+
 /// Map an AisaError to the shared error shape. 503 aisa_not_configured
 /// when AISA_API_KEY is empty; 429 rate_limited for the enforced caps
 /// (per-agent daily lookups, global per-minute, upstream 429) with a

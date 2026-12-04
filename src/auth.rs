@@ -301,6 +301,13 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
             "/v1/research/fetch",
             axum::routing::post(crate::handle_fetch),
         )
+        // Multi-URL fetch: one provider call for up to 10 URLs (20 with a
+        // provider key), per-URL cache reuse, and a per-URL error object
+        // when one page is dead — a single bad URL never fails the batch.
+        .route(
+            "/v1/research/fetch/batch",
+            axum::routing::post(crate::handle_fetch_batch),
+        )
         // AIsa search provider (review/complaint discovery via AIsa's
         // search passthrough) — same auth middleware + request_id /
         // error shape; per-agent daily cap + global caps enforced in

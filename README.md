@@ -36,7 +36,9 @@ example an MCP server) can be added later without a rewrite.
   earliest publish date. A free public upstream endpoint is used first,
   with an automatic keyed retry when the public endpoint is rate-limited.
 - **Page fetch** — any absolute http/https URL retrieved as markdown,
-  capped at 20,000 characters, with a 24-hour SQLite cache and an optional
+  capped at 50,000 characters with the page's own links (`{url,text}`),
+  its `total_chars` and `published_at`; `max_age_s: 0` forces a live read;
+  a 24-hour SQLite cache; and an optional
   scraping fallback for difficult JavaScript-heavy pages.
 - **Evidence store** — search results and fetched pages can be stored as
   per-workspace evidence with source tracking, then listed, searched, and
@@ -127,9 +129,10 @@ identical upstream requests regardless of which provider is behind them.
 | `/healthz` | GET | none | Liveness check |
 | `/docs` | GET | none | Human-readable quickstart |
 | `/openapi.json` | GET | none | OpenAPI spec |
-| `/v1/research/search` | POST | Bearer | Web search (`{query, limit?, site?, published_after?}`) |
-| `/v1/research/fetch` | POST | Bearer | Fetch a page as markdown (`{url}`) |
-| `/v1/research/aisa/search` | POST | Bearer | Cited lookups for review/complaint discovery (`{query, limit?}`) |
+| `/v1/research/search` | POST | Bearer | Web search (`{query, limit?, site?, published_after?, published_before?, indexed_after?, indexed_before?, exclude_domains?, mode?, snippet_max_length?}`; limit default 10, max 50) |
+| `/v1/research/fetch` | POST | Bearer | Fetch a page as markdown (`{url, max_age_s?, links?}`; links return the page's own `{url,text}` list) |
+| `/v1/research/fetch/batch` | POST | Bearer | Fetch up to 10 URLs (20 with a provider key) in one call (`{urls[], max_age_s?, links?}`); a dead URL comes back as `{url,error}` |
+| `/v1/research/aisa/search` | POST | Bearer | Cited lookups for review/complaint discovery (`{query, limit?, topic?, time_range?, start_date?, end_date?, include_domains?, exclude_domains?}`) |
 | `/v1/research/evidence` | POST | Bearer | Store evidence |
 | `/v1/research/evidence/search` | POST | Bearer | Full-text evidence search |
 | `/v1/research/evidence/{id}` | GET / DELETE | Bearer | Read or delete one evidence item |
