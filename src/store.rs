@@ -517,7 +517,50 @@ impl Store {
                  resolved_note     TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_auth_reviews_ws
-                 ON authorization_reviews(workspace, status);",
+                 ON authorization_reviews(workspace, status);
+             CREATE TABLE IF NOT EXISTS profiles (
+                 id           TEXT PRIMARY KEY,
+                 workspace    TEXT NOT NULL,
+                 url          TEXT NOT NULL,
+                 profile_kind TEXT NOT NULL,
+                 schema_json  TEXT NOT NULL,
+                 fields_json  TEXT NOT NULL,
+                 evidence_id  TEXT,
+                 status       TEXT NOT NULL,
+                 created_at   INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_profiles_ws_created
+                 ON profiles(workspace, created_at);
+             CREATE TABLE IF NOT EXISTS watches (
+                 id             TEXT PRIMARY KEY,
+                 workspace      TEXT NOT NULL,
+                 kind           TEXT NOT NULL,
+                 target         TEXT NOT NULL,
+                 name           TEXT,
+                 watch_for      TEXT,
+                 sensitivity    TEXT,
+                 interval       TEXT NOT NULL,
+                 min_importance INTEGER NOT NULL,
+                 monitor_id     TEXT NOT NULL,
+                 status         TEXT NOT NULL,
+                 created_at     INTEGER NOT NULL
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_watches_monitor
+                 ON watches(monitor_id);
+             CREATE INDEX IF NOT EXISTS idx_watches_ws_created
+                 ON watches(workspace, created_at);
+             CREATE TABLE IF NOT EXISTS watch_items (
+                 watch_id    TEXT NOT NULL,
+                 item_key    TEXT NOT NULL,
+                 evidence_id TEXT,
+                 saved_at    INTEGER NOT NULL,
+                 PRIMARY KEY (watch_id, item_key)
+             );
+             CREATE TABLE IF NOT EXISTS watch_orphans (
+                 monitor_id TEXT PRIMARY KEY,
+                 workspace  TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );",
         )
         .map_err(|e| format!("cannot create schema: {}", e))?;
         // Migration for DBs created before the advisories.aliases column
@@ -1425,8 +1468,11 @@ impl Store {
     /// the SAME workspace still cites it via its evidence_ids JSON
     /// array. The reference check and the delete run in ONE transaction
     /// so they cannot race; the evidence_ad trigger removes the FTS
-    /// row. Monitors and program scopes do not store evidence ids
-    /// (only URLs), so only findings are checked.
+    /// row. Findings and watch changes both cite captures: findings
+    /// through their JSON array (a cite blocks the delete) and
+    /// watch_items through the evidence_id column (dropped in the same
+    /// transaction, so no change keeps pointing at a deleted capture).
+    /// Monitors and program scopes store only URLs.
     pub fn evidence_delete(
         &self,
         workspace: &str,
@@ -1474,6 +1520,11 @@ impl Store {
         if refs > 0 {
             return Ok(EvidenceDeleteOutcome::ReferencedByFindings(refs));
         }
+        tx.execute(
+            "DELETE FROM watch_items WHERE evidence_id = ?1",
+            params![id],
+        )
+        .map_err(|e| format!("watch item delete failed: {}", e))?;
         tx.execute(
             "DELETE FROM evidence WHERE id = ?1 AND workspace = ?2",
             params![id, workspace],
@@ -5087,6 +5138,7 @@ impl Store {
         interval: &str,
         min_importance: i64,
         monitor_id: &str,
+        status: &str,
     ) -> Result<WatchRow, String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let count: i64 = conn
@@ -5120,7 +5172,7 @@ impl Store {
                 interval,
                 min_importance,
                 monitor_id,
-                "active",
+                status,
                 created_at
             ],
         )
@@ -5165,6 +5217,56 @@ impl Store {
             watch_from_row,
         )
         .ok()
+    }
+
+    /// Write the provider-reported status back to a watch row, so the
+    /// stored row and the create response agree.
+    pub fn watch_status_set(&self, workspace: &str, id: &str, status: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE watches SET status = ?1 WHERE id = ?2 AND workspace = ?3",
+            params![status, id, workspace],
+        )
+        .map_err(|e| format!("watch status update failed: {}", e))?;
+        Ok(())
+    }
+
+    /// Queue a provider monitor whose delete failed, so the next create
+    /// retries it instead of leaving an orphan nobody can list.
+    pub fn watch_orphan_put(&self, workspace: &str, monitor_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT OR REPLACE INTO watch_orphans (monitor_id, workspace, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![monitor_id, workspace, now_secs() as i64],
+        )
+        .map_err(|e| format!("watch orphan insert failed: {}", e))?;
+        Ok(())
+    }
+
+    /// Forget a monitor id once its provider delete succeeded.
+    pub fn watch_orphan_drop(&self, monitor_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM watch_orphans WHERE monitor_id = ?1",
+            params![monitor_id],
+        )
+        .map_err(|e| format!("watch orphan delete failed: {}", e))?;
+        Ok(())
+    }
+
+    /// Monitor ids still waiting for a provider delete.
+    pub fn watch_orphan_list(&self, workspace: &str) -> Vec<String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT monitor_id FROM watch_orphans WHERE workspace = ?1 ORDER BY created_at",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![workspace], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
     }
 
     /// Delete one watch and its saved-item index. Returns false when the

@@ -1754,7 +1754,8 @@ fn response_schemas_compare() -> serde_json::Value {
                 },
                 "evidence_id": {
                     "type": "string",
-                    "description": "evidence capture halaman asal nilai ini (ada juga saat empty, sebagai bukti ketiadaan)"
+                    "nullable": true,
+                    "description": "evidence capture halaman asal nilai ini (ada juga saat empty, sebagai bukti ketiadaan); null bila URL gagal diambil"
                 }
             }
         },
@@ -1800,7 +1801,7 @@ fn response_schemas_compare() -> serde_json::Value {
                 "url": { "type": "string" },
                 "profile": { "type": "string" },
                 "status": { "type": "string" },
-                "evidence_id": { "type": "string" }
+                "evidence_id": { "type": "string", "nullable": true }
             }
         },
         "CompareCell": {
@@ -1810,7 +1811,7 @@ fn response_schemas_compare() -> serde_json::Value {
                 "profile_id": { "type": "string" },
                 "value": { "description": "null saat empty" },
                 "empty": { "type": "boolean" },
-                "evidence_id": { "type": "string" }
+                "evidence_id": { "type": "string", "nullable": true }
             }
         },
         "CompareRow": {
@@ -1922,7 +1923,7 @@ fn response_schemas_compare() -> serde_json::Value {
                 "monitor_id": { "type": "string" },
                 "status": { "type": "string" },
                 "has_more": { "type": "boolean" },
-                "next_cursor": { "type": "string" },
+                "next_cursor": { "type": "string", "nullable": true },
                 "changes": {
                     "type": "array",
                     "items": { "$ref": "#/components/schemas/ChangeItem" }

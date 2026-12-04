@@ -484,18 +484,38 @@ pub fn validate_urls(raw: &[String]) -> Result<Vec<String>, CoreError> {
 
 /// Value counts as empty when it is null, an empty string, an empty
 /// array/object, or the literal string "null"/"unknown" the LLM
-/// occasionally emits for a missing field.
-fn is_empty_value(value: &Value) -> bool {
+/// occasionally emits for a missing field. Those two sentinels count as
+/// empty only when the field's own schema does not allow them as literal
+/// values, so a real "unknown" answer from an enum is kept.
+fn is_empty_value(value: &Value, field_schema: Option<&Value>) -> bool {
     match value {
         Value::Null => true,
         Value::String(s) => {
             let t = s.trim();
-            t.is_empty() || t.eq_ignore_ascii_case("null") || t.eq_ignore_ascii_case("unknown")
+            if t.is_empty() {
+                return true;
+            }
+            let sentinel = t.eq_ignore_ascii_case("null") || t.eq_ignore_ascii_case("unknown");
+            sentinel && !schema_allows(field_schema, t)
         }
         Value::Array(a) => a.is_empty(),
         Value::Object(o) => o.is_empty(),
         _ => false,
     }
+}
+
+/// True when the field schema lists this exact string as an allowed value
+/// (enum member or const).
+fn schema_allows(field_schema: Option<&Value>, candidate: &str) -> bool {
+    let Some(schema) = field_schema else {
+        return false;
+    };
+    if let Some(list) = schema.get("enum").and_then(Value::as_array) {
+        if list.iter().any(|v| v.as_str() == Some(candidate)) {
+            return true;
+        }
+    }
+    schema.get("const").and_then(Value::as_str) == Some(candidate)
 }
 
 fn field_names(schema: &Value) -> Vec<String> {
@@ -545,20 +565,36 @@ fn profile_error(code: &str, message: impl Into<String>) -> FieldError {
     }
 }
 
+/// Compare two URLs the way a redirect-tolerant matcher should: case and
+/// a trailing slash are not meaningful differences for this lookup.
+fn normalize_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
 /// Match response items to requested URLs. The provider returns the final
-/// URL after redirects, so exact match first, then scheme/host/path
-/// equality without query, then a suffix match; every requested URL is
-/// consumed at most once.
+/// URL after redirects, so a normalized match comes first, then the next
+/// unclaimed slot — the provider answers one item per requested URL in
+/// request order, so position is the fallback when the reported URL is
+/// spelled differently (`https://alt.example/` for `https://alt.example`).
+/// Every item is consumed at most once.
 fn take_item_for(
     requested: &str,
-    items: &mut [Option<ProviderFetchItem>],
+    slots: &mut [Option<ProviderFetchItem>],
     by_url: &HashMap<String, Vec<usize>>,
+    next_slot: &mut usize,
 ) -> Option<ProviderFetchItem> {
-    if let Some(indices) = by_url.get(requested) {
+    if let Some(indices) = by_url.get(&normalize_url(requested)) {
         for &i in indices {
-            if items[i].is_some() {
-                return items[i].take();
+            if slots[i].is_some() {
+                return slots[i].take();
             }
+        }
+    }
+    while *next_slot < slots.len() {
+        let idx = *next_slot;
+        *next_slot += 1;
+        if slots[idx].is_some() {
+            return slots[idx].take();
         }
     }
     None
@@ -580,10 +616,10 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
     }
 
     let max_chars = MAX_MARKDOWN_CHARS as u32;
-    let mut items = if deps.search.has_key() {
+    let (items, backend) = if deps.search.has_key() {
         let keyed = deps.search.extract_keyed(&urls, &schema, max_chars).await;
         match keyed {
-            UpstreamOutcome::Ok(items) => items,
+            UpstreamOutcome::Ok(items) => (items, "fetch-keyed"),
             other => {
                 record_extract_failure(deps, &other);
                 if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
@@ -593,7 +629,7 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
                     ));
                 }
                 match deps.search.extract_public(&urls, &schema, max_chars).await {
-                    UpstreamOutcome::Ok(items) => items,
+                    UpstreamOutcome::Ok(items) => (items, "fetch-public"),
                     other => {
                         record_extract_failure(deps, &other);
                         return Err(extract_failure(other));
@@ -603,7 +639,7 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
         }
     } else {
         match deps.search.extract_public(&urls, &schema, max_chars).await {
-            UpstreamOutcome::Ok(items) => items,
+            UpstreamOutcome::Ok(items) => (items, "fetch-public"),
             other => {
                 record_extract_failure(deps, &other);
                 return Err(extract_failure(other));
@@ -614,31 +650,21 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
         ROUTE_EXTRACT,
         started.elapsed().as_micros().min(u64::MAX as u128) as u64,
     );
-    deps.metrics.record_provider(
-        ROUTE_EXTRACT,
-        if deps.search.has_key() {
-            "fetch-keyed"
-        } else {
-            "fetch-public"
-        },
-    );
+    deps.metrics.record_provider(ROUTE_EXTRACT, backend);
 
     // Index the response by URL so redirects still match the request.
-    let reported: Vec<String> = items
-        .iter()
-        .map(|i| i.url.clone().unwrap_or_default())
-        .collect();
     let mut by_url: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, url) in reported.iter().enumerate() {
-        if !url.is_empty() {
-            by_url.entry(url.clone()).or_default().push(idx);
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(url) = item.url.as_deref().filter(|u| !u.trim().is_empty()) {
+            by_url.entry(normalize_url(url)).or_default().push(idx);
         }
     }
-    let mut slots: Vec<Option<ProviderFetchItem>> = items.drain(..).map(Some).collect();
+    let mut slots: Vec<Option<ProviderFetchItem>> = items.into_iter().map(Some).collect();
+    let mut next_slot = 0usize;
 
     let mut profiles = Vec::with_capacity(urls.len());
     for requested in &urls {
-        let item = take_item_for(requested, &mut slots, &by_url);
+        let item = take_item_for(requested, &mut slots, &by_url, &mut next_slot);
         profiles.push(profile_one(deps, requested, item, &profile, &schema, &names).await);
     }
     let failed = profiles.iter().filter(|p| p.status == "failed").count();
@@ -788,7 +814,8 @@ async fn profile_one(
             .and_then(|o| o.get(name))
             .cloned()
             .unwrap_or(Value::Null);
-        let empty = is_empty_value(&value);
+        let field_schema = schema.get("properties").and_then(|p| p.get(name));
+        let empty = is_empty_value(&value, field_schema);
         all_empty &= empty;
         fields.push(ExtractField {
             name: name.clone(),
@@ -799,7 +826,10 @@ async fn profile_one(
     }
 
     let (status, error) = match (&item.answer_error, evidence_id.is_some()) {
-        (Some(err), _) => ("partial".to_string(), Some(answer_error(err))),
+        (Some(err), true) => ("partial".to_string(), Some(answer_error(err))),
+        // The provider reported an error and nothing was captured, so no
+        // evidence backs this row: it is failed, not partial.
+        (Some(err), false) => ("failed".to_string(), Some(answer_error(err))),
         (None, false) => (
             "failed".to_string(),
             Some(profile_error(
@@ -820,11 +850,20 @@ async fn profile_one(
         evidence_id.as_deref(),
         &status,
     );
-    let profile_id = match stored {
-        Ok(row) => row.id,
+    // A row that could not be stored has no profile_id, so the caller must
+    // not be told "ok": report the storage error against this URL.
+    let (profile_id, status, error) = match stored {
+        Ok(row) => (row.id, status, error),
         Err(e) => {
             tracing::warn!(event = "profile_save_failed", error = %e, "profiles");
-            String::new()
+            (
+                String::new(),
+                "failed".to_string(),
+                Some(profile_error(
+                    "profile_save_failed",
+                    format!("the profile row could not be stored: {}", e),
+                )),
+            )
         }
     };
 
@@ -964,19 +1003,21 @@ pub fn compare(deps: &Deps<'_>, req: &CompareRequest) -> Result<CompareOutcome, 
 /// Parse "10m" / "6h" / "1d" / "2w" into minutes.
 pub fn parse_interval(raw: &str) -> Option<u64> {
     let text = raw.trim().to_ascii_lowercase();
-    if text.len() < 2 {
+    let mut chars = text.chars();
+    let unit = chars.next_back()?;
+    let num = chars.as_str();
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let (num, unit) = text.split_at(text.len() - 1);
     let value: u64 = num.parse().ok()?;
     if value == 0 {
         return None;
     }
     let minutes = match unit {
-        "m" => value,
-        "h" => value.checked_mul(60)?,
-        "d" => value.checked_mul(60 * 24)?,
-        "w" => value.checked_mul(60 * 24 * 7)?,
+        'm' => value,
+        'h' => value.checked_mul(60)?,
+        'd' => value.checked_mul(60 * 24)?,
+        'w' => value.checked_mul(60 * 24 * 7)?,
         _ => return None,
     };
     Some(minutes)
@@ -1221,12 +1262,12 @@ fn monitor_result<T>(call: MonitorCall<T>, action: &str) -> Result<T, CoreError>
             message,
         } => match status {
             400 | 422 => Err(CoreError::BadInput(format!(
-                "{} rejected by the provider ({}): {}",
-                action, code, message
+                "{} rejected by the provider ({} {}): {}",
+                action, status, code, message
             ))),
             401 | 403 => Err(CoreError::upstream(format!(
-                "the provider rejected the gateway's API key ({}); watches need a valid key",
-                code
+                "the provider rejected the gateway's API key ({} {}): {}; watches need a valid key",
+                status, code, message
             ))),
             402 | 409 => Err(CoreError::Conflict(format!(
                 "{} refused by the provider ({}): {}",
@@ -1244,10 +1285,34 @@ fn monitor_result<T>(call: MonitorCall<T>, action: &str) -> Result<T, CoreError>
     }
 }
 
+/// Retry the provider deletes that failed when a watch create was refused,
+/// so a rate limited cleanup does not leave a monitor nobody can list.
+async fn sweep_orphan_monitors(deps: &Deps<'_>) {
+    for monitor_id in deps.store.watch_orphan_list(deps.agent) {
+        match deps.search.monitor_delete(&monitor_id).await {
+            MonitorCall::Ok(()) | MonitorCall::Rejected { status: 404, .. } => {
+                if let Err(e) = deps.store.watch_orphan_drop(&monitor_id) {
+                    tracing::warn!(event = "watch_orphan_drop_failed", error = %e, "watch");
+                }
+            }
+            other => {
+                if let Err(err) = monitor_result(other, "watch orphan cleanup") {
+                    tracing::warn!(
+                        event = "watch_orphan_cleanup_still_failing",
+                        error = ?err,
+                        "watch"
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub async fn watch_create(
     deps: &Deps<'_>,
     req: &WatchCreateRequest,
 ) -> Result<WatchView, CoreError> {
+    sweep_orphan_monitors(deps).await;
     let spec = watch_spec(req)?;
     let monitor: MonitorWire =
         monitor_result(deps.search.monitor_create(&spec.body).await, "watch create")?;
@@ -1271,11 +1336,14 @@ pub async fn watch_create(
         &spec.interval,
         spec.min_importance,
         &monitor.id,
+        &status,
     ) {
         Ok(row) => row,
         Err(e) => {
             // Local cap or storage failure: remove the upstream monitor so
             // it does not linger as an orphan nobody can list or delete.
+            // A delete the provider refuses is queued and retried by the
+            // next create, never dropped.
             match deps.search.monitor_delete(&monitor.id).await {
                 MonitorCall::Ok(()) | MonitorCall::Rejected { status: 404, .. } => {}
                 other => {
@@ -1285,14 +1353,29 @@ pub async fn watch_create(
                             error = ?err,
                             "watch"
                         );
+                        if let Err(err) = deps.store.watch_orphan_put(deps.agent, &monitor.id) {
+                            tracing::warn!(
+                                event = "watch_orphan_queue_failed",
+                                error = %err,
+                                "watch"
+                            );
+                        }
                     }
                 }
             }
             return Err(CoreError::Conflict(format!("watch not stored: {}", e)));
         }
     };
-    let mut view = watch_view(&stored);
-    view.status = status;
+    // The provider status is part of the watch, so store it: the response
+    // is then built from the row that was actually written.
+    if let Err(e) = deps.store.watch_status_set(deps.agent, &stored.id, &status) {
+        tracing::warn!(event = "watch_status_save_failed", error = %e, "watch");
+    }
+    let view = deps
+        .store
+        .watch_get(deps.agent, &stored.id)
+        .map(|row| watch_view(&row))
+        .unwrap_or_else(|| watch_view(&stored));
     Ok(view)
 }
 
@@ -1398,8 +1481,14 @@ async fn page_changes(
                         id
                     }
                     Err(e) => {
+                        // Stop before the cursor moves past this change: a
+                        // retry of the same page must serve it again instead
+                        // of silently dropping it.
                         tracing::warn!(event = "evidence_save_failed", error = %e, "watch");
-                        continue;
+                        return Err(CoreError::upstream(format!(
+                            "could not save evidence for change {}; retry this page with the same cursor: {}",
+                            item_id, e
+                        )));
                     }
                 }
             }
@@ -1478,8 +1567,14 @@ async fn topic_changes(
                         id
                     }
                     Err(e) => {
+                        // Stop before the cursor moves past this change: a
+                        // retry of the same page must serve it again instead
+                        // of silently dropping it.
                         tracing::warn!(event = "evidence_save_failed", error = %e, "watch");
-                        continue;
+                        return Err(CoreError::upstream(format!(
+                            "could not save evidence for change {}; retry this page with the same cursor: {}",
+                            item_id, e
+                        )));
                     }
                 }
             }
@@ -1680,15 +1775,24 @@ mod tests {
 
     #[test]
     fn empty_values_are_recognised() {
-        assert!(is_empty_value(&Value::Null));
-        assert!(is_empty_value(&json!("")));
-        assert!(is_empty_value(&json!("  ")));
-        assert!(is_empty_value(&json!("null")));
-        assert!(is_empty_value(&json!("UNKNOWN")));
-        assert!(is_empty_value(&json!([])));
-        assert!(!is_empty_value(&json!("Acme")));
-        assert!(!is_empty_value(&json!(0)));
-        assert!(!is_empty_value(&json!(false)));
+        assert!(is_empty_value(&Value::Null, None));
+        assert!(is_empty_value(&json!(""), None));
+        assert!(is_empty_value(&json!("  "), None));
+        assert!(is_empty_value(&json!("null"), None));
+        assert!(is_empty_value(&json!("UNKNOWN"), None));
+        assert!(is_empty_value(&json!([]), None));
+        assert!(!is_empty_value(&json!("Acme"), None));
+        assert!(!is_empty_value(&json!(0), None));
+        assert!(!is_empty_value(&json!(false), None));
+    }
+
+    #[test]
+    fn a_schema_allowed_sentinel_is_a_real_answer() {
+        let allows_unknown = json!({ "type": "string", "enum": ["known", "unknown"] });
+        assert!(!is_empty_value(&json!("unknown"), Some(&allows_unknown)));
+        assert!(is_empty_value(&json!("null"), Some(&allows_unknown)));
+        let allows_null = json!({ "const": "null" });
+        assert!(!is_empty_value(&json!("null"), Some(&allows_null)));
     }
 
     #[test]
@@ -1901,5 +2005,37 @@ mod tests {
         assert!(capture.contains("Enterprise price raised"));
         assert!(capture.contains("- + $999"));
         assert!(capture.contains("Source: https://rival.example/pricing"));
+    }
+
+    /// The published schema must mark every field the payload can emit as
+    /// null, so a client that validates responses does not reject a real
+    /// failed URL or a final page.
+    #[test]
+    fn published_schema_allows_the_nulls_the_payload_emits() {
+        let spec = crate::docs::openapi_json();
+        let schemas = &spec["components"]["schemas"];
+        for (schema, field) in [
+            ("ExtractField", "evidence_id"),
+            ("ProfileColumn", "evidence_id"),
+            ("CompareCell", "evidence_id"),
+            ("WatchChangesResponse", "next_cursor"),
+        ] {
+            assert_eq!(
+                schemas[schema]["properties"][field]["nullable"],
+                json!(true),
+                "{}.{} must be nullable",
+                schema,
+                field
+            );
+        }
+
+        let field = ExtractField {
+            name: "name".into(),
+            value: Value::Null,
+            empty: true,
+            evidence_id: None,
+        };
+        let payload = serde_json::to_value(&field).expect("field serializes");
+        assert!(payload["evidence_id"].is_null(), "payload emits null");
     }
 }

@@ -822,10 +822,21 @@ async fn monitor_json<T: serde::de::DeserializeOwned>(
     }
     let body = resp.text().await.unwrap_or_default();
     if status == 402 {
+        // Keep what the provider actually said about the quota instead of
+        // flattening every 402 into one fixed sentence.
+        let (provider_code, provider_message) = provider_error_of(&body);
+        let code = if provider_code == "upstream_rejected" {
+            "provider_quota".to_string()
+        } else {
+            provider_code
+        };
         return MonitorCall::Rejected {
             status,
-            code: "provider_quota".to_string(),
-            message: "provider credits are exhausted for this organization".to_string(),
+            code,
+            message: format!(
+                "provider credits are exhausted for this organization: {}",
+                provider_message
+            ),
         };
     }
     if !(200..300).contains(&status) {

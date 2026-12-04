@@ -1392,6 +1392,18 @@ fn ok_with_request_id<T: serde::Serialize>(request_id: &str, outcome: &T) -> Res
     (StatusCode::OK, Json(body)).into_response()
 }
 
+/// Same shape as `ok_with_request_id`, but marked not cacheable: these
+/// responses are scoped to the caller's workspace and must never be
+/// stored by a shared cache or a browser.
+fn ok_uncached_with_request_id<T: serde::Serialize>(request_id: &str, outcome: &T) -> Response {
+    let mut resp = ok_with_request_id(request_id, outcome);
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
 // ---------------------------------------------------------------------------
 // Handlers — triase bug bounty (Fable phase 2)
 //
@@ -2159,7 +2171,7 @@ pub(crate) async fn handle_profiles_compare(
         .collect();
     let deps = request_deps(&state, &ctx.agent);
     match compare::compare(&deps, &compare::CompareRequest { ids }) {
-        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Ok(outcome) => ok_uncached_with_request_id(&ctx.request_id, &outcome),
         Err(e) => core_error_response(&ctx.request_id, e),
     }
 }
@@ -2195,7 +2207,7 @@ pub(crate) async fn handle_watch_list(
     };
     let deps = request_deps(&state, &ctx.agent);
     let outcome = compare::watch_list(&deps);
-    ok_with_request_id(&ctx.request_id, &outcome)
+    ok_uncached_with_request_id(&ctx.request_id, &outcome)
 }
 
 /// DELETE /v1/research/watch/{id} — removes the provider monitor too.
@@ -2236,7 +2248,7 @@ pub(crate) async fn handle_watch_changes(
     let cursor = query_param_decoded(req.uri(), "cursor");
     let deps = request_deps(&state, &ctx.agent);
     match compare::watch_changes(&deps, &id, limit, cursor.as_deref()).await {
-        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Ok(outcome) => ok_uncached_with_request_id(&ctx.request_id, &outcome),
         Err(e) => core_error_response(&ctx.request_id, e),
     }
 }
@@ -5029,6 +5041,18 @@ mod tests {
                         if body["search"].get("domains").is_some() {
                             unsupported.push("search.domains");
                         }
+                        if let Some(list) = body["search"].get("include_domains") {
+                            if !list.is_array() {
+                                unsupported.push("search.include_domains");
+                            }
+                        }
+                        // A topic watch cannot work without the domain filter
+                        // the live provider requires, so the mock refuses it.
+                        if body["type"] == serde_json::json!("topic")
+                            && !body["search"]["include_domains"].is_array()
+                        {
+                            unsupported.push("search.include_domains (required for topic watches)");
+                        }
                         if !unsupported.is_empty() {
                             return (
                                 axum::http::StatusCode::BAD_REQUEST,
@@ -5311,6 +5335,7 @@ mod tests {
                     "6h",
                     3,
                     &format!("mon_fill_{}", i),
+                    "active",
                 )
                 .expect("fill watch");
         }
