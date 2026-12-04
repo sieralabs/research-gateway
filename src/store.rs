@@ -4234,6 +4234,49 @@ fn rebuild_fts_if_empty(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Row-local relevance for a word search: occurrences of each term inside the
+/// hit's own columns, weighted title 10x, snippet 5x, body 1x. Unlike
+/// `bm25()`, which aggregates statistics over the whole index, a hit's score
+/// here depends only on that row's text, so a caller cannot infer from a score
+/// or an ordering whether a row it cannot read contains the term.
+///
+/// Returns the `0 + ...` score expression and the values it binds, in order.
+fn intel_hit_score_sql(terms: &[String]) -> (String, Vec<Value>) {
+    let mut sql = String::from("0");
+    let mut vals: Vec<Value> = Vec::new();
+    for term in terms {
+        let needle = term.to_lowercase();
+        let width = needle.chars().count() as i64;
+        if width == 0 {
+            continue;
+        }
+        for (col, weight) in [("title", 10), ("snippet", 5), ("markdown", 1)] {
+            let hay = format!("lower(coalesce(e.{},''))", col);
+            sql.push_str(&format!(
+                " + (length({hay}) - length(replace({hay}, ?, ''))) / ? * {weight}",
+                hay = hay,
+                weight = weight
+            ));
+            vals.push(Value::Text(needle.clone()));
+            vals.push(Value::Integer(width));
+        }
+    }
+    (sql, vals)
+}
+
+/// `%` and `_` are LIKE wildcards, and `\` is the escape character; a caller
+/// searching for `rate_limit` must not also match `rateXlimit`.
+fn escape_like(term: &str) -> String {
+    let mut out = String::with_capacity(term.len());
+    for c in term.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Escape HTML metacharacters so stored page text can never inject markup
 /// into a response that a client renders.
 fn escape_html(s: &str) -> String {
@@ -4561,10 +4604,10 @@ impl Store {
     }
 
     /// Word search, ranked by relevance instead of recency (Item 6 #2).
-    /// Terms are ANDed; FTS5 is tried first (`-bm25` with title weighted
-    /// 10x, snippet 5x, body 1x) and each hit carries a `<em>`-wrapped
-    /// snippet. A LIKE scan keeps the endpoint answering on a DB without
-    /// the FTS index, scoring by term hits instead. Returns
+    /// Terms are ANDed; FTS5 is tried first with a row-local score (title
+    /// weighted 10x, snippet 5x, body 1x) and each hit carries a
+    /// `<em>`-wrapped snippet. A LIKE scan keeps the endpoint answering on a
+    /// DB without the FTS index, scoring by term hits instead. Returns
     /// (rows, total, engine) with engine "fts" or "like".
     pub fn evidence_search_ranked(
         &self,
@@ -4597,6 +4640,13 @@ impl Store {
         let mut fts_vals = base_vals.clone();
         fts_vals.push(Value::Text(expr.clone()));
 
+        // bm25() reads corpus-wide statistics (document count and document
+        // frequency), so its score — and the order built on it — shifts when
+        // a row the caller cannot read happens to contain the term, which
+        // leaks whether other workspaces hold it. Score every hit from its
+        // own columns instead; the MATCH still decides which rows qualify.
+        let (score_sql, score_vals) = intel_hit_score_sql(&terms);
+
         // snippet() marks the matched range with U+0001 / U+0002 instead of
         // literal tags, so escape_html() can run over the whole string
         // (stored text is untrusted) before the markers become <em>.
@@ -4604,13 +4654,16 @@ impl Store {
         if let Ok(mut stmt) = conn.prepare(&format!(
             "SELECT e.id, e.workspace, e.url, e.title, e.snippet, e.fetched_at,
                     e.published_at, e.source, e.visibility, e.entity,
-                    -bm25(evidence_fts, 10.0, 5.0, 1.0) AS rank,
+                    (0{}) AS rank,
                     snippet(evidence_fts, 1, char(1), char(2), '…', 16) AS hl
              FROM evidence e{}{} AND evidence_fts MATCH ?
              ORDER BY rank DESC, e.fetched_at DESC, e.id DESC LIMIT ?",
-            join, base_sql
+            score_sql, join, base_sql
         )) {
-            let mut args = fts_vals.clone();
+            // Placement follows the SQL text: score terms in the SELECT list,
+            // then the scope/filter values, then MATCH, then the limit.
+            let mut args = score_vals.clone();
+            args.extend(fts_vals.clone());
             args.push(Value::Integer(limit as i64));
             if let Ok(rows) = stmt
                 .query_map(params_from_iter(args), |r| {
@@ -4662,16 +4715,18 @@ impl Store {
             }
         }
 
-        // LIKE fallback: same terms, case-insensitive substring AND.
+        // LIKE fallback: same terms, case-insensitive substring AND. `%` and
+        // `_` are wildcards to LIKE, so a search for "rate_limit" would also
+        // match "rateXlimit"; every term is escaped and matched literally.
         let mut like_sql = base_sql;
         let mut like_vals = base_vals;
         for term in &terms {
             like_sql.push_str(
-                " AND (lower(coalesce(e.title,'')) LIKE ? \
-                   OR lower(coalesce(e.snippet,'')) LIKE ? \
-                   OR lower(coalesce(e.markdown,'')) LIKE ?)",
+                " AND (lower(coalesce(e.title,'')) LIKE ? ESCAPE '\\' \
+                   OR lower(coalesce(e.snippet,'')) LIKE ? ESCAPE '\\' \
+                   OR lower(coalesce(e.markdown,'')) LIKE ? ESCAPE '\\')",
             );
-            let needle = format!("%{}%", term.to_lowercase());
+            let needle = format!("%{}%", escape_like(&term.to_lowercase()));
             for _ in 0..3 {
                 like_vals.push(Value::Text(needle.clone()));
             }
@@ -6410,6 +6465,80 @@ mod intel_tests {
             hl
         );
         assert!(hl.contains("<em>"), "the match is still marked: {}", hl);
+    }
+
+    /// A hit's score must depend only on its own row: an unreadable row in
+    /// another workspace that contains the same term must not change the
+    /// score or the order a caller sees.
+    #[test]
+    fn search_scores_ignore_rows_outside_the_workspace() {
+        let store = store("scopeeq");
+        save(
+            &store,
+            "alpha",
+            "https://acme.example/policy",
+            "Policy page",
+            "pricing policy",
+        );
+        let before = store
+            .evidence_search_ranked("alpha", &intel_scope(EVIDENCE_SCOPE_ALL), "pricing", 5)
+            .unwrap();
+        assert_eq!(before.2, "fts");
+        assert_eq!(before.1, 1);
+        let score_before = before.0[0].score;
+
+        // Another workspace with many rows full of the same term: with a
+        // corpus-wide score (bm25) every one of these shifts alpha's number.
+        for i in 0..20 {
+            save(
+                &store,
+                "beta",
+                &format!("https://other.example/{}", i),
+                &format!("Beta note {}", i),
+                &format!("pricing {}", "pricing ".repeat(30)),
+            );
+        }
+
+        let after = store
+            .evidence_search_ranked("alpha", &intel_scope(EVIDENCE_SCOPE_ALL), "pricing", 5)
+            .unwrap();
+        assert_eq!(after.1, 1, "beta's rows stay invisible to alpha");
+        assert_eq!(
+            after.0[0].score, score_before,
+            "a score must not move because another workspace holds the term"
+        );
+    }
+
+    /// `_` is a LIKE wildcard: a search for `rate_limit` must not match
+    /// `rateXlimit`, on either engine.
+    #[test]
+    fn search_treats_like_wildcards_literally() {
+        let store = store("wildcard");
+        save(
+            &store,
+            "alpha",
+            "https://acme.example/limits",
+            "Limits page",
+            "the rateXlimit ceiling",
+        );
+        save(
+            &store,
+            "alpha",
+            "https://acme.example/real",
+            "Real page",
+            "the rate_limit ceiling",
+        );
+        // FTS tokenises `_` away, so the fallback scan decides this one.
+        let (rows, _, _) = store
+            .evidence_search_ranked("alpha", &intel_scope(EVIDENCE_SCOPE_ALL), "rate_limit", 5)
+            .unwrap();
+        let urls: Vec<&str> = rows.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec!["https://acme.example/real"],
+            "wildcards are literal"
+        );
+        assert_eq!(escape_like("50%_off\\"), "50\\%\\_off\\\\");
     }
 
     /// Entity merge: one transaction re-tags evidence, repoints aliases
