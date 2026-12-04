@@ -87,8 +87,7 @@ fn build_app(auth_state: Arc<auth::AuthState>, app_state: Arc<AppState>) -> Rout
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -124,7 +123,9 @@ async fn main() {
             cfg.search_api_title_header.clone(),
             cfg.search_api_key.clone(),
         )),
-        firecrawl: Arc::new(upstream::FirecrawlClient::new(cfg.firecrawl_api_keys.clone())),
+        firecrawl: Arc::new(upstream::FirecrawlClient::new(
+            cfg.firecrawl_api_keys.clone(),
+        )),
         metrics: metrics.clone(),
         singleflight: Arc::new(core::FetchFlight::new()),
         osv: Arc::new(triage::OsvClient::new()),
@@ -150,9 +151,7 @@ async fn main() {
     };
     tracing::info!("research-gateway listening on {}", cfg.bind);
 
-    axum::serve(listener, app)
-        .await
-        .expect("server error");
+    axum::serve(listener, app).await.expect("server error");
 }
 
 async fn healthz() -> Json<serde_json::Value> {
@@ -180,7 +179,13 @@ async fn not_found(req: Request) -> Response {
     let path = req.uri().path().to_string();
     let request_id = uuid::Uuid::new_v4().to_string();
     tracing::info!(agent = "unknown", method = %method, path = %path, status = 404, "request");
-    auth::error_response(&request_id, StatusCode::NOT_FOUND, "not_found", "no such route", None)
+    auth::error_response(
+        &request_id,
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "no such route",
+        None,
+    )
 }
 
 pub(crate) async fn method_not_allowed() -> Response {
@@ -221,7 +226,10 @@ async fn parse_json_body_sized<T: serde::de::DeserializeOwned>(
                 request_id,
                 StatusCode::BAD_REQUEST,
                 "bad_input",
-                &format!("request body too large or unreadable (max {} bytes)", max_body),
+                &format!(
+                    "request body too large or unreadable (max {} bytes)",
+                    max_body
+                ),
                 None,
             ))
         }
@@ -255,13 +263,9 @@ fn core_error_response(request_id: &str, err: core::CoreError) -> Response {
             &message,
             None,
         ),
-        core::CoreError::Conflict(message) => auth::error_response(
-            request_id,
-            StatusCode::CONFLICT,
-            "conflict",
-            &message,
-            None,
-        ),
+        core::CoreError::Conflict(message) => {
+            auth::error_response(request_id, StatusCode::CONFLICT, "conflict", &message, None)
+        }
         core::CoreError::RateLimited {
             message,
             retry_after_s,
@@ -589,13 +593,11 @@ fn query_param_decoded(uri: &axum::http::Uri, name: &str) -> Option<String> {
                 i += 1;
             }
             b'%' => {
-                match bytes
-                    .get(i + 1..i + 3)
-                    .and_then(|hex| {
-                        let hi = (hex[0] as char).to_digit(16)?;
-                        let lo = (hex[1] as char).to_digit(16)?;
-                        Some((hi * 16 + lo) as u8)
-                    }) {
+                match bytes.get(i + 1..i + 3).and_then(|hex| {
+                    let hi = (hex[0] as char).to_digit(16)?;
+                    let lo = (hex[1] as char).to_digit(16)?;
+                    Some((hi * 16 + lo) as u8)
+                }) {
                     Some(byte) => {
                         out.push(byte);
                         i += 3;
@@ -628,7 +630,10 @@ mod tests {
     #[test]
     fn query_param_decoded_handles_plus_and_percent() {
         let uri = uri_with_query("workspace=vibe&status=temuan+terverifikasi");
-        assert_eq!(query_param_decoded(&uri, "workspace").as_deref(), Some("vibe"));
+        assert_eq!(
+            query_param_decoded(&uri, "workspace").as_deref(),
+            Some("vibe")
+        );
         assert_eq!(
             query_param_decoded(&uri, "status").as_deref(),
             Some("temuan terverifikasi")
@@ -639,7 +644,10 @@ mod tests {
             Some("temuan terverifikasi")
         );
         let uri = uri_with_query("status=abc%zz");
-        assert_eq!(query_param_decoded(&uri, "status").as_deref(), Some("abc%zz"));
+        assert_eq!(
+            query_param_decoded(&uri, "status").as_deref(),
+            Some("abc%zz")
+        );
         assert_eq!(query_param_decoded(&uri, "missing"), None);
     }
 
@@ -665,16 +673,12 @@ mod tests {
         ));
         let key = "0123456789abcdef".to_string();
         std::fs::write(&keys_path, format!("tester={}\n", key)).unwrap();
-        let auth_state = Arc::new(
-            auth::AuthState::load(keys_path.to_str().unwrap(), metrics.clone()).unwrap(),
-        );
+        let auth_state =
+            Arc::new(auth::AuthState::load(keys_path.to_str().unwrap(), metrics.clone()).unwrap());
         let _ = std::fs::remove_file(&keys_path);
 
-        let db_path = std::env::temp_dir().join(format!(
-            "rgw-main-{}-{}.db",
-            std::process::id(),
-            unique
-        ));
+        let db_path =
+            std::env::temp_dir().join(format!("rgw-main-{}-{}.db", std::process::id(), unique));
         let _ = std::fs::remove_file(&db_path);
         let app_state = Arc::new(AppState {
             limits: Arc::new(auth::UpstreamLimits::new()),
@@ -746,7 +750,10 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body["policy_version"]["status"], serde_json::json!("truncated"));
+        assert_eq!(
+            body["policy_version"]["status"],
+            serde_json::json!("truncated")
+        );
         assert_eq!(body["policy_version"]["complete"], serde_json::json!(false));
         assert_eq!(body["review_required"], serde_json::json!(true));
         assert!(
@@ -840,10 +847,16 @@ mod tests {
                 400,
                 "bad_input",
             ),
-            (llm::LlmError::NotFound("finding x not found".into()), 404, "not_found"),
+            (
+                llm::LlmError::NotFound("finding x not found".into()),
+                404,
+                "not_found",
+            ),
             (llm::LlmError::BadOutput, 502, "llm_bad_output"),
             (
-                llm::LlmError::RateLimited { retry_after_s: Some(30) },
+                llm::LlmError::RateLimited {
+                    retry_after_s: Some(30),
+                },
                 429,
                 "rate_limited",
             ),
@@ -873,7 +886,12 @@ mod tests {
                 .await
                 .unwrap();
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["request_id"], serde_json::json!(request_id), "{}", code);
+            assert_eq!(
+                body["request_id"],
+                serde_json::json!(request_id),
+                "{}",
+                code
+            );
             assert_eq!(body["error"]["code"], serde_json::json!(code));
         }
     }
@@ -902,7 +920,10 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         let saved: serde_json::Value = resp.json().await.unwrap();
-        let ev_id = saved["id"].as_str().expect("manual upload returns id").to_string();
+        let ev_id = saved["id"]
+            .as_str()
+            .expect("manual upload returns id")
+            .to_string();
 
         let resp = client
             .post(format!("{}/v1/research/summarize", base))
@@ -921,7 +942,10 @@ mod tests {
         let body: serde_json::Value = resp.json().await.unwrap();
         let request_id = body["request_id"].as_str().expect("request_id").to_string();
         assert!(uuid::Uuid::parse_str(&request_id).is_ok());
-        assert_eq!(body["error"]["code"], serde_json::json!("llm_not_configured"));
+        assert_eq!(
+            body["error"]["code"],
+            serde_json::json!("llm_not_configured")
+        );
     }
 
     #[tokio::test]
@@ -948,9 +972,7 @@ mod tests {
                 path
             );
             assert_eq!(
-                resp.headers()
-                    .get("allow")
-                    .and_then(|v| v.to_str().ok()),
+                resp.headers().get("allow").and_then(|v| v.to_str().ok()),
                 Some(expected_allow),
                 "{}",
                 path
@@ -1095,7 +1117,10 @@ mod tests {
                 _ => {}
             }
         }
-        fn resolve<'a>(spec: &'a serde_json::Value, pointer: &str) -> Option<&'a serde_json::Value> {
+        fn resolve<'a>(
+            spec: &'a serde_json::Value,
+            pointer: &str,
+        ) -> Option<&'a serde_json::Value> {
             let mut cur = spec;
             for token in pointer.trim_start_matches("#/").split('/') {
                 cur = cur.get(token)?;
@@ -1115,8 +1140,7 @@ mod tests {
 
         // The public routes document the right content type, not schemas.
         assert!(
-            spec["paths"]["/healthz"]["get"]["responses"]["200"]["content"]
-                ["application/json"]
+            spec["paths"]["/healthz"]["get"]["responses"]["200"]["content"]["application/json"]
                 .is_object(),
             "/healthz 200 must be application/json"
         );
@@ -1146,8 +1170,9 @@ mod tests {
                 let ref_name = schema["$ref"].as_str().unwrap_or_else(|| {
                     panic!("{} {} 200 must reference a response schema", method, path)
                 });
-                let target = resolve(&spec, ref_name)
-                    .unwrap_or_else(|| panic!("unresolved ref {} for {} {}", ref_name, method, path));
+                let target = resolve(&spec, ref_name).unwrap_or_else(|| {
+                    panic!("unresolved ref {} for {} {}", ref_name, method, path)
+                });
                 fn mentions_request_id(v: &serde_json::Value) -> bool {
                     v.get("request_id").is_some()
                         || v.as_object()
@@ -1179,15 +1204,18 @@ mod tests {
         let (base, _key) = spawn_test_app().await;
         let client = reqwest::Client::new();
 
-        let resp = client.get(format!("{}/openapi.json", base)).send().await.unwrap();
+        let resp = client
+            .get(format!("{}/openapi.json", base))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        assert!(
-            resp.headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .starts_with("application/json")
-        );
+        assert!(resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("application/json"));
         let spec: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(spec["openapi"], serde_json::json!("3.0.3"));
         assert!(
@@ -1284,22 +1312,32 @@ mod tests {
                 other => panic!("unsupported type {} in test validator", other),
             };
             // OpenAPI 3.0 nullability: null passes only with nullable.
-            let nullable = schema.get("nullable").and_then(|v| v.as_bool()).unwrap_or(false);
+            let nullable = schema
+                .get("nullable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if !type_ok && !(value.is_null() && nullable) {
-                errors.push(format!("{}: expected type {}, got {}", path, expected, value));
+                errors.push(format!(
+                    "{}: expected type {}, got {}",
+                    path, expected, value
+                ));
             }
         }
         if let Some(required) = schema.get("required").and_then(|v| v.as_array()) {
             for name in required.iter().filter_map(|v| v.as_str()) {
-                let present = value.as_object().map(|m| m.contains_key(name)).unwrap_or(false);
+                let present = value
+                    .as_object()
+                    .map(|m| m.contains_key(name))
+                    .unwrap_or(false);
                 if !present {
                     errors.push(format!("{}: missing required property {:?}", path, name));
                 }
             }
         }
-        if let (Some(props), Some(obj)) =
-            (schema.get("properties").and_then(|v| v.as_object()), value.as_object())
-        {
+        if let (Some(props), Some(obj)) = (
+            schema.get("properties").and_then(|v| v.as_object()),
+            value.as_object(),
+        ) {
             for (name, sub) in props {
                 if let Some(v) = obj.get(name) {
                     schema_validate(spec, sub, v, &format!("{}.{}", path, name), errors);
@@ -1345,7 +1383,10 @@ mod tests {
                 None,
             )
             .unwrap();
-        let (fid, _) = state.store.finding_put("tester", &adv_id, "tokio", "1.0.0").unwrap();
+        let (fid, _) = state
+            .store
+            .finding_put("tester", &adv_id, "tokio", "1.0.0")
+            .unwrap();
         let ev_id = state
             .store
             .evidence_put(
@@ -1483,7 +1524,11 @@ mod tests {
         let (base, key) = spawn_test_app().await;
         let client = reqwest::Client::new();
 
-        let resp = client.get(format!("{}/healthz", base)).send().await.unwrap();
+        let resp = client
+            .get(format!("{}/healthz", base))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(
             resp.json::<serde_json::Value>().await.unwrap()["status"],
@@ -1516,7 +1561,10 @@ mod tests {
         assert_eq!(resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert!(uuid::Uuid::parse_str(body["request_id"].as_str().unwrap()).is_ok());
-        assert_eq!(body["error"]["code"], serde_json::json!("method_not_allowed"));
+        assert_eq!(
+            body["error"]["code"],
+            serde_json::json!("method_not_allowed")
+        );
     }
 
     // -------------------------------------------------------------------
@@ -1569,8 +1617,10 @@ mod tests {
                         )
                             .into_response();
                         for (k, v) in response_headers {
-                            resp.headers_mut()
-                                .insert(k.parse::<axum::http::HeaderName>().unwrap(), v.parse::<axum::http::HeaderValue>().unwrap());
+                            resp.headers_mut().insert(
+                                k.parse::<axum::http::HeaderName>().unwrap(),
+                                v.parse::<axum::http::HeaderValue>().unwrap(),
+                            );
                         }
                         resp
                     }
@@ -1630,8 +1680,14 @@ mod tests {
             .starts_with("application/json"));
         let body: serde_json::Value = resp.json().await.unwrap();
         assert!(uuid::Uuid::parse_str(body["request_id"].as_str().unwrap()).is_ok());
-        assert_eq!(body["error"]["code"], serde_json::json!("aisa_not_configured"));
-        assert!(body["error"]["message"].as_str().unwrap().contains("AISA_API_KEY"));
+        assert_eq!(
+            body["error"]["code"],
+            serde_json::json!("aisa_not_configured")
+        );
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("AISA_API_KEY"));
     }
 
     /// The route requires auth like every /v1/* route (401 without a
@@ -1655,8 +1711,7 @@ mod tests {
     /// bad_input — and never reach the upstream.
     #[tokio::test]
     async fn aisa_search_validates_query_and_limit() {
-        let (mock_base, seen) =
-            spawn_mock_aisa(200, vec![], aisa_ok_body()).await;
+        let (mock_base, seen) = spawn_mock_aisa(200, vec![], aisa_ok_body()).await;
         let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
             "aisa-test-key".into(),
             mock_base,
@@ -1725,7 +1780,10 @@ mod tests {
         let body: serde_json::Value = resp.json().await.unwrap();
         assert!(uuid::Uuid::parse_str(body["request_id"].as_str().unwrap()).is_ok());
         assert_eq!(body["provider"], serde_json::json!("aisa-search"));
-        assert_eq!(body["query"], serde_json::json!("acme smartwatch complaints"));
+        assert_eq!(
+            body["query"],
+            serde_json::json!("acme smartwatch complaints")
+        );
         assert_eq!(body["results"].as_array().unwrap().len(), 2);
         let first = &body["results"][0];
         assert_eq!(
@@ -1733,7 +1791,10 @@ mod tests {
             serde_json::json!("https://www.reddit.com/r/smartwatch/comments/1/acme_stopped")
         );
         assert!(first["title"].as_str().unwrap().contains("Acme"));
-        assert!(first["snippet"].as_str().unwrap().contains("died after 7 days"));
+        assert!(first["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("died after 7 days"));
         assert_eq!(first["score"], serde_json::json!(0.97));
         // Settled cost from the header: 16000 micro-USD = $0.016.
         assert_eq!(body["cost_usd"], serde_json::json!(0.016));
@@ -1748,13 +1809,16 @@ mod tests {
             calls[0]["authorization"],
             serde_json::json!("Bearer aisa-test-key")
         );
-        assert_eq!(
-            calls[0]["x_aisa_max_price_usd"],
-            serde_json::json!("0.05")
-        );
+        assert_eq!(calls[0]["x_aisa_max_price_usd"], serde_json::json!("0.05"));
         assert_eq!(calls[0]["body"]["max_results"], serde_json::json!(2));
-        assert_eq!(calls[0]["body"]["query"], serde_json::json!("acme smartwatch complaints"));
-        assert_eq!(calls[0]["body"]["include_raw_content"], serde_json::json!(false));
+        assert_eq!(
+            calls[0]["body"]["query"],
+            serde_json::json!("acme smartwatch complaints")
+        );
+        assert_eq!(
+            calls[0]["body"]["include_raw_content"],
+            serde_json::json!(false)
+        );
 
         // The results were saved as light evidence in the agent's
         // workspace (citable later).
@@ -1768,7 +1832,10 @@ mod tests {
             .await
             .unwrap();
         let serialized = evidence.to_string();
-        assert!(serialized.contains("acme_stopped"), "evidence must keep the URL");
+        assert!(
+            serialized.contains("acme_stopped"),
+            "evidence must keep the URL"
+        );
 
         // The metrics endpoint reports AIsa usage (lookups + cost) and
         // the enforced caps.
@@ -1782,10 +1849,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(metrics["aisa"]["configured"], serde_json::json!(true));
-        assert_eq!(metrics["aisa"]["per_agent"]["tester"]["lookups"], serde_json::json!(1));
-        assert_eq!(metrics["aisa"]["per_agent"]["tester"]["cost_usd"], serde_json::json!(0.016));
-        assert_eq!(metrics["aisa"]["cap_enforced"]["per_agent_per_day"], serde_json::json!(50));
-        assert_eq!(metrics["aisa"]["cap_enforced"]["global_per_min"], serde_json::json!(5));
+        assert_eq!(
+            metrics["aisa"]["per_agent"]["tester"]["lookups"],
+            serde_json::json!(1)
+        );
+        assert_eq!(
+            metrics["aisa"]["per_agent"]["tester"]["cost_usd"],
+            serde_json::json!(0.016)
+        );
+        assert_eq!(
+            metrics["aisa"]["cap_enforced"]["per_agent_per_day"],
+            serde_json::json!(50)
+        );
+        assert_eq!(
+            metrics["aisa"]["cap_enforced"]["global_per_min"],
+            serde_json::json!(5)
+        );
     }
 
     /// A missing cost header means UNKNOWN, never free: cost_usd is
@@ -1910,8 +1989,7 @@ mod tests {
     /// hint until UTC midnight — and the upstream is not called.
     #[tokio::test]
     async fn aisa_search_per_agent_daily_cap_is_enforced() {
-        let (mock_base, seen) =
-            spawn_mock_aisa(200, vec![], aisa_ok_body()).await;
+        let (mock_base, seen) = spawn_mock_aisa(200, vec![], aisa_ok_body()).await;
         let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
             "aisa-test-key".into(),
             mock_base,
@@ -2067,7 +2145,10 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         let saved: serde_json::Value = resp.json().await.unwrap();
-        let ev_id = saved["id"].as_str().expect("stored intake evidence id").to_string();
+        let ev_id = saved["id"]
+            .as_str()
+            .expect("stored intake evidence id")
+            .to_string();
         assert_eq!(saved["decision"], serde_json::json!("stored"));
         assert_eq!(saved["llm_forwarded"], serde_json::json!(false));
 
@@ -2123,7 +2204,10 @@ mod tests {
             .unwrap();
         let stored: serde_json::Value = resp.json().await.unwrap();
         assert!(
-            stored["title"].as_str().unwrap().starts_with("[SYNTHETIC ILLUSTRATION]"),
+            stored["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("[SYNTHETIC ILLUSTRATION]"),
             "{}",
             stored
         );
@@ -2215,7 +2299,6 @@ mod tests {
         }
     }
 
-
     // ---------------------- retention + audit (Tugas 3 P1) --------------
 
     /// Helper: seed one evidence row tagged with a program and (option)
@@ -2298,7 +2381,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            pol["policy"]["retention_days"], serde_json::json!(0),
+            pol["policy"]["retention_days"],
+            serde_json::json!(0),
             "policy is per program — alpha gets its own number"
         );
         let pol_b: serde_json::Value = client
@@ -2311,7 +2395,11 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(pol_b["policy"]["backup_days"], serde_json::json!(30), "default backup_days");
+        assert_eq!(
+            pol_b["policy"]["backup_days"],
+            serde_json::json!(30),
+            "default backup_days"
+        );
 
         // Close case alpha: the retention clock starts now.
         let closed: serde_json::Value = client
@@ -2328,7 +2416,11 @@ mod tests {
         let expires_at = closed["policy"]["expires_at"].as_i64().unwrap();
         let backup_expires_at = closed["policy"]["backup_expires_at"].as_i64().unwrap();
         assert_eq!(expires_at, closed_at, "retention 0 days: expires at close");
-        assert_eq!(backup_expires_at, expires_at + 7 * 86_400, "backup expiry recorded");
+        assert_eq!(
+            backup_expires_at,
+            expires_at + 7 * 86_400,
+            "backup expiry recorded"
+        );
         assert!(closed["policy"]["purged_at"].is_null());
 
         // GET retention sweeps the expired case first.
@@ -2358,9 +2450,18 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND, "purged evidence 404");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "purged evidence 404"
+        );
         assert!(
-            state.store.cache_get(&store::Store::url_hash("https://target.example/alpha"), 86_400)
+            state
+                .store
+                .cache_get(
+                    &store::Store::url_hash("https://target.example/alpha"),
+                    86_400
+                )
                 .is_none(),
             "fetch_cache derivative of the purged URL is gone"
         );
@@ -2374,7 +2475,11 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(fts["total"], serde_json::json!(1), "FTS holds only beta now");
+        assert_eq!(
+            fts["total"],
+            serde_json::json!(1),
+            "FTS holds only beta now"
+        );
         assert_eq!(fts["results"][0]["id"].as_str(), Some(ev_b.as_str()));
         let resp = client
             .get(format!("{}/v1/research/evidence/{}", base, ev_b))
@@ -2382,7 +2487,11 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK, "other program's evidence kept");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "other program's evidence kept"
+        );
 
         // The purge is in the audit log; a second sweep is a no-op.
         let audit: serde_json::Value = client
@@ -2398,7 +2507,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(audit["total"], serde_json::json!(1));
-        assert_eq!(audit["events"][0]["action"], serde_json::json!("retention_purge"));
+        assert_eq!(
+            audit["events"][0]["action"],
+            serde_json::json!("retention_purge")
+        );
         let listed2: serde_json::Value = client
             .get(format!("{}/v1/research/evidence/retention", base))
             .bearer_auth(&key)
@@ -2408,7 +2520,11 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(listed2["purged"].as_array().unwrap().len(), 0, "idempotent sweep");
+        assert_eq!(
+            listed2["purged"].as_array().unwrap().len(),
+            0,
+            "idempotent sweep"
+        );
         // program-beta never closed: no dates stamped.
         let beta_policy = listed2["policies"]
             .as_array()
@@ -2449,7 +2565,11 @@ mod tests {
             json!({ "program": "p", "retention_days": 10, "backup_days": -1 }),
         ] {
             let resp = set(bad).await;
-            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "bad input rejected");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "bad input rejected"
+            );
         }
         // Close without a policy -> 404.
         let resp = client
@@ -2463,7 +2583,9 @@ mod tests {
         // Set + close once -> OK; close again -> 409; edit policy after
         // close -> 409.
         assert_eq!(
-            set(json!({ "program": "p", "retention_days": 5 })).await.status(),
+            set(json!({ "program": "p", "retention_days": 5 }))
+                .await
+                .status(),
             reqwest::StatusCode::OK
         );
         let resp = client
@@ -2483,7 +2605,9 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT, "double close");
         assert_eq!(
-            set(json!({ "program": "p", "retention_days": 99 })).await.status(),
+            set(json!({ "program": "p", "retention_days": 99 }))
+                .await
+                .status(),
             reqwest::StatusCode::CONFLICT,
             "policy is final after close"
         );
@@ -2527,8 +2651,14 @@ mod tests {
                 None,
             )
             .unwrap();
-        let (fid, _) = state.store.finding_put("tester", &adv_id, "gamma", "1.0.0").unwrap();
-        state.store.finding_verify("tester", &fid, &[ev.clone()]).unwrap();
+        let (fid, _) = state
+            .store
+            .finding_put("tester", &adv_id, "gamma", "1.0.0")
+            .unwrap();
+        state
+            .store
+            .finding_verify("tester", &fid, &[ev.clone()])
+            .unwrap();
         let client = reqwest::Client::new();
         assert_eq!(
             client
@@ -2571,7 +2701,11 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK, "cited evidence kept");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "cited evidence kept"
+        );
     }
 
     /// The audit log records WHO accessed/exported WHICH evidence
@@ -2606,8 +2740,14 @@ mod tests {
                 None,
             )
             .unwrap();
-        let (fid, _) = state.store.finding_put("tester", &adv_id, "delta", "1.0.0").unwrap();
-        state.store.finding_verify("tester", &fid, &[ev.clone()]).unwrap();
+        let (fid, _) = state
+            .store
+            .finding_put("tester", &adv_id, "delta", "1.0.0")
+            .unwrap();
+        state
+            .store
+            .finding_verify("tester", &fid, &[ev.clone()])
+            .unwrap();
         let client = reqwest::Client::new();
 
         // A failed read logs nothing.
@@ -2674,7 +2814,10 @@ mod tests {
             reqwest::StatusCode::OK
         );
         let audit: serde_json::Value = client
-            .get(format!("{}/v1/research/audit-events?evidence_id={}", base, ev))
+            .get(format!(
+                "{}/v1/research/audit-events?evidence_id={}",
+                base, ev
+            ))
             .bearer_auth(&key)
             .send()
             .await
@@ -2683,7 +2826,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(audit["total"], serde_json::json!(2));
-        assert_eq!(audit["evidence_id"].as_str(), Some(ev.as_str()), "filter echoed");
+        assert_eq!(
+            audit["evidence_id"].as_str(),
+            Some(ev.as_str()),
+            "filter echoed"
+        );
         let actions: Vec<&str> = audit["events"]
             .as_array()
             .unwrap()
@@ -2776,7 +2923,11 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK, "untagged evidence survives");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "untagged evidence survives"
+        );
     }
 
     // ------------------------------------------------------------------
@@ -2852,7 +3003,11 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "butuh report_id");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "butuh report_id"
+        );
 
         dc_patch_ok(
             &base,
@@ -2864,7 +3019,13 @@ mod tests {
             }),
         )
         .await;
-        dc_patch_ok(&base, &key, &id, serde_json::json!({ "status": "ditanggapi" })).await;
+        dc_patch_ok(
+            &base,
+            &key,
+            &id,
+            serde_json::json!({ "status": "ditanggapi" }),
+        )
+        .await;
 
         // Lompatan status mundur -> 400 (transisi hanya maju satu langkah).
         let resp = client
@@ -2890,7 +3051,10 @@ mod tests {
 
         // Gerbang ekspor terbuka untuk kasus github yang lengkap.
         let resp = client
-            .post(format!("{}/v1/research/disclosure-cases/{}/export", base, id))
+            .post(format!(
+                "{}/v1/research/disclosure-cases/{}/export",
+                base, id
+            ))
             .bearer_auth(&key)
             .send()
             .await
@@ -2902,7 +3066,10 @@ mod tests {
         // Ganti versi -> persetujuan lama tidak cocok -> ekspor 409.
         dc_patch_ok(&base, &key, &id, serde_json::json!({ "version": "v2" })).await;
         let resp = client
-            .post(format!("{}/v1/research/disclosure-cases/{}/export", base, id))
+            .post(format!(
+                "{}/v1/research/disclosure-cases/{}/export",
+                base, id
+            ))
             .bearer_auth(&key)
             .send()
             .await
@@ -3006,7 +3173,13 @@ mod tests {
             }),
         )
         .await;
-        dc_patch_ok(&base, &key, &id, serde_json::json!({ "status": "ditanggapi" })).await;
+        dc_patch_ok(
+            &base,
+            &key,
+            &id,
+            serde_json::json!({ "status": "ditanggapi" }),
+        )
+        .await;
         dc_patch_ok(
             &base,
             &key,
@@ -3019,7 +3192,13 @@ mod tests {
         .await;
 
         // Platform menutup kasus secara otomatis.
-        dc_patch_ok(&base, &key, &id, serde_json::json!({ "closed_automatically": true })).await;
+        dc_patch_ok(
+            &base,
+            &key,
+            &id,
+            serde_json::json!({ "closed_automatically": true }),
+        )
+        .await;
 
         // Percobaan menjadikan publik DITOLAK 409 — bahkan dengan semua
         // syarat lain lengkap.
@@ -3040,7 +3219,10 @@ mod tests {
         // Gerbang ekspor memblokir (409), dan status tersimpan tetap
         // privat — tidak pernah berubah jadi publik.
         let resp = client
-            .post(format!("{}/v1/research/disclosure-cases/{}/export", base, id))
+            .post(format!(
+                "{}/v1/research/disclosure-cases/{}/export",
+                base, id
+            ))
             .bearer_auth(&key)
             .send()
             .await
@@ -3067,13 +3249,7 @@ mod tests {
 }
 
 fn bad_query(request_id: &str, what: &str) -> Response {
-    auth::error_response(
-        request_id,
-        StatusCode::BAD_REQUEST,
-        "bad_input",
-        what,
-        None,
-    )
+    auth::error_response(request_id, StatusCode::BAD_REQUEST, "bad_input", what, None)
 }
 
 /// GET /v1/research/evidence?workspace=&limit=&since= — latest evidence
@@ -3478,10 +3654,7 @@ pub(crate) async fn handle_monitor_list(
         agent: &ctx.agent,
     };
     let monitors = core::monitor_list(&deps);
-    ok_with_request_id(
-        &ctx.request_id,
-        &json!({ "monitors": monitors }),
-    )
+    ok_with_request_id(&ctx.request_id, &json!({ "monitors": monitors }))
 }
 
 /// DELETE /v1/research/monitor/{id}.
@@ -3531,10 +3704,9 @@ pub(crate) async fn handle_monitor_check(
     };
     let started = std::time::Instant::now();
     let result = core::monitor_check(&deps, &id).await;
-    state.metrics.record_latency(
-        "/v1/research/monitor",
-        started.elapsed().as_micros() as u64,
-    );
+    state
+        .metrics
+        .record_latency("/v1/research/monitor", started.elapsed().as_micros() as u64);
     match result {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
         Err(e) => core_error_response(&ctx.request_id, e),
@@ -3694,10 +3866,11 @@ pub(crate) async fn handle_policy_version_create(
         Some(c) => c.clone(),
         None => return missing_ctx_response(),
     };
-    let wire = match parse_json_body::<triage::PolicyVersionCreateRequest>(&ctx.request_id, req).await {
-        Ok(w) => w,
-        Err(resp) => return resp,
-    };
+    let wire =
+        match parse_json_body::<triage::PolicyVersionCreateRequest>(&ctx.request_id, req).await {
+            Ok(w) => w,
+            Err(resp) => return resp,
+        };
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
@@ -3862,13 +4035,16 @@ pub(crate) async fn handle_advisory_scan(
         Some(c) => c.clone(),
         None => return missing_ctx_response(),
     };
-    let wire =
-        match parse_json_body_sized::<triage::AdvisoryScanRequest>(&ctx.request_id, req, triage::SCAN_MAX_BODY)
-            .await
-        {
-            Ok(w) => w,
-            Err(resp) => return resp,
-        };
+    let wire = match parse_json_body_sized::<triage::AdvisoryScanRequest>(
+        &ctx.request_id,
+        req,
+        triage::SCAN_MAX_BODY,
+    )
+    .await
+    {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
@@ -4047,10 +4223,7 @@ fn llm_error_response(request_id: &str, err: llm::LlmError) -> Response {
 /// POST /v1/research/summarize {evidence_ids[], task?} — summarize /
 /// group / draft from stored evidence via the LLM (read-only, max 10
 /// evidence per call, citations validated to the input list).
-pub(crate) async fn handle_summarize(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-) -> Response {
+pub(crate) async fn handle_summarize(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let ctx = match req.extensions().get::<auth::RequestCtx>() {
         Some(c) => c.clone(),
         None => return missing_ctx_response(),
@@ -4137,11 +4310,11 @@ pub(crate) async fn handle_disclosure_create(
         Some(c) => c.clone(),
         None => return missing_ctx_response(),
     };
-    let wire =
-        match parse_json_body::<triage::DisclosureCreateRequest>(&ctx.request_id, req).await {
-            Ok(w) => w,
-            Err(resp) => return resp,
-        };
+    let wire = match parse_json_body::<triage::DisclosureCreateRequest>(&ctx.request_id, req).await
+    {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
@@ -4228,11 +4401,10 @@ pub(crate) async fn handle_disclosure_patch(
         Some(c) => c.clone(),
         None => return missing_ctx_response(),
     };
-    let wire =
-        match parse_json_body::<triage::DisclosurePatchRequest>(&ctx.request_id, req).await {
-            Ok(w) => w,
-            Err(resp) => return resp,
-        };
+    let wire = match parse_json_body::<triage::DisclosurePatchRequest>(&ctx.request_id, req).await {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,

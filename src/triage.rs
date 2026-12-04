@@ -83,7 +83,11 @@ pub fn parse_cargo_lock(text: &str) -> Vec<Pkg> {
         if t.starts_with("[[package]]") {
             if let (Some(n), Some(v)) = (name.take(), version.take()) {
                 if seen.insert((n.clone(), v.clone())) {
-                    pkgs.push(Pkg { name: n, version: v, ecosystem: "crates.io".into() });
+                    pkgs.push(Pkg {
+                        name: n,
+                        version: v,
+                        ecosystem: "crates.io".into(),
+                    });
                 }
             }
             in_package = true;
@@ -91,7 +95,11 @@ pub fn parse_cargo_lock(text: &str) -> Vec<Pkg> {
             // Any other table ends the current block (e.g. [metadata]).
             if let (Some(n), Some(v)) = (name.take(), version.take()) {
                 if seen.insert((n.clone(), v.clone())) {
-                    pkgs.push(Pkg { name: n, version: v, ecosystem: "crates.io".into() });
+                    pkgs.push(Pkg {
+                        name: n,
+                        version: v,
+                        ecosystem: "crates.io".into(),
+                    });
                 }
             }
             in_package = false;
@@ -111,7 +119,11 @@ pub fn parse_cargo_lock(text: &str) -> Vec<Pkg> {
     }
     if let (Some(n), Some(v)) = (name.take(), version.take()) {
         if seen.insert((n.clone(), v.clone())) {
-            pkgs.push(Pkg { name: n, version: v, ecosystem: "crates.io".into() });
+            pkgs.push(Pkg {
+                name: n,
+                version: v,
+                ecosystem: "crates.io".into(),
+            });
         }
     }
     pkgs
@@ -211,11 +223,19 @@ fn purl_coords(purl: &str) -> Option<PurlCoords> {
         },
         // Go modules and scoped npm keep the full path
         // (e.g. github.com/gorilla/mux, @babel/core).
-        "Go" | "npm" => rest.iter().map(|s| purl_decode(s)).collect::<Vec<_>>().join("/"),
+        "Go" | "npm" => rest
+            .iter()
+            .map(|s| purl_decode(s))
+            .collect::<Vec<_>>()
+            .join("/"),
         // Other ecosystems: the bare name.
         _ => purl_decode(rest[rest.len() - 1]),
     };
-    Some(PurlCoords { ecosystem, name, version })
+    Some(PurlCoords {
+        ecosystem,
+        name,
+        version,
+    })
 }
 
 /// Parse a minimal SBOM (JSON): either {"packages":[...]} (SPDX-like) or
@@ -234,14 +254,22 @@ pub fn parse_sbom(v: &Value) -> Result<(Vec<Pkg>, Vec<UnscannablePkg>), String> 
         .get("packages")
         .and_then(|p| p.as_array())
         .or_else(|| v.get("components").and_then(|c| c.as_array()))
-        .ok_or_else(|| "sbom must be JSON with a \"packages\" or \"components\" array".to_string())?;
+        .ok_or_else(|| {
+            "sbom must be JSON with a \"packages\" or \"components\" array".to_string()
+        })?;
     let mut pkgs: Vec<Pkg> = Vec::new();
     let mut unscannable: Vec<UnscannablePkg> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut seen_unscannable: HashSet<(String, String)> = HashSet::new();
     for item in items {
-        let raw_name = item.get("name").and_then(|x| x.as_str()).filter(|s| !s.is_empty());
-        let group = item.get("group").and_then(|x| x.as_str()).filter(|s| !s.is_empty());
+        let raw_name = item
+            .get("name")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty());
+        let group = item
+            .get("group")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty());
         let purl = item
             .get("purl")
             .and_then(|x| x.as_str())
@@ -282,8 +310,14 @@ pub fn parse_sbom(v: &Value) -> Result<(Vec<Pkg>, Vec<UnscannablePkg>), String> 
                 .and_then(|t| t.split('/').next())
                 .unwrap_or("");
             let reason = format!("ekosistem tidak dikenal dari purl: {}", unknown_ty);
-            if seen_unscannable.insert((raw_name.unwrap_or(purl.unwrap()).to_string(), reason.clone())) {
-                unscannable.push(UnscannablePkg { name: raw_name.unwrap_or(purl.unwrap()).to_string(), reason });
+            if seen_unscannable.insert((
+                raw_name.unwrap_or(purl.unwrap()).to_string(),
+                reason.clone(),
+            )) {
+                unscannable.push(UnscannablePkg {
+                    name: raw_name.unwrap_or(purl.unwrap()).to_string(),
+                    reason,
+                });
             }
             continue;
         }
@@ -306,10 +340,7 @@ pub fn parse_sbom(v: &Value) -> Result<(Vec<Pkg>, Vec<UnscannablePkg>), String> 
             })
             .or_else(|| purl.map(|p| p.to_string()));
         let (Some(name), Some(version)) = (name, version) else {
-            let display = raw_name
-                .or(purl)
-                .unwrap_or("(tanpa nama)")
-                .to_string();
+            let display = raw_name.or(purl).unwrap_or("(tanpa nama)").to_string();
             let reason = if raw_name.is_none() && purl.is_none() {
                 "tidak ada nama paket".to_string()
             } else if raw_name.is_none() {
@@ -318,13 +349,20 @@ pub fn parse_sbom(v: &Value) -> Result<(Vec<Pkg>, Vec<UnscannablePkg>), String> 
                 "tidak ada versi".to_string()
             };
             if seen_unscannable.insert((display.clone(), reason.clone())) {
-                unscannable.push(UnscannablePkg { name: display, reason });
+                unscannable.push(UnscannablePkg {
+                    name: display,
+                    reason,
+                });
             }
             continue;
         };
         let ecosystem = ecosystem.unwrap_or_else(|| "crates.io".to_string());
         if seen.insert((name.clone(), version.clone())) {
-            pkgs.push(Pkg { name, version, ecosystem });
+            pkgs.push(Pkg {
+                name,
+                version,
+                ecosystem,
+            });
         }
     }
     Ok((pkgs, unscannable))
@@ -363,7 +401,11 @@ fn classify_heading(line: &str) -> Option<&'static str> {
     if l.contains("out of scope") || l.contains("out-of-scope") {
         return Some("out");
     }
-    if l.contains("restriction") || l.contains("permission") || l.contains("rule") || l.contains("guideline") {
+    if l.contains("restriction")
+        || l.contains("permission")
+        || l.contains("rule")
+        || l.contains("guideline")
+    {
         return Some("rules");
     }
     if l.contains("scope") || l.contains("allowed") {
@@ -382,9 +424,14 @@ fn classify_heading(line: &str) -> Option<&'static str> {
 /// Nothing is guessed: unrecognized pages keep every field empty.
 pub fn parse_scope_markdown(md: &str) -> ScopeParsed {
     let lower = md.to_ascii_lowercase();
-    let clear = lower.contains("scope") || lower.contains("permission") || lower.contains("allowed");
+    let clear =
+        lower.contains("scope") || lower.contains("permission") || lower.contains("allowed");
     let mut parsed = ScopeParsed {
-        permission_label: if clear { LABEL_CLEAR.into() } else { LABEL_MANUAL.into() },
+        permission_label: if clear {
+            LABEL_CLEAR.into()
+        } else {
+            LABEL_MANUAL.into()
+        },
         ..Default::default()
     };
     let mut current: Option<&'static str> = None;
@@ -503,7 +550,10 @@ impl OsvClient {
             .map_err(|e| format!("osv detail request failed: {}", e))?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
-            return Err(format!("osv detail returned status {} for {}", status, osv_id));
+            return Err(format!(
+                "osv detail returned status {} for {}",
+                status, osv_id
+            ));
         }
         resp.json::<Value>()
             .await
@@ -681,7 +731,13 @@ pub struct KevFeedState {
 
 impl KevFeedState {
     fn ok(fetched_at: i64, version: Option<String>, count: usize) -> Self {
-        KevFeedState { status: "ok".into(), fetched_at: Some(fetched_at), version, count, error: None }
+        KevFeedState {
+            status: "ok".into(),
+            fetched_at: Some(fetched_at),
+            version,
+            count,
+            error: None,
+        }
     }
 }
 
@@ -835,10 +891,7 @@ fn osv_alias_fields(v: &Value, id: &str) -> (Vec<String>, Option<String>) {
                 .collect()
         })
         .unwrap_or_default();
-    let cve_id = osv_aliases
-        .iter()
-        .find(|s| s.starts_with("CVE-"))
-        .cloned();
+    let cve_id = osv_aliases.iter().find(|s| s.starts_with("CVE-")).cloned();
     let mut aliases = vec![id.to_string()];
     for a in &osv_aliases {
         if !aliases.contains(a) {
@@ -923,7 +976,9 @@ pub fn osv_hits(pkgs: &[Pkg], resp: &Value) -> Result<Vec<(Pkg, Vec<OsvVulnHit>)
             .unwrap_or_default();
         let mut hits = Vec::new();
         for v in vulns {
-            let Some(id) = v.get("id").and_then(|x| x.as_str()) else { continue };
+            let Some(id) = v.get("id").and_then(|x| x.as_str()) else {
+                continue;
+            };
             let (aliases, cve_id) = osv_alias_fields(&v, id);
             let summary = v
                 .get("summary")
@@ -935,7 +990,15 @@ pub fn osv_hits(pkgs: &[Pkg], resp: &Value) -> Result<Vec<(Pkg, Vec<OsvVulnHit>)
                 .get("published")
                 .and_then(|x| x.as_str())
                 .map(|s| s.to_string());
-            hits.push(OsvVulnHit { osv_id: id.to_string(), cve_id, aliases, summary, severity, cvss, published_at });
+            hits.push(OsvVulnHit {
+                osv_id: id.to_string(),
+                cve_id,
+                aliases,
+                summary,
+                severity,
+                cvss,
+                published_at,
+            });
         }
         if !hits.is_empty() {
             out.push((pkg.clone(), hits));
@@ -1036,8 +1099,7 @@ pub fn group_hits(hits: &[(Pkg, Vec<OsvVulnHit>)]) -> Vec<(OsvVulnHit, Vec<Pkg>)
 /// KEV flag per advisory: ANY of its CVE aliases (not just the first)
 /// is in the KEV set. A hit without any CVE alias is never KEV.
 fn vuln_is_kev(vuln: &OsvVulnHit, kev: &HashSet<String>) -> bool {
-    vuln
-        .cve_id
+    vuln.cve_id
         .as_deref()
         .map(|c| kev.contains(c))
         .unwrap_or(false)
@@ -1081,11 +1143,7 @@ pub struct OsvDetailBatch {
 /// at most OSV_DETAIL_MAX_VULNS ids are fetched, SEQUENTIALLY (small,
 /// polite request rate against the public OSV API), and a cached detail
 /// within OSV_DETAIL_TTL_SECS is reused without any network call.
-pub async fn fetch_osv_details(
-    deps: &Deps<'_>,
-    osv: &OsvClient,
-    ids: &[String],
-) -> OsvDetailBatch {
+pub async fn fetch_osv_details(deps: &Deps<'_>, osv: &OsvClient, ids: &[String]) -> OsvDetailBatch {
     let mut batch = OsvDetailBatch::default();
     if ids.is_empty() {
         return batch;
@@ -1719,11 +1777,7 @@ pub fn authorization_review_resolve(
     id: &str,
     req: &AuthorizationReviewResolveRequest,
 ) -> Result<crate::store::AuthorizationReview, CoreError> {
-    let note = req
-        .note
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let note = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty());
     match deps
         .store
         .authorization_review_resolve(deps.agent, id, note)
@@ -1769,8 +1823,9 @@ pub fn scan_packages(
         (Some(lock), None) => (parse_cargo_lock(lock), Vec::new()),
         (None, Some(sbom)) => {
             let sbom_value = match sbom {
-                Value::String(s) => serde_json::from_str::<Value>(s)
-                    .map_err(|e| CoreError::BadInput(format!("sbom string is not valid JSON: {}", e)))?,
+                Value::String(s) => serde_json::from_str::<Value>(s).map_err(|e| {
+                    CoreError::BadInput(format!("sbom string is not valid JSON: {}", e))
+                })?,
                 other => other.clone(),
             };
             parse_sbom(&sbom_value).map_err(CoreError::BadInput)?
@@ -1815,7 +1870,17 @@ pub async fn advisory_scan(
     } else {
         osv.querybatch(&pkgs).await
     };
-    scan_pipeline(deps, osv, &pkgs, osv_query, kev_set, kev_state, kev_warning, unscannable).await
+    scan_pipeline(
+        deps,
+        osv,
+        &pkgs,
+        osv_query,
+        kev_set,
+        kev_state,
+        kev_warning,
+        unscannable,
+    )
+    .await
 }
 
 /// The scan pipeline over the OSV querybatch RESULT — the boundary
@@ -1864,7 +1929,10 @@ pub async fn scan_pipeline(
         kev_warning,
         detail_warning,
         unscannable,
-        ScanFeeds { osv: osv_state, kev: kev_state },
+        ScanFeeds {
+            osv: osv_state,
+            kev: kev_state,
+        },
     )
 }
 
@@ -1915,9 +1983,21 @@ pub fn scan_from_hits(
                     Some(&pkg.ecosystem),
                     &pkg.name,
                     None, // version_range: querybatch matched the exact installed version
-                    if vuln.severity.is_empty() { None } else { Some(&vuln.severity) },
-                    if vuln.cvss.is_empty() { None } else { Some(&vuln.cvss) },
-                    if vuln.summary.is_empty() { None } else { Some(&vuln.summary) },
+                    if vuln.severity.is_empty() {
+                        None
+                    } else {
+                        Some(&vuln.severity)
+                    },
+                    if vuln.cvss.is_empty() {
+                        None
+                    } else {
+                        Some(&vuln.cvss)
+                    },
+                    if vuln.summary.is_empty() {
+                        None
+                    } else {
+                        Some(&vuln.summary)
+                    },
                     aliases_json.as_deref(),
                     "osv",
                     vuln.published_at.as_deref(),
@@ -1940,13 +2020,29 @@ pub fn scan_from_hits(
         temuan.push(ScanTemuan {
             advisory_id: canonical,
             cve_id: vuln.cve_id.clone(),
-            severity: if vuln.severity.is_empty() { None } else { Some(vuln.severity.clone()) },
-            cvss: if vuln.cvss.is_empty() { None } else { Some(vuln.cvss.clone()) },
-            summary: if vuln.summary.is_empty() { None } else { Some(vuln.summary.clone()) },
+            severity: if vuln.severity.is_empty() {
+                None
+            } else {
+                Some(vuln.severity.clone())
+            },
+            cvss: if vuln.cvss.is_empty() {
+                None
+            } else {
+                Some(vuln.cvss.clone())
+            },
+            summary: if vuln.summary.is_empty() {
+                None
+            } else {
+                Some(vuln.summary.clone())
+            },
             aliases: vuln.aliases.clone(),
             source: "osv".into(),
             kev,
-            status: if all_verified { STATUS_VERIFIED.into() } else { STATUS_ADVISORY.into() },
+            status: if all_verified {
+                STATUS_VERIFIED.into()
+            } else {
+                STATUS_ADVISORY.into()
+            },
             packages,
         });
     }
@@ -1960,7 +2056,11 @@ pub fn scan_from_hits(
             name: pkg.name.clone(),
             version: Some(pkg.version.clone()),
             ecosystem: Some(pkg.ecosystem.clone()),
-            status: if osv_failed { "failed".into() } else { "scanned".into() },
+            status: if osv_failed {
+                "failed".into()
+            } else {
+                "scanned".into()
+            },
             temuan_count: if osv_failed {
                 None
             } else {
@@ -2011,7 +2111,16 @@ pub fn scan_from_osv_response(
     feeds: ScanFeeds,
 ) -> Result<ScanOutcome, CoreError> {
     let hits = osv_hits(pkgs, resp).map_err(CoreError::upstream)?;
-    scan_from_hits(deps, pkgs, hits, kev_set, kev_warning, None, unscannable, feeds)
+    scan_from_hits(
+        deps,
+        pkgs,
+        hits,
+        kev_set,
+        kev_warning,
+        None,
+        unscannable,
+        feeds,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2113,7 +2222,11 @@ pub fn finding_view(deps: &Deps<'_>, id: &str) -> Option<FindingView> {
         .find(|f| f.id == id)?;
     let flag = row_is_kev(&joined, &kev);
     let aliases = row_view_aliases(&joined);
-    Some(FindingView { joined, kev: flag, aliases })
+    Some(FindingView {
+        joined,
+        kev: flag,
+        aliases,
+    })
 }
 
 /// GET /v1/research/advisory/findings?workspace=&status= — findings
@@ -2148,7 +2261,10 @@ pub fn findings_list(
         HashMap::new();
     for joined in rows {
         let canonical = row_canonical_id(&joined);
-        let key = format!("{}\u{1}{}\u{1}{}", canonical, joined.package, joined.installed_version);
+        let key = format!(
+            "{}\u{1}{}\u{1}{}",
+            canonical, joined.package, joined.installed_version
+        );
         let view_aliases = row_view_aliases(&joined);
         let is_kev = row_is_kev(&joined, &kev);
         match grouped.get_mut(&key) {
@@ -2175,7 +2291,11 @@ pub fn findings_list(
         .into_iter()
         .map(|key| {
             let (joined, aliases, kev) = grouped.remove(&key).expect("grouped above");
-            FindingView { joined, kev, aliases }
+            FindingView {
+                joined,
+                kev,
+                aliases,
+            }
         })
         .collect::<Vec<_>>();
     Ok(FindingsListOutcome {
@@ -2261,12 +2381,7 @@ pub fn report_draft(
             .joined
             .cve_id
             .clone()
-            .or_else(|| {
-                f.aliases
-                    .iter()
-                    .cloned()
-                    .find(|a| a.starts_with("CVE-"))
-            })
+            .or_else(|| f.aliases.iter().cloned().find(|a| a.starts_with("CVE-")))
             .unwrap_or_else(|| META_UNAVAILABLE.into());
         // The KEV flag from finding_view already matches ALL CVE aliases.
         let kev_flag = f.kev;
@@ -2349,10 +2464,7 @@ pub fn report_draft(
                                     deps.agent,
                                 )
                                 .map_err(|e| {
-                                    CoreError::upstream(format!(
-                                        "audit store failure: {}",
-                                        e
-                                    ))
+                                    CoreError::upstream(format!("audit store failure: {}", e))
                                 })?;
                             // Export the citation's provenance with the
                             // draft (P0 #2 (d)): final URL, provider,
@@ -2412,11 +2524,13 @@ pub fn report_draft(
     if belum_diketahui.is_empty() {
         md.push_str("- (tidak ada)\n");
     } else {
-        md.push_str(&belum_diketahui
-            .iter()
-            .map(|s| format!("- {}", s))
-            .collect::<Vec<_>>()
-            .join("\n"));
+        md.push_str(
+            &belum_diketahui
+                .iter()
+                .map(|s| format!("- {}", s))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         md.push('\n');
     }
 
@@ -2649,12 +2763,12 @@ fn export_gate(case: &crate::store::DisclosureCase) -> DisclosureExportGate {
         blockers.push("kasus ditutup otomatis oleh platform — tidak boleh diumumkan".into());
     }
     match case.channel.as_str() {
-        DISCLOSURE_CHANNEL_ONEDOC => blockers.push(
-            "program OneDoc: publikasi laporan dilarang oleh aturan program".into(),
-        ),
-        DISCLOSURE_CHANNEL_DOCTOLIB => blockers.push(
-            "program Doctolib: publikasi laporan dilarang oleh aturan program".into(),
-        ),
+        DISCLOSURE_CHANNEL_ONEDOC => {
+            blockers.push("program OneDoc: publikasi laporan dilarang oleh aturan program".into())
+        }
+        DISCLOSURE_CHANNEL_DOCTOLIB => {
+            blockers.push("program Doctolib: publikasi laporan dilarang oleh aturan program".into())
+        }
         DISCLOSURE_CHANNEL_GITHUB => {
             if case.policy_permits != Some(true) {
                 blockers.push(
@@ -2717,8 +2831,14 @@ pub fn disclosure_case_create(
         .disclosure_case_add(
             deps.agent,
             channel,
-            req.program.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            req.title.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            req.program
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            req.title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
             req.report_ref
                 .as_deref()
                 .map(str::trim)
@@ -2861,15 +2981,27 @@ pub fn disclosure_case_patch(
     }
     if let Some(r) = &req.report_id {
         let r = r.trim();
-        case.report_id = if r.is_empty() { None } else { Some(r.to_string()) };
+        case.report_id = if r.is_empty() {
+            None
+        } else {
+            Some(r.to_string())
+        };
     }
     if let Some(t) = &req.title {
         let t = t.trim();
-        case.title = if t.is_empty() { None } else { Some(t.to_string()) };
+        case.title = if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        };
     }
     if let Some(p) = &req.program {
         let p = p.trim();
-        case.program = if p.is_empty() { None } else { Some(p.to_string()) };
+        case.program = if p.is_empty() {
+            None
+        } else {
+            Some(p.to_string())
+        };
     }
 
     if let Some(next) = &req.status {
@@ -2906,10 +3038,15 @@ pub fn disclosure_case_patch(
             )));
         }
         if next == DISCLOSURE_STATUS_SENT_PRIVATE {
-            if case.report_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            if case
+                .report_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
                 return Err(CoreError::BadInput(
-                    "report_id kanal resmi wajib dicatat sebelum menandai dikirim privat"
-                        .into(),
+                    "report_id kanal resmi wajib dicatat sebelum menandai dikirim privat".into(),
                 ));
             }
             case.submitted_at = Some(now_i64());
@@ -2922,7 +3059,13 @@ pub fn disclosure_case_patch(
                         .into(),
                 ));
             }
-            if case.report_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            if case
+                .report_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
                 return Err(CoreError::BadInput(
                     "report_id kanal resmi wajib dicatat sebelum menandai boleh dipublikasikan"
                         .into(),
@@ -2943,7 +3086,10 @@ pub fn disclosure_case_patch(
 
     case.updated_at = now_i64();
     if !deps.store.disclosure_case_update(&case) {
-        return Err(CoreError::NotFound(format!("disclosure case {} not found", id)));
+        return Err(CoreError::NotFound(format!(
+            "disclosure case {} not found",
+            id
+        )));
     }
     Ok(DisclosureCaseView::of(case))
 }
@@ -2953,10 +3099,7 @@ pub fn disclosure_case_patch(
 /// yang ditutup otomatis, program yang melarang publikasi, persetujuan
 /// versi salah) jawab 409 dengan daftar blocker. Endpoint ini tidak
 /// pernah mempublikasikan apa pun — publikasi tetap keputusan manusia.
-pub fn disclosure_case_export(
-    deps: &Deps<'_>,
-    id: &str,
-) -> Result<DisclosureCaseView, CoreError> {
+pub fn disclosure_case_export(deps: &Deps<'_>, id: &str) -> Result<DisclosureCaseView, CoreError> {
     let case = deps
         .store
         .disclosure_case_get(deps.agent, id)
@@ -3051,10 +3194,7 @@ mod tests {
             "section captured verbatim"
         );
         assert_eq!(p.scope_out.as_deref(), Some("- blog.example.com"));
-        assert_eq!(
-            p.restrictions.as_deref(),
-            Some("- No automated scanning")
-        );
+        assert_eq!(p.restrictions.as_deref(), Some("- No automated scanning"));
 
         // Keywords present but no section headings: "jelas", fields empty
         // (nothing is guessed).
@@ -3066,7 +3206,8 @@ mod tests {
         assert_eq!(p.restrictions, None);
 
         // No scope keyword at all -> "cek manual", everything empty.
-        let opaque = "# Acme Corp\n\nWelcome to our bug bounty program page. Submit reports via email.";
+        let opaque =
+            "# Acme Corp\n\nWelcome to our bug bounty program page. Submit reports via email.";
         let p = parse_scope_markdown(opaque);
         assert_eq!(p.permission_label, LABEL_MANUAL);
         assert_eq!(p.scope_in, None);
@@ -3178,7 +3319,10 @@ mod tests {
         assert_eq!(out.policy_version.status, POLICY_STATUS_TRUNCATED);
         assert_eq!(out.policy_version.complete, Some(false));
         assert_eq!(out.policy_version.source_url, url);
-        assert!(out.review_required, "truncated policy MUST require human review");
+        assert!(
+            out.review_required,
+            "truncated policy MUST require human review"
+        );
         let review = out.review.expect("truncated capture opens a review");
         assert!(review.id.starts_with("rev_"));
         assert_eq!(review.reason, REVIEW_REASON_TRUNCATED);
@@ -3236,7 +3380,10 @@ mod tests {
 
         let deps = h.deps();
         let still_pending = authorization_review_list(&deps, None, Some("pending")).unwrap();
-        assert_eq!(still_pending.pending, 0, "no pending review left after resolve");
+        assert_eq!(
+            still_pending.pending, 0,
+            "no pending review left after resolve"
+        );
         let resolved_list = authorization_review_list(&deps, None, Some("resolved")).unwrap();
         assert_eq!(resolved_list.total, 1);
         match report_draft(
@@ -3249,7 +3396,10 @@ mod tests {
         ) {
             Err(CoreError::NotFound(m)) => assert!(m.contains("f_x"), "{}", m),
             other => {
-                panic!("expected NotFound after the gate lifted, got {:?}", other.map(|_| ()))
+                panic!(
+                    "expected NotFound after the gate lifted, got {:?}",
+                    other.map(|_| ())
+                )
             }
         }
     }
@@ -3401,7 +3551,10 @@ mod tests {
             "rule stored VERBATIM"
         );
         assert_eq!(out.policy_version.status, POLICY_STATUS_CURRENT);
-        assert!(out.review.is_none(), "the rule is data, not a review trigger");
+        assert!(
+            out.review.is_none(),
+            "the rule is data, not a review trigger"
+        );
 
         // Roundtrip through list + get, workspace-scoped.
         let deps = h.deps();
@@ -3417,7 +3570,10 @@ mod tests {
             Some("Persetujuan internal SIERA TIDAK memperluas izin ke layanan pihak ketiga.")
         );
         // Another workspace cannot see it.
-        assert!(h.store.policy_version_get("fable", &out.policy_version.id).is_none());
+        assert!(h
+            .store
+            .policy_version_get("fable", &out.policy_version.id)
+            .is_none());
     }
 
     /// Unknown completeness (legacy capture, truncated NULL) is stored
@@ -3432,7 +3588,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
-        h.store.cache_put_legacy_for_test(url, "# Legacy policy", now - 10);
+        h.store
+            .cache_put_legacy_for_test(url, "# Legacy policy", now - 10);
         let deps = h.deps();
         let out = policy_version_capture(&deps, &policy_req("legacy", url))
             .await
@@ -3600,13 +3757,19 @@ mod tests {
         assert_eq!(second.status, "pending");
         let deps = h.deps();
         let old = authorization_review_get(&deps, &first.id).unwrap();
-        assert_eq!(old.status, "resolved", "the resolved row is never overwritten");
+        assert_eq!(
+            old.status, "resolved",
+            "the resolved row is never overwritten"
+        );
         assert_eq!(
             old.resolved_note.as_deref(),
             Some("sumber asli dibaca manusia QA"),
             "the human note survives"
         );
-        assert!(old.resolved_at.is_some(), "the resolution timestamp survives");
+        assert!(
+            old.resolved_at.is_some(),
+            "the resolution timestamp survives"
+        );
         // The new pending row is the one holding the export gate.
         let deps = h.deps();
         let pending = authorization_review_list(&deps, None, Some("pending")).unwrap();
@@ -3670,7 +3833,11 @@ mod tests {
             Some("sumber asli dibaca: salinan lengkap diperiksa"),
             "the FIRST note is kept"
         );
-        assert_eq!(still.resolved_at, Some(first_at), "the FIRST timestamp is kept");
+        assert_eq!(
+            still.resolved_at,
+            Some(first_at),
+            "the FIRST timestamp is kept"
+        );
     }
 
     /// D1: the ?workspace= parameter on triage list endpoints is
@@ -3692,7 +3859,10 @@ mod tests {
         let listed = authorization_review_list(&deps, Some("other-agent"), None).unwrap();
         assert_eq!(listed.workspace, "tester");
         assert_eq!(listed.total, 0, "foreign reviews must not leak");
-        assert_eq!(listed.pending, 0, "the foreign pending review must not gate us");
+        assert_eq!(
+            listed.pending, 0,
+            "the foreign pending review must not gate us"
+        );
         let listed = policy_version_list(&deps, Some("other-agent")).unwrap();
         assert_eq!(listed.workspace, "tester");
         assert_eq!(listed.total, 0, "foreign policy versions must not leak");
@@ -3709,8 +3879,16 @@ mod tests {
         assert_eq!(
             pkgs,
             vec![
-                Pkg { name: "axum".into(), version: "0.8.1".into(), ecosystem: "crates.io".into() },
-                Pkg { name: "research-gateway".into(), version: "0.2.0".into(), ecosystem: "crates.io".into() },
+                Pkg {
+                    name: "axum".into(),
+                    version: "0.8.1".into(),
+                    ecosystem: "crates.io".into()
+                },
+                Pkg {
+                    name: "research-gateway".into(),
+                    version: "0.2.0".into(),
+                    ecosystem: "crates.io".into()
+                },
             ],
             "duplicates collapsed, broken block skipped, metadata ignored"
         );
@@ -3731,15 +3909,27 @@ mod tests {
         assert_eq!(
             pkgs,
             vec![
-                Pkg { name: "openssl".into(), version: "3.0.2".into(), ecosystem: "Debian".into() },
-                Pkg { name: "left-pad".into(), version: "1.3.0".into(), ecosystem: "npm".into() },
+                Pkg {
+                    name: "openssl".into(),
+                    version: "3.0.2".into(),
+                    ecosystem: "Debian".into()
+                },
+                Pkg {
+                    name: "left-pad".into(),
+                    version: "1.3.0".into(),
+                    ecosystem: "npm".into()
+                },
             ]
         );
         // Items without a name or version are reported unscannable, not
         // silently dropped.
         assert_eq!(unscannable.len(), 2);
-        assert!(unscannable.iter().any(|u| u.name == "no-version" && u.reason.contains("versi")));
-        assert!(unscannable.iter().any(|u| u.name == "(tanpa nama)" && u.reason.contains("nama")));
+        assert!(unscannable
+            .iter()
+            .any(|u| u.name == "no-version" && u.reason.contains("versi")));
+        assert!(unscannable
+            .iter()
+            .any(|u| u.name == "(tanpa nama)" && u.reason.contains("nama")));
 
         // SPDX-like packages with versionInfo; no ecosystem -> crates.io.
         let spdx = serde_json::json!({
@@ -3861,12 +4051,18 @@ mod tests {
         let all_bad = serde_json::json!({
             "components": [{"name": "no-version-attr"}]
         });
-        let req = AdvisoryScanRequest { cargo_lock: None, sbom: Some(all_bad) };
+        let req = AdvisoryScanRequest {
+            cargo_lock: None,
+            sbom: Some(all_bad),
+        };
         let (pkgs, unscannable) = scan_packages(&req).unwrap();
         assert!(pkgs.is_empty());
         assert_eq!(unscannable.len(), 1);
         // A fully empty SBOM is still a BadInput.
-        let empty = AdvisoryScanRequest { cargo_lock: None, sbom: Some(serde_json::json!({"components": []})) };
+        let empty = AdvisoryScanRequest {
+            cargo_lock: None,
+            sbom: Some(serde_json::json!({"components": []})),
+        };
         assert!(matches!(scan_packages(&empty), Err(CoreError::BadInput(_))));
     }
 
@@ -3929,9 +4125,21 @@ mod tests {
 
     fn mock_pkgs() -> Vec<Pkg> {
         vec![
-            Pkg { name: "axum".into(), version: "0.8.1".into(), ecosystem: "crates.io".into() },
-            Pkg { name: "axum-core".into(), version: "0.5.0".into(), ecosystem: "crates.io".into() },
-            Pkg { name: "serde".into(), version: "1.0.200".into(), ecosystem: "crates.io".into() },
+            Pkg {
+                name: "axum".into(),
+                version: "0.8.1".into(),
+                ecosystem: "crates.io".into(),
+            },
+            Pkg {
+                name: "axum-core".into(),
+                version: "0.5.0".into(),
+                ecosystem: "crates.io".into(),
+            },
+            Pkg {
+                name: "serde".into(),
+                version: "1.0.200".into(),
+                ecosystem: "crates.io".into(),
+            },
         ]
     }
 
@@ -3965,10 +4173,9 @@ mod tests {
     /// GHSA-jfh8-c2jp-5v3q aliases CVE-2021-44228 were false-negatives.
     #[test]
     fn kev_alias_matching_all_cve_aliases() {
-        let kev: HashSet<String> =
-            ["CVE-2025-55182".to_string(), "CVE-2021-44228".to_string()]
-                .into_iter()
-                .collect();
+        let kev: HashSet<String> = ["CVE-2025-55182".to_string(), "CVE-2021-44228".to_string()]
+            .into_iter()
+            .collect();
         // The KEV CVE IS an alias -> kev:true (was false when only the
         // single first-CVE field was checked).
         let vuln = OsvVulnHit {
@@ -3996,11 +4203,17 @@ mod tests {
             cvss: String::new(),
             published_at: None,
         };
-        assert!(vuln_is_kev(&vuln_multi, &kev), "KEV CVE among later aliases");
+        assert!(
+            vuln_is_kev(&vuln_multi, &kev),
+            "KEV CVE among later aliases"
+        );
 
         // CVE alias NOT in the KEV set -> kev:false.
         let kev_other: HashSet<String> = ["CVE-2029-9999".to_string()].into_iter().collect();
-        assert!(!vuln_is_kev(&vuln, &kev_other), "alias CVE not in KEV -> kev:false");
+        assert!(
+            !vuln_is_kev(&vuln, &kev_other),
+            "alias CVE not in KEV -> kev:false"
+        );
 
         // No CVE alias at all -> kev:false (GHSA alone is never a KEV key).
         let vuln_nocve = OsvVulnHit {
@@ -4027,9 +4240,14 @@ mod tests {
             }]}]
         });
         let hits = osv_hits(&pkgs, &resp).unwrap();
-        assert_eq!(hits[0].1[0].aliases,
-            vec!["GHSA-fv66-9v8q-g76r".to_string(), "CVE-2025-55182".to_string()],
-            "aliases include the raw OSV id and every OSV alias");
+        assert_eq!(
+            hits[0].1[0].aliases,
+            vec![
+                "GHSA-fv66-9v8q-g76r".to_string(),
+                "CVE-2025-55182".to_string()
+            ],
+            "aliases include the raw OSV id and every OSV alias"
+        );
         assert!(vuln_is_kev(&hits[0].1[0], &kev));
     }
 
@@ -4044,16 +4262,25 @@ mod tests {
         let kev: HashSet<String> = ["CVE-2026-1234".to_string()].into_iter().collect();
 
         let deps = h.deps();
-        let out = scan_from_osv_response(&deps, &pkgs, &resp, &kev, None, Vec::new(), feeds_ok()).unwrap();
+        let out = scan_from_osv_response(&deps, &pkgs, &resp, &kev, None, Vec::new(), feeds_ok())
+            .unwrap();
         assert_eq!(out.workspace, "tester");
         assert_eq!(out.packages_scanned, 3);
         assert!(out.unscannable.is_empty());
         assert_eq!(out.temuan.len(), 2, "GHSA (merged) + OSV-2026-7777");
-        let ghsa = out.temuan.iter().find(|t| t.advisory_id == "CVE-2026-1234").unwrap();
+        let ghsa = out
+            .temuan
+            .iter()
+            .find(|t| t.advisory_id == "CVE-2026-1234")
+            .unwrap();
         assert!(ghsa.kev, "CVE-2026-1234 is in the KEV set");
         assert_eq!(ghsa.packages.len(), 2);
         assert!(ghsa.packages.iter().all(|p| p.status == STATUS_ADVISORY));
-        let other = out.temuan.iter().find(|t| t.advisory_id == "CVE-2026-5678").unwrap();
+        let other = out
+            .temuan
+            .iter()
+            .find(|t| t.advisory_id == "CVE-2026-5678")
+            .unwrap();
         assert!(!other.kev);
         // The KEV disclaimer is always present.
         assert!(out.note.contains("BUKAN bukti aset spesifik rentan"));
@@ -4067,14 +4294,30 @@ mod tests {
             .iter()
             .all(|f| f.joined.status == STATUS_ADVISORY));
         let first = &listed.findings[0];
-        assert!(first.joined.advisory_id.starts_with("CVE") || first.joined.advisory_id.starts_with("GHSA"));
+        assert!(
+            first.joined.advisory_id.starts_with("CVE")
+                || first.joined.advisory_id.starts_with("GHSA")
+        );
 
         // Re-scan: same finding ids (dedup), status still default.
         let deps = h.deps();
-        let out2 = scan_from_osv_response(&deps, &pkgs, &resp, &kev, None, Vec::new(), feeds_ok()).unwrap();
-        let ids1: Vec<&str> = ghsa.packages.iter().map(|p| p.finding_id.as_str()).collect();
-        let ghsa2 = out2.temuan.iter().find(|t| t.advisory_id == "CVE-2026-1234").unwrap();
-        let ids2: Vec<&str> = ghsa2.packages.iter().map(|p| p.finding_id.as_str()).collect();
+        let out2 = scan_from_osv_response(&deps, &pkgs, &resp, &kev, None, Vec::new(), feeds_ok())
+            .unwrap();
+        let ids1: Vec<&str> = ghsa
+            .packages
+            .iter()
+            .map(|p| p.finding_id.as_str())
+            .collect();
+        let ghsa2 = out2
+            .temuan
+            .iter()
+            .find(|t| t.advisory_id == "CVE-2026-1234")
+            .unwrap();
+        let ids2: Vec<&str> = ghsa2
+            .packages
+            .iter()
+            .map(|p| p.finding_id.as_str())
+            .collect();
         assert_eq!(ids1, ids2, "re-scan is idempotent");
     }
 
@@ -4102,18 +4345,27 @@ mod tests {
         // Pure grouping: both alias hits collapse onto ONE canonical id.
         let hits = osv_hits(&pkgs, &resp).unwrap();
         let groups = group_hits(&hits);
-        assert_eq!(groups.len(), 1, "GHSA + RUSTSEC aliasing one CVE = one advisory");
+        assert_eq!(
+            groups.len(),
+            1,
+            "GHSA + RUSTSEC aliasing one CVE = one advisory"
+        );
         let (vuln, pkgs_hit) = &groups[0];
         assert_eq!(vuln.canonical_id(), "CVE-2022-24713");
         assert_eq!(pkgs_hit.len(), 1);
         for id in ["GHSA-m5pq-gvj9-9vr8", "RUSTSEC-2022-0013", "CVE-2022-24713"] {
-            assert!(vuln.aliases.contains(&id.to_string()), "aliases keep {}", id);
+            assert!(
+                vuln.aliases.contains(&id.to_string()),
+                "aliases keep {}",
+                id
+            );
         }
 
         // Full scan pipeline: ONE temuan (canonical id + aliases), ONE finding.
         let deps = h.deps();
         let kev: HashSet<String> = HashSet::new();
-        let out = scan_from_osv_response(&deps, &pkgs, &resp, &kev, None, Vec::new(), feeds_ok()).unwrap();
+        let out = scan_from_osv_response(&deps, &pkgs, &resp, &kev, None, Vec::new(), feeds_ok())
+            .unwrap();
         assert_eq!(out.temuan.len(), 1, "one entry per canonical advisory");
         assert_eq!(out.temuan[0].advisory_id, "CVE-2022-24713");
         assert_eq!(out.temuan[0].cve_id.as_deref(), Some("CVE-2022-24713"));
@@ -4134,16 +4386,30 @@ mod tests {
         let adv_legacy = h
             .store
             .advisory_put(
-                "tester", "GHSA-m5pq-gvj9-9vr8", Some("CVE-2022-24713"), Some("crates.io"),
-                "regex", None, Some("HIGH"), None, Some("regex DoS"),
-                Some(r#"["GHSA-m5pq-gvj9-9vr8","CVE-2022-24713"]"#), "osv", None,
+                "tester",
+                "GHSA-m5pq-gvj9-9vr8",
+                Some("CVE-2022-24713"),
+                Some("crates.io"),
+                "regex",
+                None,
+                Some("HIGH"),
+                None,
+                Some("regex DoS"),
+                Some(r#"["GHSA-m5pq-gvj9-9vr8","CVE-2022-24713"]"#),
+                "osv",
+                None,
             )
             .unwrap();
-        let (fid_legacy, _) = h.store.finding_put("tester", &adv_legacy, "regex", "1.5.4").unwrap();
+        let (fid_legacy, _) = h
+            .store
+            .finding_put("tester", &adv_legacy, "regex", "1.5.4")
+            .unwrap();
         let deps = h.deps();
         let listed = findings_list(&deps, None, None).unwrap();
         assert_eq!(listed.total, 1, "legacy alias row merges into one entry");
-        assert!(listed.findings[0].aliases.contains(&"RUSTSEC-2022-0013".to_string()));
+        assert!(listed.findings[0]
+            .aliases
+            .contains(&"RUSTSEC-2022-0013".to_string()));
 
         let ev_id = h
             .store
@@ -4163,7 +4429,10 @@ mod tests {
         let deps = h.deps();
         let view = advisory_verify(
             &deps,
-            &VerifyRequest { finding_id: fid, evidence_ids: vec![ev_id] },
+            &VerifyRequest {
+                finding_id: fid,
+                evidence_ids: vec![ev_id],
+            },
         )
         .unwrap();
         assert_eq!(view.joined.status, STATUS_VERIFIED);
@@ -4204,9 +4473,18 @@ mod tests {
         let adv_rustsec = h
             .store
             .advisory_put(
-                "tester", "RUSTSEC-2022-0013", Some("CVE-2022-24713"), Some("crates.io"),
-                "regex", None, Some("HIGH"), None, Some("regex DoS"),
-                Some(r#"["RUSTSEC-2022-0013","CVE-2022-24713"]"#), "osv", None,
+                "tester",
+                "RUSTSEC-2022-0013",
+                Some("CVE-2022-24713"),
+                Some("crates.io"),
+                "regex",
+                None,
+                Some("HIGH"),
+                None,
+                Some("regex DoS"),
+                Some(r#"["RUSTSEC-2022-0013","CVE-2022-24713"]"#),
+                "osv",
+                None,
             )
             .unwrap();
         let (fid_rustsec, _) = h
@@ -4223,9 +4501,18 @@ mod tests {
         let adv_ghsa = h
             .store
             .advisory_put(
-                "tester", "GHSA-m5pq-gvj9-9vr8", Some("CVE-2022-24713"), Some("crates.io"),
-                "regex", None, Some("HIGH"), None, Some("regex DoS"),
-                Some(r#"["GHSA-m5pq-gvj9-9vr8","CVE-2022-24713"]"#), "osv", None,
+                "tester",
+                "GHSA-m5pq-gvj9-9vr8",
+                Some("CVE-2022-24713"),
+                Some("crates.io"),
+                "regex",
+                None,
+                Some("HIGH"),
+                None,
+                Some("regex DoS"),
+                Some(r#"["GHSA-m5pq-gvj9-9vr8","CVE-2022-24713"]"#),
+                "osv",
+                None,
             )
             .unwrap();
         let (fid_ghsa, _) = h
@@ -4241,10 +4528,18 @@ mod tests {
         let adv_cve = h
             .store
             .advisory_put(
-                "tester", "CVE-2022-24713", Some("CVE-2022-24713"), Some("crates.io"),
-                "regex", None, Some("HIGH"), None, Some("regex DoS"),
+                "tester",
+                "CVE-2022-24713",
+                Some("CVE-2022-24713"),
+                Some("crates.io"),
+                "regex",
+                None,
+                Some("HIGH"),
+                None,
+                Some("regex DoS"),
                 Some(r#"["CVE-2022-24713","GHSA-m5pq-gvj9-9vr8","RUSTSEC-2022-0013"]"#),
-                "osv", None,
+                "osv",
+                None,
             )
             .unwrap();
         let (fid_cve, _) = h
@@ -4263,7 +4558,11 @@ mod tests {
     fn reconcile_migration_merges_legacy_alias_rows() {
         let h = TestHarness::new("reconcile-mig");
         let (ev_id, fid_rustsec, fid_ghsa, fid_cve) = seed_legacy_regex_rows(&h, true, true);
-        let oldest = h.store.finding_get("tester", &fid_rustsec).unwrap().created_at;
+        let oldest = h
+            .store
+            .finding_get("tester", &fid_rustsec)
+            .unwrap()
+            .created_at;
         assert_eq!(
             h.store.finding_list("tester", None).unwrap().len(),
             3,
@@ -4278,9 +4577,15 @@ mod tests {
         let rows = h.store.finding_list("tester", None).unwrap();
         assert_eq!(rows.len(), 1, "one canonical row, not three");
         let f = &rows[0];
-        assert_eq!(f.advisory_id, "CVE-2022-24713", "canonical CVE row survives");
+        assert_eq!(
+            f.advisory_id, "CVE-2022-24713",
+            "canonical CVE row survives"
+        );
         assert_eq!(f.id, fid_cve);
-        assert_eq!(f.status, STATUS_VERIFIED, "verified wins — never downgraded");
+        assert_eq!(
+            f.status, STATUS_VERIFIED,
+            "verified wins — never downgraded"
+        );
         assert!(
             f.evidence_ids.contains(&ev_id),
             "legacy evidence stays attached"
@@ -4378,7 +4683,10 @@ mod tests {
         assert_eq!(out.temuan[0].packages.len(), 1);
         let pkg = &out.temuan[0].packages[0];
         let fid = pkg.finding_id.clone();
-        assert_eq!(pkg.status, STATUS_VERIFIED, "legacy verified status carried over");
+        assert_eq!(
+            pkg.status, STATUS_VERIFIED,
+            "legacy verified status carried over"
+        );
 
         // ONE physical row now — not a fourth duplicate.
         let rows = h.store.finding_list("tester", None).unwrap();
@@ -4421,7 +4729,10 @@ mod tests {
             feeds_ok(),
         )
         .unwrap();
-        assert_eq!(out2.temuan[0].packages[0].finding_id, fid, "same finding id");
+        assert_eq!(
+            out2.temuan[0].packages[0].finding_id, fid,
+            "same finding id"
+        );
         assert_eq!(out2.temuan[0].packages[0].status, STATUS_VERIFIED);
         assert_eq!(
             h.store.finding_list("tester", None).unwrap().len(),
@@ -4435,7 +4746,9 @@ mod tests {
         assert_eq!(listed.total, 1);
         assert_eq!(listed.findings[0].joined.advisory_id, "CVE-2022-24713");
         assert_eq!(listed.findings[0].joined.status, STATUS_VERIFIED);
-        assert!(listed.findings[0].aliases.contains(&"RUSTSEC-2022-0013".to_string()));
+        assert!(listed.findings[0]
+            .aliases
+            .contains(&"RUSTSEC-2022-0013".to_string()));
     }
 
     // ---------------------------------------------------------------------
@@ -4463,7 +4776,20 @@ mod tests {
             .unwrap();
         let adv_row = h
             .store
-            .advisory_put("tester", "GHSA-zzz", Some("CVE-2026-9999"), Some("crates.io"), "axum", None, Some("HIGH"), None, Some("bad"), None, "osv", None)
+            .advisory_put(
+                "tester",
+                "GHSA-zzz",
+                Some("CVE-2026-9999"),
+                Some("crates.io"),
+                "axum",
+                None,
+                Some("HIGH"),
+                None,
+                Some("bad"),
+                None,
+                "osv",
+                None,
+            )
             .unwrap();
         let (fid, status) = h
             .store
@@ -4487,7 +4813,10 @@ mod tests {
             finding_id: "fnd_nope".into(),
             evidence_ids: vec![ev_id.clone()],
         };
-        assert!(matches!(advisory_verify(&deps, &nf), Err(CoreError::NotFound(_))));
+        assert!(matches!(
+            advisory_verify(&deps, &nf),
+            Err(CoreError::NotFound(_))
+        ));
         // Evidence from ANOTHER workspace does not count as known.
         let other_ws = h
             .store
@@ -4509,7 +4838,10 @@ mod tests {
             finding_id: fid.clone(),
             evidence_ids: vec![other_ws],
         };
-        assert!(matches!(advisory_verify(&deps, &cross), Err(CoreError::BadInput(_))));
+        assert!(matches!(
+            advisory_verify(&deps, &cross),
+            Err(CoreError::BadInput(_))
+        ));
 
         // Valid verify: status flips, evidence ids stored.
         let deps = h.deps();
@@ -4522,8 +4854,14 @@ mod tests {
         assert_eq!(view.joined.evidence_ids, vec![ev_id.clone()]);
         // Empty evidence_ids -> BadInput.
         let deps = h.deps();
-        let empty = VerifyRequest { finding_id: fid, evidence_ids: vec![] };
-        assert!(matches!(advisory_verify(&deps, &empty), Err(CoreError::BadInput(_))));
+        let empty = VerifyRequest {
+            finding_id: fid,
+            evidence_ids: vec![],
+        };
+        assert!(matches!(
+            advisory_verify(&deps, &empty),
+            Err(CoreError::BadInput(_))
+        ));
 
         // Status filter round-trip.
         let deps = h.deps();
@@ -4545,7 +4883,8 @@ mod tests {
         // No cache yet.
         assert!(h.store.kev_cache_get().is_none());
         let cves = vec!["CVE-2026-1234".to_string(), "CVE-2025-0001".to_string()];
-        h.store.kev_cache_put(&serde_json::to_string(&cves).unwrap());
+        h.store
+            .kev_cache_put(&serde_json::to_string(&cves).unwrap());
         let (fetched_at, json) = h.store.kev_cache_get().unwrap();
         assert!(fetched_at > 0);
         assert_eq!(
@@ -4553,12 +4892,16 @@ mod tests {
             cves.clone().into_iter().collect::<HashSet<_>>()
         );
         // Freshness: strictly under one hour is fresh; an hour or more is stale.
-        assert!(kev_cache_fresh(fetched_at, fetched_at + KEV_REFRESH_SECS - 1));
+        assert!(kev_cache_fresh(
+            fetched_at,
+            fetched_at + KEV_REFRESH_SECS - 1
+        ));
         assert!(!kev_cache_fresh(fetched_at, fetched_at + KEV_REFRESH_SECS));
         // A corrupted cache degrades to an empty set (never a failure).
         assert!(parse_kev("not json").is_empty());
         // Overwrite refreshes the single row.
-        h.store.kev_cache_put(&serde_json::to_string(&vec!["CVE-2026-5678".to_string()]).unwrap());
+        h.store
+            .kev_cache_put(&serde_json::to_string(&vec!["CVE-2026-5678".to_string()]).unwrap());
         let (_, json2) = h.store.kev_cache_get().unwrap();
         assert!(parse_kev(&json2).contains("CVE-2026-5678"));
     }
@@ -4573,14 +4916,46 @@ mod tests {
         // One finding WITHOUT evidence, one WITH.
         let adv_a = h
             .store
-            .advisory_put("tester", "GHSA-noev", Some("CVE-2026-1111"), Some("crates.io"), "serde", None, Some("LOW"), None, Some("no evidence finding"), None, "osv", None)
+            .advisory_put(
+                "tester",
+                "GHSA-noev",
+                Some("CVE-2026-1111"),
+                Some("crates.io"),
+                "serde",
+                None,
+                Some("LOW"),
+                None,
+                Some("no evidence finding"),
+                None,
+                "osv",
+                None,
+            )
             .unwrap();
-        let (fid_a, _) = h.store.finding_put("tester", &adv_a, "serde", "1.0.0").unwrap();
+        let (fid_a, _) = h
+            .store
+            .finding_put("tester", &adv_a, "serde", "1.0.0")
+            .unwrap();
         let adv_b = h
             .store
-            .advisory_put("tester", "GHSA-withev", Some("CVE-2026-2222"), Some("crates.io"), "axum", None, Some("CRITICAL"), None, Some("verified finding"), None, "osv", None)
+            .advisory_put(
+                "tester",
+                "GHSA-withev",
+                Some("CVE-2026-2222"),
+                Some("crates.io"),
+                "axum",
+                None,
+                Some("CRITICAL"),
+                None,
+                Some("verified finding"),
+                None,
+                "osv",
+                None,
+            )
             .unwrap();
-        let (fid_b, _) = h.store.finding_put("tester", &adv_b, "axum", "0.8.1").unwrap();
+        let (fid_b, _) = h
+            .store
+            .finding_put("tester", &adv_b, "axum", "0.8.1")
+            .unwrap();
         let ev_id = h
             .store
             .evidence_put(
@@ -4612,13 +4987,19 @@ mod tests {
         };
         let out = report_draft(&deps, &req).unwrap();
         assert!(out.draft_markdown.contains("# Laporan Triase Bug Bounty"));
-        assert!(out.draft_markdown.contains("belum ada evidence"), "must say belum ada evidence");
+        assert!(
+            out.draft_markdown.contains("belum ada evidence"),
+            "must say belum ada evidence"
+        );
         assert!(out.draft_markdown.contains("https://target.example/poc"));
         assert!(out.draft_markdown.contains("GHSA-withev"));
         assert!(out.draft_markdown.contains("## Belum Diketahui"));
         assert_eq!(out.evidence_ids, vec![ev_id.clone()]);
         assert!(out.belum_diketahui.iter().any(|s| s.contains(&fid_a)));
-        assert!(out.belum_diketahui.iter().any(|s| s.contains("belum ada evidence")));
+        assert!(out
+            .belum_diketahui
+            .iter()
+            .any(|s| s.contains("belum ada evidence")));
         // P0 #2 (d): the draft exports each citation's provenance —
         // structured (citations[]) and in the markdown evidence lines.
         assert_eq!(out.citations.len(), 1);
@@ -4638,7 +5019,8 @@ mod tests {
             "completeness flag in the markdown sitasi"
         );
         assert!(
-            out.draft_markdown.contains(&format!("hash {}", &cit.content_hash[..12])),
+            out.draft_markdown
+                .contains(&format!("hash {}", &cit.content_hash[..12])),
             "content hash prefix in the markdown sitasi"
         );
 
@@ -4650,13 +5032,30 @@ mod tests {
             title: None,
             template: Some("fancy".into()),
         };
-        assert!(matches!(report_draft(&deps, &bad_tpl), Err(CoreError::BadInput(_))));
+        assert!(matches!(
+            report_draft(&deps, &bad_tpl),
+            Err(CoreError::BadInput(_))
+        ));
         let deps = h.deps();
-        let nf = ReportDraftRequest { finding_ids: vec!["fnd_nope".into()], title: None, template: None };
-        assert!(matches!(report_draft(&deps, &nf), Err(CoreError::NotFound(_))));
+        let nf = ReportDraftRequest {
+            finding_ids: vec!["fnd_nope".into()],
+            title: None,
+            template: None,
+        };
+        assert!(matches!(
+            report_draft(&deps, &nf),
+            Err(CoreError::NotFound(_))
+        ));
         let deps = h.deps();
-        let empty = ReportDraftRequest { finding_ids: vec![], title: None, template: None };
-        assert!(matches!(report_draft(&deps, &empty), Err(CoreError::BadInput(_))));
+        let empty = ReportDraftRequest {
+            finding_ids: vec![],
+            title: None,
+            template: None,
+        };
+        assert!(matches!(
+            report_draft(&deps, &empty),
+            Err(CoreError::BadInput(_))
+        ));
     }
 
     /// P1 cache fetched_at fix: a LEGACY evidence row stored before the
@@ -4668,9 +5067,25 @@ mod tests {
         let h = TestHarness::new("draftunknown");
         let adv = h
             .store
-            .advisory_put("tester", "GHSA-unk", Some("CVE-2026-3333"), Some("crates.io"), "tokio", None, Some("HIGH"), None, Some("unknown flag finding"), None, "osv", None)
+            .advisory_put(
+                "tester",
+                "GHSA-unk",
+                Some("CVE-2026-3333"),
+                Some("crates.io"),
+                "tokio",
+                None,
+                Some("HIGH"),
+                None,
+                Some("unknown flag finding"),
+                None,
+                "osv",
+                None,
+            )
             .unwrap();
-        let (fid, _) = h.store.finding_put("tester", &adv, "tokio", "1.0.0").unwrap();
+        let (fid, _) = h
+            .store
+            .finding_put("tester", &adv, "tokio", "1.0.0")
+            .unwrap();
         let ev_id = h
             .store
             .evidence_put(
@@ -4693,15 +5108,23 @@ mod tests {
         let deps = h.deps();
         let out = report_draft(
             &deps,
-            &ReportDraftRequest { finding_ids: vec![fid], title: None, template: None },
+            &ReportDraftRequest {
+                finding_ids: vec![fid],
+                title: None,
+                template: None,
+            },
         )
         .unwrap();
         assert_eq!(out.citations.len(), 1);
         let cit = &out.citations[0];
         assert_eq!(cit.evidence_id, ev_id);
-        assert_eq!(cit.truncated, None, "unknown stays unknown — never Some(false)");
+        assert_eq!(
+            cit.truncated, None,
+            "unknown stays unknown — never Some(false)"
+        );
         assert!(
-            out.draft_markdown.contains("status kelengkapan capture tidak diketahui"),
+            out.draft_markdown
+                .contains("status kelengkapan capture tidak diketahui"),
             "sitasi says the completeness status is unknown"
         );
         assert!(
@@ -4722,23 +5145,47 @@ mod tests {
         let adv_full = h
             .store
             .advisory_put(
-                "tester", "CVE-2022-24713", Some("CVE-2022-24713"), Some("crates.io"),
-                "regex", None, Some("HIGH"), None, Some("Uncontrolled search path for regex"),
+                "tester",
+                "CVE-2022-24713",
+                Some("CVE-2022-24713"),
+                Some("crates.io"),
+                "regex",
+                None,
+                Some("HIGH"),
+                None,
+                Some("Uncontrolled search path for regex"),
                 Some(r#"["CVE-2022-24713","GHSA-m5pq-gvj9-9vr8","RUSTSEC-2022-0013"]"#),
-                "osv", None,
+                "osv",
+                None,
             )
             .unwrap();
-        let (fid_full, _) = h.store.finding_put("tester", &adv_full, "regex", "1.5.4").unwrap();
+        let (fid_full, _) = h
+            .store
+            .finding_put("tester", &adv_full, "regex", "1.5.4")
+            .unwrap();
 
         // Advisory WITHOUT any metadata.
         let adv_empty = h
             .store
             .advisory_put(
-                "tester", "GHSA-empty-meta", None, None,
-                "mystery", None, None, None, None, None, "osv", None,
+                "tester",
+                "GHSA-empty-meta",
+                None,
+                None,
+                "mystery",
+                None,
+                None,
+                None,
+                None,
+                None,
+                "osv",
+                None,
             )
             .unwrap();
-        let (fid_empty, _) = h.store.finding_put("tester", &adv_empty, "mystery", "0.1.0").unwrap();
+        let (fid_empty, _) = h
+            .store
+            .finding_put("tester", &adv_empty, "mystery", "0.1.0")
+            .unwrap();
 
         let deps = h.deps();
         let out = report_draft(
@@ -4760,7 +5207,10 @@ mod tests {
 
         // Empty metadata finding: explicit "metadata tidak tersedia",
         // never a "-" placeholder as a value.
-        assert!(md.contains(META_UNAVAILABLE), "missing metadata stated explicitly");
+        assert!(
+            md.contains(META_UNAVAILABLE),
+            "missing metadata stated explicitly"
+        );
         assert!(!md.contains("Severity: -"), "no bare '-' severity");
         assert!(!md.contains("Ringkasan: -"), "no bare '-' ringkasan");
         assert!(!md.contains("tanpa CVE"), "no misleading 'tanpa CVE'");
@@ -4770,12 +5220,24 @@ mod tests {
         let adv_legacy = h
             .store
             .advisory_put(
-                "tester", "GHSA-m5pq-gvj9-9vr8", Some("CVE-2022-24713"), Some("crates.io"),
-                "regex", None, Some("HIGH"), None, Some("Uncontrolled search path for regex"),
-                Some(r#"["GHSA-m5pq-gvj9-9vr8","CVE-2022-24713"]"#), "osv", None,
+                "tester",
+                "GHSA-m5pq-gvj9-9vr8",
+                Some("CVE-2022-24713"),
+                Some("crates.io"),
+                "regex",
+                None,
+                Some("HIGH"),
+                None,
+                Some("Uncontrolled search path for regex"),
+                Some(r#"["GHSA-m5pq-gvj9-9vr8","CVE-2022-24713"]"#),
+                "osv",
+                None,
             )
             .unwrap();
-        let (fid_legacy, _) = h.store.finding_put("tester", &adv_legacy, "regex", "1.5.4").unwrap();
+        let (fid_legacy, _) = h
+            .store
+            .finding_put("tester", &adv_legacy, "regex", "1.5.4")
+            .unwrap();
         let deps = h.deps();
         let out = report_draft(
             &deps,
@@ -4791,7 +5253,10 @@ mod tests {
             1,
             "one entry for the canonical advisory"
         );
-        assert!(!out.draft_markdown.contains("### 2."), "no second alias entry");
+        assert!(
+            !out.draft_markdown.contains("### 2."),
+            "no second alias entry"
+        );
     }
 
     // ---------------------------------------------------------------------
@@ -4900,13 +5365,21 @@ mod tests {
     /// production.
     #[test]
     fn live_querybatch_shape_has_no_metadata() {
-        let pkgs = vec![Pkg { name: "regex".into(), version: "1.5.4".into(), ecosystem: "crates.io".into() }];
+        let pkgs = vec![Pkg {
+            name: "regex".into(),
+            version: "1.5.4".into(),
+            ecosystem: "crates.io".into(),
+        }];
         let hits = osv_hits(&pkgs, &real_querybatch_regex_154()).unwrap();
         assert_eq!(hits.len(), 1);
         let vulns = &hits[0].1;
         assert_eq!(vulns.len(), 2);
         for v in vulns {
-            assert_eq!(v.aliases, vec![v.osv_id.clone()], "no aliases in the live shape");
+            assert_eq!(
+                v.aliases,
+                vec![v.osv_id.clone()],
+                "no aliases in the live shape"
+            );
             assert!(v.cve_id.is_none(), "no cve_id in the live shape");
             assert!(v.summary.is_empty(), "no summary in the live shape");
             assert!(v.severity.is_empty(), "no severity in the live shape");
@@ -4915,7 +5388,10 @@ mod tests {
         }
         assert_eq!(
             unique_vuln_ids(&hits),
-            vec!["GHSA-m5pq-gvj9-9vr8".to_string(), "RUSTSEC-2022-0013".to_string()],
+            vec![
+                "GHSA-m5pq-gvj9-9vr8".to_string(),
+                "RUSTSEC-2022-0013".to_string()
+            ],
             "unique ids in first-appearance order"
         );
     }
@@ -4930,14 +5406,23 @@ mod tests {
         for id in ["GHSA-m5pq-gvj9-9vr8", "CVE-2022-24713", "RUSTSEC-2022-0013"] {
             assert!(regex_hit.aliases.contains(&id.to_string()), "alias {}", id);
         }
-        assert_eq!(regex_hit.summary, "Rust's regex crate vulnerable to regular expression denial of service");
+        assert_eq!(
+            regex_hit.summary,
+            "Rust's regex crate vulnerable to regular expression denial of service"
+        );
         assert_eq!(regex_hit.severity, "HIGH");
-        assert_eq!(regex_hit.cvss, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H");
+        assert_eq!(
+            regex_hit.cvss,
+            "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"
+        );
 
         let log4j = parse_osv_detail(&real_detail_log4j_ghsa()).unwrap();
         assert_eq!(log4j.cve_id.as_deref(), Some("CVE-2021-44228"));
         assert_eq!(log4j.severity, "CRITICAL");
-        assert_eq!(log4j.cvss, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H/E:H");
+        assert_eq!(
+            log4j.cvss,
+            "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H/E:H"
+        );
 
         let react = parse_osv_detail(&real_detail_react_ghsa()).unwrap();
         assert_eq!(react.cve_id.as_deref(), Some("CVE-2025-55182"));
@@ -4956,10 +5441,17 @@ mod tests {
         let kev = real_kev_set();
         for detail in [real_detail_log4j_ghsa(), real_detail_react_ghsa()] {
             let hit = parse_osv_detail(&detail).unwrap();
-            assert!(vuln_is_kev(&hit, &kev), "{} must be KEV via its alias", hit.osv_id);
+            assert!(
+                vuln_is_kev(&hit, &kev),
+                "{} must be KEV via its alias",
+                hit.osv_id
+            );
         }
         let regex_hit = parse_osv_detail(&real_detail_regex_ghsa()).unwrap();
-        assert!(!vuln_is_kev(&regex_hit, &kev), "CVE-2022-24713 is not in KEV");
+        assert!(
+            !vuln_is_kev(&regex_hit, &kev),
+            "CVE-2022-24713 is not in KEV"
+        );
 
         // Enrichment end-to-end: id-only querybatch hits become KEV
         // after the detail is merged in.
@@ -4978,7 +5470,10 @@ mod tests {
             parse_osv_detail(&real_detail_react_ghsa()).unwrap(),
         )]);
         let enriched = enrich_hits_with_details(hits, &details);
-        assert!(vuln_is_kev(&enriched[0].1[0], &kev), "enriched hit is KEV via detail alias");
+        assert!(
+            vuln_is_kev(&enriched[0].1[0], &kev),
+            "enriched hit is KEV via detail alias"
+        );
     }
 
     /// Fable QA v2 bug 3, LIVE shapes: the regex 1.5.4 scan returns TWO
@@ -4988,11 +5483,21 @@ mod tests {
     #[test]
     fn dedup_regex_live_pipeline_one_finding() {
         let h = TestHarness::new("deduplive");
-        let pkgs = vec![Pkg { name: "regex".into(), version: "1.5.4".into(), ecosystem: "crates.io".into() }];
+        let pkgs = vec![Pkg {
+            name: "regex".into(),
+            version: "1.5.4".into(),
+            ecosystem: "crates.io".into(),
+        }];
         let hits = osv_hits(&pkgs, &real_querybatch_regex_154()).unwrap();
         let details = HashMap::from([
-            ("GHSA-m5pq-gvj9-9vr8".to_string(), parse_osv_detail(&real_detail_regex_ghsa()).unwrap()),
-            ("RUSTSEC-2022-0013".to_string(), parse_osv_detail(&real_detail_regex_rustsec()).unwrap()),
+            (
+                "GHSA-m5pq-gvj9-9vr8".to_string(),
+                parse_osv_detail(&real_detail_regex_ghsa()).unwrap(),
+            ),
+            (
+                "RUSTSEC-2022-0013".to_string(),
+                parse_osv_detail(&real_detail_regex_rustsec()).unwrap(),
+            ),
         ]);
         let enriched = enrich_hits_with_details(hits, &details);
         let groups = group_hits(&enriched);
@@ -5000,20 +5505,37 @@ mod tests {
         let (vuln, _) = &groups[0];
         assert_eq!(vuln.canonical_id(), "CVE-2022-24713");
         for id in ["GHSA-m5pq-gvj9-9vr8", "RUSTSEC-2022-0013", "CVE-2022-24713"] {
-            assert!(vuln.aliases.contains(&id.to_string()), "aliases keep {}", id);
+            assert!(
+                vuln.aliases.contains(&id.to_string()),
+                "aliases keep {}",
+                id
+            );
         }
         assert_eq!(vuln.severity, "HIGH");
         assert!(!vuln.summary.is_empty());
 
         // Persisted: one temuan, one finding.
         let deps = h.deps();
-        let out = scan_from_hits(&deps, &pkgs, enriched, &real_kev_set(), None, None, Vec::new(), feeds_ok()).unwrap();
+        let out = scan_from_hits(
+            &deps,
+            &pkgs,
+            enriched,
+            &real_kev_set(),
+            None,
+            None,
+            Vec::new(),
+            feeds_ok(),
+        )
+        .unwrap();
         assert_eq!(out.temuan.len(), 1);
         let t = &out.temuan[0];
         assert_eq!(t.advisory_id, "CVE-2022-24713");
         assert_eq!(t.cve_id.as_deref(), Some("CVE-2022-24713"));
         assert_eq!(t.severity.as_deref(), Some("HIGH"));
-        assert_eq!(t.cvss.as_deref(), Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"));
+        assert_eq!(
+            t.cvss.as_deref(),
+            Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H")
+        );
         assert!(t.summary.as_deref().unwrap().contains("denial of service"));
         assert!(!t.kev, "CVE-2022-24713 is not in KEV");
         assert_eq!(t.packages.len(), 1);
@@ -5030,20 +5552,46 @@ mod tests {
         let deps = h.deps();
         let draft = report_draft(
             &deps,
-            &ReportDraftRequest { finding_ids: vec![fid], title: None, template: None },
+            &ReportDraftRequest {
+                finding_ids: vec![fid],
+                title: None,
+                template: None,
+            },
         )
         .unwrap();
-        assert!(draft.draft_markdown.contains("CVE-2022-24713"), "draft carries the CVE");
-        assert!(draft.draft_markdown.contains("HIGH"), "draft carries the severity");
-        assert!(draft.draft_markdown.contains("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"), "draft carries the CVSS vector");
-        assert!(draft.draft_markdown.contains("Rust's regex crate vulnerable to regular expression denial of service"), "draft carries the ringkasan");
-        assert!(!draft.draft_markdown.contains(META_UNAVAILABLE), "no unavailable placeholders with real metadata");
+        assert!(
+            draft.draft_markdown.contains("CVE-2022-24713"),
+            "draft carries the CVE"
+        );
+        assert!(
+            draft.draft_markdown.contains("HIGH"),
+            "draft carries the severity"
+        );
+        assert!(
+            draft
+                .draft_markdown
+                .contains("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"),
+            "draft carries the CVSS vector"
+        );
+        assert!(
+            draft
+                .draft_markdown
+                .contains("Rust's regex crate vulnerable to regular expression denial of service"),
+            "draft carries the ringkasan"
+        );
+        assert!(
+            !draft.draft_markdown.contains(META_UNAVAILABLE),
+            "no unavailable placeholders with real metadata"
+        );
     }
 
     /// The OSV detail DB cache roundtrip + TTL bound.
     #[test]
     fn osv_detail_cache_roundtrip_and_freshness() {
-        assert!(osv_detail_cache_fresh(1_000, 1_000 + OSV_DETAIL_TTL_SECS - 1));
+        assert!(osv_detail_cache_fresh(
+            1_000,
+            1_000 + OSV_DETAIL_TTL_SECS - 1
+        ));
         assert!(!osv_detail_cache_fresh(1_000, 1_000 + OSV_DETAIL_TTL_SECS));
         let h = TestHarness::new("osvcache");
         assert!(h.store.osv_detail_get("GHSA-m5pq-gvj9-9vr8").is_none());
@@ -5051,7 +5599,9 @@ mod tests {
         h.store.osv_detail_put("GHSA-m5pq-gvj9-9vr8", &raw);
         let (fetched_at, cached) = h.store.osv_detail_get("GHSA-m5pq-gvj9-9vr8").unwrap();
         assert!(osv_detail_cache_fresh(fetched_at, now_i64()));
-        let parsed = serde_json::from_str::<Value>(&cached).ok().and_then(|v| parse_osv_detail(&v));
+        let parsed = serde_json::from_str::<Value>(&cached)
+            .ok()
+            .and_then(|v| parse_osv_detail(&v));
         assert_eq!(parsed.unwrap().cve_id.as_deref(), Some("CVE-2022-24713"));
     }
 
@@ -5087,7 +5637,9 @@ mod tests {
         // The OLD wrong parse (cisaExploitAdd as the entry array) yields
         // NOTHING — pinned so it can never look like a success again.
         assert!(
-            feed.get("cisaExploitAdd").and_then(|v| v.as_array()).is_none(),
+            feed.get("cisaExploitAdd")
+                .and_then(|v| v.as_array())
+                .is_none(),
             "cisaExploitAdd is a per-item field, not the entry array"
         );
 
@@ -5159,7 +5711,14 @@ mod tests {
         let h = TestHarness::new("reglog4j");
         let deps = h.deps();
         let out = scan_from_hits(
-            &deps, &pkgs, enriched, &real_kev_set(), None, None, Vec::new(), feeds_ok(),
+            &deps,
+            &pkgs,
+            enriched,
+            &real_kev_set(),
+            None,
+            None,
+            Vec::new(),
+            feeds_ok(),
         )
         .unwrap();
 
@@ -5176,7 +5735,10 @@ mod tests {
             Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H/E:H")
         );
         assert_eq!(log4shell.packages.len(), 1);
-        assert_eq!(log4shell.packages[0].package, "org.apache.logging.log4j:log4j-core");
+        assert_eq!(
+            log4shell.packages[0].package,
+            "org.apache.logging.log4j:log4j-core"
+        );
 
         // All EIGHT live advisories are findings (7 id-only skeletons +
         // the enriched Log4Shell) — the same count the live scan showed.
@@ -5196,7 +5758,10 @@ mod tests {
         assert_eq!(out.feeds.osv.status, "ok");
         // (c) The advisory/verified separation is untouched: default
         // status is "advisori cocok", the KEV disclaimer stays.
-        assert!(log4shell.packages.iter().all(|p| p.status == STATUS_ADVISORY));
+        assert!(log4shell
+            .packages
+            .iter()
+            .all(|p| p.status == STATUS_ADVISORY));
         assert!(out.note.contains("BUKAN bukti aset spesifik rentan"));
     }
 
@@ -5207,20 +5772,41 @@ mod tests {
     #[tokio::test]
     async fn regression_regex_alias_canonical_and_clean_package_visible() {
         let pkgs = vec![
-            Pkg { name: "regex".into(), version: "1.5.4".into(), ecosystem: "crates.io".into() },
-            Pkg { name: "serde".into(), version: "1.0.219".into(), ecosystem: "crates.io".into() },
+            Pkg {
+                name: "regex".into(),
+                version: "1.5.4".into(),
+                ecosystem: "crates.io".into(),
+            },
+            Pkg {
+                name: "serde".into(),
+                version: "1.0.219".into(),
+                ecosystem: "crates.io".into(),
+            },
         ];
         let hits = osv_hits(&pkgs, &real_querybatch_regex_serde()).unwrap();
         let details = HashMap::from([
-            ("GHSA-m5pq-gvj9-9vr8".to_string(), parse_osv_detail(&real_detail_regex_ghsa()).unwrap()),
-            ("RUSTSEC-2022-0013".to_string(), parse_osv_detail(&real_detail_regex_rustsec()).unwrap()),
+            (
+                "GHSA-m5pq-gvj9-9vr8".to_string(),
+                parse_osv_detail(&real_detail_regex_ghsa()).unwrap(),
+            ),
+            (
+                "RUSTSEC-2022-0013".to_string(),
+                parse_osv_detail(&real_detail_regex_rustsec()).unwrap(),
+            ),
         ]);
         let enriched = enrich_hits_with_details(hits, &details);
 
         let h = TestHarness::new("regregex");
         let deps = h.deps();
         let out = scan_from_hits(
-            &deps, &pkgs, enriched, &real_kev_set(), None, None, Vec::new(), feeds_ok(),
+            &deps,
+            &pkgs,
+            enriched,
+            &real_kev_set(),
+            None,
+            None,
+            Vec::new(),
+            feeds_ok(),
         )
         .unwrap();
 
@@ -5243,7 +5829,11 @@ mod tests {
         assert_eq!(regex.temuan_count, Some(1));
         let serde_entry = out.package_scan.iter().find(|e| e.name == "serde").unwrap();
         assert_eq!(serde_entry.status, "scanned");
-        assert_eq!(serde_entry.temuan_count, Some(0), "clean package explicit, not missing");
+        assert_eq!(
+            serde_entry.temuan_count,
+            Some(0),
+            "clean package explicit, not missing"
+        );
         // Legacy fields unchanged.
         assert_eq!(out.packages_scanned, 2);
         assert!(out.unscannable.is_empty());
@@ -5258,8 +5848,16 @@ mod tests {
     async fn regression_osv_feed_failure_is_unknown_not_clean() {
         let h = TestHarness::new("regfail");
         let pkgs = vec![
-            Pkg { name: "regex".into(), version: "1.5.4".into(), ecosystem: "crates.io".into() },
-            Pkg { name: "serde".into(), version: "1.0.219".into(), ecosystem: "crates.io".into() },
+            Pkg {
+                name: "regex".into(),
+                version: "1.5.4".into(),
+                ecosystem: "crates.io".into(),
+            },
+            Pkg {
+                name: "serde".into(),
+                version: "1.0.219".into(),
+                ecosystem: "crates.io".into(),
+            },
         ];
         let osv = OsvClient::new(); // never used: the query result is Err
         let deps = h.deps();
@@ -5285,7 +5883,13 @@ mod tests {
         // (b) The OSV feed state is UNKNOWN, with the error — never a
         // silent empty temuan that reads as "clean".
         assert_eq!(out.feeds.osv.status, "unknown");
-        assert!(out.feeds.osv.error.as_deref().unwrap().contains("osv request failed"));
+        assert!(out
+            .feeds
+            .osv
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("osv request failed"));
         assert!(out.feeds.osv.queried_at.is_none());
         // Every package: failed, never checked, temuan_count null.
         assert_eq!(out.temuan.len(), 0);
@@ -5312,7 +5916,13 @@ mod tests {
             &pkgs,
             Ok(serde_json::json!({"nope": 1})),
             HashSet::new(),
-            KevFeedState { status: "unknown".into(), fetched_at: None, version: None, count: 0, error: None },
+            KevFeedState {
+                status: "unknown".into(),
+                fetched_at: None,
+                version: None,
+                count: 0,
+                error: None,
+            },
             None,
             Vec::new(),
         )
@@ -5329,14 +5939,16 @@ mod tests {
     #[test]
     fn kev_degraded_stale_vs_unknown() {
         // No cache: unknown + the legacy warning text.
-        let (set, state, warning) =
-            kev_degraded("kev request failed: timeout".to_string(), None);
+        let (set, state, warning) = kev_degraded("kev request failed: timeout".to_string(), None);
         assert!(set.is_empty());
         assert_eq!(state.status, "unknown");
         assert_eq!(state.fetched_at, None);
         assert_eq!(state.count, 0);
         assert!(state.error.as_deref().unwrap().contains("timeout"));
-        assert_eq!(warning.as_deref(), Some("kev feed tidak tersedia: kev request failed: timeout"));
+        assert_eq!(
+            warning.as_deref(),
+            Some("kev feed tidak tersedia: kev request failed: timeout")
+        );
 
         // Stale cache (legacy array shape): used, status "stale",
         // version unknown for the legacy shape, legacy warning text.
@@ -5349,14 +5961,20 @@ mod tests {
         assert_eq!(state.fetched_at, Some(1_000));
         assert_eq!(state.count, 1);
         assert!(state.error.as_deref().unwrap().contains("503"));
-        assert_eq!(warning.as_deref(), Some("kev refresh failed, pakai cache lama"));
+        assert_eq!(
+            warning.as_deref(),
+            Some("kev refresh failed, pakai cache lama")
+        );
 
         // Stale cache (envelope shape): the catalog version is still
         // reported — the caller knows WHICH KEV edition produced the
         // flags even though the refresh failed.
         let (set, state, _) = kev_degraded(
             "x".to_string(),
-            Some((2_000, kev_cache_envelope(&["CVE-2025-55182".to_string()], Some("2026.11.27")))),
+            Some((
+                2_000,
+                kev_cache_envelope(&["CVE-2025-55182".to_string()], Some("2026.11.27")),
+            )),
         );
         assert!(set.contains("CVE-2025-55182"));
         assert_eq!(state.status, "stale");
@@ -5400,7 +6018,6 @@ mod tests {
         assert_eq!(version.as_deref(), Some("2026.11.27"));
     }
 
-
     // -----------------------------------------------------------------
     // Disclosure cases (Tugas 4 / P1)
     // -----------------------------------------------------------------
@@ -5436,7 +6053,10 @@ mod tests {
 
         let case = disclosure_case_create(&deps, &dc_create_req("github")).unwrap();
         assert_eq!(case.status, DISCLOSURE_STATUS_DRAFT_READY);
-        assert!(!case.export.exportable, "gerbang ekspor tertutup sejak awal");
+        assert!(
+            !case.export.exportable,
+            "gerbang ekspor tertutup sejak awal"
+        );
 
         // Kirim privat butuh report_id dulu.
         let e = disclosure_case_patch(
@@ -5464,8 +6084,12 @@ mod tests {
         assert_eq!(c.status, DISCLOSURE_STATUS_SENT_PRIVATE);
         assert!(c.submitted_at.is_some());
 
-        let c = disclosure_case_patch(&deps, &case.id, &dc_patch(Some(DISCLOSURE_STATUS_RESPONDED)))
-            .unwrap();
+        let c = disclosure_case_patch(
+            &deps,
+            &case.id,
+            &dc_patch(Some(DISCLOSURE_STATUS_RESPONDED)),
+        )
+        .unwrap();
         assert_eq!(c.status, DISCLOSURE_STATUS_RESPONDED);
 
         // Menuju "boleh dipublikasikan" butuh persetujuan versi yang
@@ -5540,11 +6164,7 @@ mod tests {
         )
         .unwrap();
         assert!(!c.export.exportable);
-        assert!(c
-            .export
-            .blockers
-            .iter()
-            .any(|b| b.contains("versi lain")));
+        assert!(c.export.blockers.iter().any(|b| b.contains("versi lain")));
     }
 
     /// TES PENERIMAAN WAJIB: laporan privat yang ditutup otomatis
@@ -5566,8 +6186,12 @@ mod tests {
             },
         )
         .unwrap();
-        let _ = disclosure_case_patch(&deps, &case.id, &dc_patch(Some(DISCLOSURE_STATUS_RESPONDED)))
-            .unwrap();
+        let _ = disclosure_case_patch(
+            &deps,
+            &case.id,
+            &dc_patch(Some(DISCLOSURE_STATUS_RESPONDED)),
+        )
+        .unwrap();
         let _ = disclosure_case_patch(
             &deps,
             &case.id,
@@ -5597,7 +6221,8 @@ mod tests {
         .unwrap();
         assert!(c.closed_automatically);
         assert!(!c.export.exportable);
-        assert!(c.export
+        assert!(c
+            .export
             .blockers
             .iter()
             .any(|b| b.contains("ditutup otomatis")));
@@ -5652,9 +6277,12 @@ mod tests {
                 },
             )
             .unwrap();
-            let _ =
-                disclosure_case_patch(&deps, &case.id, &dc_patch(Some(DISCLOSURE_STATUS_RESPONDED)))
-                    .unwrap();
+            let _ = disclosure_case_patch(
+                &deps,
+                &case.id,
+                &dc_patch(Some(DISCLOSURE_STATUS_RESPONDED)),
+            )
+            .unwrap();
             let _ = disclosure_case_patch(
                 &deps,
                 &case.id,
@@ -5676,7 +6304,8 @@ mod tests {
                 "{} tidak boleh diekspor publik",
                 channel
             );
-            assert!(c.export
+            assert!(c
+                .export
                 .blockers
                 .iter()
                 .any(|b| b.contains("dilarang oleh aturan program")));
@@ -5715,7 +6344,11 @@ mod tests {
 
         // Lompatan status (draf siap -> ditanggapi) -> 400.
         assert!(matches!(
-            disclosure_case_patch(&deps, &case.id, &dc_patch(Some(DISCLOSURE_STATUS_RESPONDED))),
+            disclosure_case_patch(
+                &deps,
+                &case.id,
+                &dc_patch(Some(DISCLOSURE_STATUS_RESPONDED))
+            ),
             Err(CoreError::BadInput(_))
         ));
 

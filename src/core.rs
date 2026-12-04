@@ -240,7 +240,9 @@ fn valid_date_ymd(y: i64, m: i64, d: i64) -> bool {
 fn valid_published_after(s: &str) -> bool {
     let s = s.trim();
     let bytes = s.as_bytes();
-    if bytes.len() < 10 || !bytes[..4].iter().all(|b| b.is_ascii_digit()) || bytes[4] != b'-'
+    if bytes.len() < 10
+        || !bytes[..4].iter().all(|b| b.is_ascii_digit())
+        || bytes[4] != b'-'
         || !bytes[5..7].iter().all(|b| b.is_ascii_digit())
         || bytes[7] != b'-'
         || !bytes[8..10].iter().all(|b| b.is_ascii_digit())
@@ -376,9 +378,7 @@ fn firecrawl_fallback_allowed(parsed_scheme: &str, host: &str, path: &str) -> bo
     }
     let host = host.to_ascii_lowercase();
     let host = host.strip_prefix("www.").unwrap_or(&host);
-    if matches!(host, "x.com" | "twitter.com" | "linkedin.com")
-        || host.ends_with(".linkedin.com")
-    {
+    if matches!(host, "x.com" | "twitter.com" | "linkedin.com") || host.ends_with(".linkedin.com") {
         return false;
     }
     parsed_scheme == "http" || parsed_scheme == "https"
@@ -390,10 +390,7 @@ fn truncate_chars(s: &str) -> (String, bool) {
     if s.chars().count() <= MAX_MARKDOWN_CHARS {
         return (s.to_string(), false);
     }
-    (
-        s.chars().take(MAX_MARKDOWN_CHARS).collect(),
-        true,
-    )
+    (s.chars().take(MAX_MARKDOWN_CHARS).collect(), true)
 }
 
 // ---------------------------------------------------------------------------
@@ -403,7 +400,9 @@ fn truncate_chars(s: &str) -> (String, bool) {
 pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcome, CoreError> {
     let query = req.query.trim();
     if query.is_empty() {
-        return Err(CoreError::BadInput("query is required (non-empty string)".into()));
+        return Err(CoreError::BadInput(
+            "query is required (non-empty string)".into(),
+        ));
     }
     let limit = match req.limit {
         None => 5,
@@ -528,8 +527,8 @@ fn public_or_keyed_failure(
         | (_, UpstreamOutcome::RateLimited { retry_after_s: a }) => *a,
         _ => None,
     };
-    let timeout = matches!(public, UpstreamOutcome::Timeout)
-        || matches!(keyed, UpstreamOutcome::Timeout);
+    let timeout =
+        matches!(public, UpstreamOutcome::Timeout) || matches!(keyed, UpstreamOutcome::Timeout);
     let message = match keyed {
         UpstreamOutcome::RateLimited { .. } => {
             "search provider rate limited on both public and keyed endpoints".to_string()
@@ -877,7 +876,9 @@ async fn fetch_uncached(
                 cache_page(deps, &hash, &outcome);
                 Ok(outcome)
             }
-            None => Err(failure_to_core_error(failure.expect("no page implies a failure"))),
+            None => Err(failure_to_core_error(
+                failure.expect("no page implies a failure"),
+            )),
         };
     }
 
@@ -886,7 +887,10 @@ async fn fetch_uncached(
     //    metrics endpoint reports usage against them.
     let cycle = utc_year_month();
     if let Err(e) = deps.store.record_firecrawl_credit(deps.agent, &cycle) {
-        return Err(CoreError::upstream(format!("credit accounting failed: {}", e)));
+        return Err(CoreError::upstream(format!(
+            "credit accounting failed: {}",
+            e
+        )));
     }
     if let Some(retry) = deps.limits.check_firecrawl_min() {
         return Err(CoreError::rate_limited(
@@ -903,7 +907,8 @@ async fn fetch_uncached(
     } else {
         "search_failed"
     };
-    deps.metrics.record_fallback_fired(ROUTE_FETCH, fallback_reason);
+    deps.metrics
+        .record_fallback_fired(ROUTE_FETCH, fallback_reason);
     match deps.firecrawl.scrape(&url).await {
         UpstreamOutcome::Ok(scraped) => {
             let (markdown, local_truncated) = truncate_chars(&scraped.markdown);
@@ -1035,28 +1040,10 @@ fn save_fetch_evidence(
     }
     let result = match origin_fetched_at {
         None => deps.store.evidence_put(
-            deps.agent,
-            markdown,
-            url,
-            final_url,
-            title,
-            None,
-            None,
-            source,
-            markdown,
-            truncated,
+            deps.agent, markdown, url, final_url, title, None, None, source, markdown, truncated,
         ),
         Some(origin) => deps.store.evidence_put_preserving_fetch_time(
-            deps.agent,
-            markdown,
-            url,
-            final_url,
-            title,
-            None,
-            None,
-            source,
-            markdown,
-            truncated,
+            deps.agent, markdown, url, final_url, title, None, None, source, markdown, truncated,
             origin,
         ),
     };
@@ -1327,7 +1314,9 @@ pub fn evidence_list(
     let limit = evidence_limit(limit)?;
     if let Some(since) = since {
         if since < 0 {
-            return Err(CoreError::BadInput("since must be a unix timestamp (seconds)".into()));
+            return Err(CoreError::BadInput(
+                "since must be a unix timestamp (seconds)".into(),
+            ));
         }
     }
     let (evidence, total) = deps
@@ -1418,13 +1407,13 @@ pub fn evidence_delete(deps: &Deps<'_>, id: &str) -> Result<(), CoreError> {
         crate::store::EvidenceDeleteOutcome::NotFound => {
             Err(CoreError::NotFound(format!("evidence {} not found", id)))
         }
-        crate::store::EvidenceDeleteOutcome::ReferencedByFindings(n) => Err(CoreError::Conflict(
-            format!(
+        crate::store::EvidenceDeleteOutcome::ReferencedByFindings(n) => {
+            Err(CoreError::Conflict(format!(
                 "evidence {} is still referenced by {} finding(s); \
                  verify or remove the reference(s) first",
                 id, n
-            ),
-        )),
+            )))
+        }
     }
 }
 
@@ -1662,10 +1651,7 @@ fn redact_ipv4_addresses(text: &str) -> (String, usize) {
 /// are kept.
 fn looks_like_date(digits: usize, chars: &[char], start: usize, end: usize) -> bool {
     let run: String = chars[start..end].iter().collect();
-    let parts: Vec<&str> = run
-        .trim_start_matches('+')
-        .split(['-', '/', '.'])
-        .collect();
+    let parts: Vec<&str> = run.trim_start_matches('+').split(['-', '/', '.']).collect();
     if digits != 8 || parts.len() != 3 {
         return false;
     }
@@ -2013,11 +1999,7 @@ pub fn evidence_intake_review(
     // computed over the REDACTED content, so the raw version never
     // reaches the database or the FTS index.
     let hashed_input = if markdown.is_empty() {
-        light_content_input(
-            &url,
-            title.as_deref().unwrap_or(""),
-            &snippet,
-        )
+        light_content_input(&url, title.as_deref().unwrap_or(""), &snippet)
     } else {
         markdown.clone()
     };
@@ -2029,7 +2011,11 @@ pub fn evidence_intake_review(
             &url,
             None,
             title.as_deref(),
-            if snippet.is_empty() { None } else { Some(snippet.as_str()) },
+            if snippet.is_empty() {
+                None
+            } else {
+                Some(snippet.as_str())
+            },
             None,
             source,
             &markdown,
@@ -2110,7 +2096,9 @@ pub struct AuditEventsOutcome {
 fn retention_program(raw: &str) -> Result<String, CoreError> {
     let program = raw.trim();
     if program.is_empty() {
-        return Err(CoreError::BadInput("program is required (non-empty)".into()));
+        return Err(CoreError::BadInput(
+            "program is required (non-empty)".into(),
+        ));
     }
     if program.chars().count() > RETENTION_MAX_PROGRAM_CHARS {
         return Err(CoreError::BadInput(format!(
@@ -2222,7 +2210,9 @@ pub fn audit_events(
     let limit = evidence_limit(limit)?;
     if let Some(since) = since {
         if since < 0 {
-            return Err(CoreError::BadInput("since must be a unix timestamp (seconds)".into()));
+            return Err(CoreError::BadInput(
+                "since must be a unix timestamp (seconds)".into(),
+            ));
         }
     }
     let evidence_id = evidence_id.map(str::trim).filter(|s| !s.is_empty());
@@ -2372,9 +2362,7 @@ fn line_diff<'a>(old: &'a [&'a str], new: &'a [&'a str]) -> Vec<DiffOp<'a>> {
         if i > 0 && j > 0 && a[i - 1] == b[j - 1] {
             i -= 1;
             j -= 1;
-        } else if j > 0
-            && (i == 0 || lcs[i * (m + 1) + j - 1] >= lcs[(i - 1) * (m + 1) + j])
-        {
+        } else if j > 0 && (i == 0 || lcs[i * (m + 1) + j - 1] >= lcs[(i - 1) * (m + 1) + j]) {
             ops.push(DiffOp::Added(b[j - 1]));
             j -= 1;
         } else {
@@ -2484,10 +2472,7 @@ fn monitor_check_record(
 /// last_hash/last_checked_at only move on a SUCCESSFUL fetch. The
 /// response also carries the two capture ids (old/new) and a capped
 /// line diff between them (P2 #5).
-pub async fn monitor_check(
-    deps: &Deps<'_>,
-    id: &str,
-) -> Result<MonitorCheckOutcome, CoreError> {
+pub async fn monitor_check(deps: &Deps<'_>, id: &str) -> Result<MonitorCheckOutcome, CoreError> {
     let monitor = deps
         .store
         .monitor_get(deps.agent, id)
@@ -2613,7 +2598,10 @@ mod tests {
         };
         match fetch(&deps, &req).await {
             Err(CoreError::BadInput(m)) => assert!(m.contains("resolve"), "{}", m),
-            other => panic!("live fetch should bypass cache, got {:?}", other.map(|o| o.provider)),
+            other => panic!(
+                "live fetch should bypass cache, got {:?}",
+                other.map(|o| o.provider)
+            ),
         }
     }
 
@@ -2681,15 +2669,30 @@ mod tests {
             true,
         );
         let deps = h.deps();
-        let out = fetch(&deps, &FetchRequest { url: url.into(), max_age_s: None })
-            .await
-            .expect("cache hit");
+        let out = fetch(
+            &deps,
+            &FetchRequest {
+                url: url.into(),
+                max_age_s: None,
+            },
+        )
+        .await
+        .expect("cache hit");
         assert!(out.cached);
         assert_eq!(out.truncated, Some(true), "cached truncation flag surfaces");
-        assert_eq!(out.final_url.as_deref(), Some("https://final.example.com/moved"));
-        let ev = h.store.evidence_get(out.evidence_id.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            out.final_url.as_deref(),
+            Some("https://final.example.com/moved")
+        );
+        let ev = h
+            .store
+            .evidence_get(out.evidence_id.as_deref().unwrap())
+            .unwrap();
         assert_eq!(ev.truncated, Some(true), "evidence row carries the flag");
-        assert_eq!(ev.final_url.as_deref(), Some("https://final.example.com/moved"));
+        assert_eq!(
+            ev.final_url.as_deref(),
+            Some("https://final.example.com/moved")
+        );
         assert_eq!(ev.source.as_deref(), Some("search"), "provider stored");
         assert!(!ev.content_hash.is_empty(), "content hash stored");
         assert!(ev.fetched_at > 0, "fetch time stored");
@@ -2708,7 +2711,8 @@ mod tests {
         // old enough that any accidental now-stamping is plainly
         // visible, and truncated NULL = unknown.
         let origin = now_secs() - 5000;
-        h.store.cache_put_legacy_for_test(url, "fetched-at-md", origin);
+        h.store
+            .cache_put_legacy_for_test(url, "fetched-at-md", origin);
         let req = FetchRequest {
             url: url.into(),
             max_age_s: None,
@@ -2754,10 +2758,22 @@ mod tests {
 
         // The evidence row the hit saved dedups to keeps the same
         // guarantees: original fetch time preserved, serve time now.
-        let ev1 = h.store.evidence_get(out1.evidence_id.as_deref().unwrap()).unwrap();
-        assert_eq!(ev1.fetched_at, origin, "evidence keeps the original fetch time");
-        assert!(ev1.served_at.unwrap_or(0) > origin, "evidence served_at is the serve time");
-        let ev2 = h.store.evidence_get(out2.evidence_id.as_deref().unwrap()).unwrap();
+        let ev1 = h
+            .store
+            .evidence_get(out1.evidence_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(
+            ev1.fetched_at, origin,
+            "evidence keeps the original fetch time"
+        );
+        assert!(
+            ev1.served_at.unwrap_or(0) > origin,
+            "evidence served_at is the serve time"
+        );
+        let ev2 = h
+            .store
+            .evidence_get(out2.evidence_id.as_deref().unwrap())
+            .unwrap();
         assert_eq!(ev2.id, ev1.id, "dedup: same content, same row");
         assert_eq!(
             ev2.fetched_at, origin,
@@ -2918,7 +2934,10 @@ mod tests {
         assert_eq!(patched.snippet.as_deref(), Some("zqxnew snippet"));
         assert_eq!(patched.id, before.id, "id must never change");
         assert_eq!(patched.url, before.url, "url must never change");
-        assert_eq!(patched.markdown, before.markdown, "markdown must never change");
+        assert_eq!(
+            patched.markdown, before.markdown,
+            "markdown must never change"
+        );
         assert_eq!(patched.content_hash, before.content_hash);
 
         // FTS finds the NEW title/snippet, no longer the old ones.
@@ -3019,7 +3038,11 @@ mod tests {
             other => panic!("expected NotFound, got {:?}", other),
         }
         let row = h.store.evidence_get(&id).unwrap();
-        assert_eq!(row.title.as_deref(), Some("Other Title"), "must be untouched");
+        assert_eq!(
+            row.title.as_deref(),
+            Some("Other Title"),
+            "must be untouched"
+        );
     }
 
     /// GET by id is workspace-scoped: the caller's own evidence is
@@ -3254,7 +3277,10 @@ mod tests {
         }
         // List + delete round-trip in the same workspace.
         let listed = monitor_list(&deps);
-        assert_eq!(listed.len(), crate::store::MONITOR_CAP_PER_WORKSPACE as usize);
+        assert_eq!(
+            listed.len(),
+            crate::store::MONITOR_CAP_PER_WORKSPACE as usize
+        );
         monitor_delete(&deps, &listed[0].id).unwrap();
         let deps = h.deps();
         match monitor_delete(&deps, &listed[0].id) {
@@ -3303,7 +3329,8 @@ mod tests {
         let deps = h.deps();
         let m = add_monitor(&deps, "https://example.com/watch", None);
 
-        let first = monitor_check_record(&deps, &m, &fake_fetch(&deps, &m.url, "alpha\nbeta\ngamma"));
+        let first =
+            monitor_check_record(&deps, &m, &fake_fetch(&deps, &m.url, "alpha\nbeta\ngamma"));
         assert!(first.changed, "first check is always a change");
         let ev1 = first.new_evidence_id.clone().expect("capture saved");
         assert_eq!(first.old_evidence_id, None);
@@ -3311,8 +3338,11 @@ mod tests {
         assert!(first.diff.is_empty(), "nothing to diff against yet");
 
         let m2 = deps.store.monitor_get(deps.agent, &m.id).unwrap();
-        let second =
-            monitor_check_record(&deps, &m2, &fake_fetch(&deps, &m2.url, "alpha\ndelta\ngamma"));
+        let second = monitor_check_record(
+            &deps,
+            &m2,
+            &fake_fetch(&deps, &m2.url, "alpha\ndelta\ngamma"),
+        );
         assert!(second.changed);
         assert_eq!(second.old_hash.as_deref(), Some(first.new_hash.as_str()));
         assert_ne!(second.new_hash, first.new_hash);
@@ -3484,7 +3514,9 @@ mod tests {
         assert!(contains_private_data_marker("Patient: Jean Dupont"));
         assert!(contains_private_data_marker("nama pasien: Budi Santoso"));
         assert!(contains_private_data_marker("MRN: 12-34-56"));
-        assert!(!contains_private_data_marker("the patient recovered quickly"));
+        assert!(!contains_private_data_marker(
+            "the patient recovered quickly"
+        ));
         // Marker with an empty value does not trigger.
         assert!(!contains_private_data_marker("patient:\n(no name)"));
     }
@@ -3585,9 +3617,21 @@ mod tests {
         assert_eq!(out.redactions.phone_numbers, 1);
         assert_eq!(out.redactions.url_parameters, 1);
         let stored = deps.store.evidence_get(&out.id).expect("stored evidence");
-        assert!(stored.markdown.contains("[REDACTED:email]"), "{}", stored.markdown);
-        assert!(stored.markdown.contains("[REDACTED:ip]"), "{}", stored.markdown);
-        assert!(!stored.markdown.contains("example.com"), "{}", stored.markdown);
+        assert!(
+            stored.markdown.contains("[REDACTED:email]"),
+            "{}",
+            stored.markdown
+        );
+        assert!(
+            stored.markdown.contains("[REDACTED:ip]"),
+            "{}",
+            stored.markdown
+        );
+        assert!(
+            !stored.markdown.contains("example.com"),
+            "{}",
+            stored.markdown
+        );
         assert!(!stored.url.contains("abc123"), "{}", stored.url);
         assert!(stored.url.contains("token=[REDACTED]"), "{}", stored.url);
         let title = stored.title.unwrap_or_default();
@@ -3596,7 +3640,10 @@ mod tests {
         assert!(snippet.contains("[REDACTED:phone]"), "{}", snippet);
         assert!(snippet.contains("[REDACTED:ip]"), "{}", snippet);
         // The raw PII is not in the FTS index either.
-        let (_, hits) = deps.store.evidence_search("tester", "admin@example.com", 10).unwrap();
+        let (_, hits) = deps
+            .store
+            .evidence_search("tester", "admin@example.com", 10)
+            .unwrap();
         assert_eq!(hits, 0, "raw PII must not be indexed");
     }
 
@@ -3621,7 +3668,11 @@ mod tests {
         let stored = deps.store.evidence_get(&out.id).expect("stored evidence");
         let title = stored.title.unwrap_or_default();
         assert!(title.starts_with("[SYNTHETIC ILLUSTRATION]"), "{}", title);
-        assert!(stored.markdown.contains("SYNTHETIC ILLUSTRATION"), "{}", stored.markdown);
+        assert!(
+            stored.markdown.contains("SYNTHETIC ILLUSTRATION"),
+            "{}",
+            stored.markdown
+        );
         // Idempotent: a submission that already carries the label is
         // not labeled twice.
         let req = EvidenceIntakeReviewRequest {
@@ -3778,7 +3829,10 @@ mod tests {
         assert!(title.contains("token=[REDACTED]"), "{}", title);
         let snippet = stored.snippet.unwrap_or_default();
         assert!(snippet.contains("signature=[REDACTED]"), "{}", snippet);
-        let (_, hits) = deps.store.evidence_search("tester", "deadbeef", 10).unwrap();
+        let (_, hits) = deps
+            .store
+            .evidence_search("tester", "deadbeef", 10)
+            .unwrap();
         assert_eq!(hits, 0, "raw signed value must not be indexed");
     }
 
@@ -3807,9 +3861,7 @@ mod tests {
             url: "https://example.com/advisory".into(),
             title: None,
             snippet: None,
-            markdown: Some(
-                "time 0.1.43 is affected by CVE-2020-26235 (RUSTSEC-2020-0032)".into(),
-            ),
+            markdown: Some("time 0.1.43 is affected by CVE-2020-26235 (RUSTSEC-2020-0032)".into()),
             source: None,
             synthetic: None,
             contains_private_data: None,
@@ -3896,7 +3948,8 @@ mod tests {
     fn evidence_list_ignores_foreign_workspace_param() {
         let h = TestHarness::new("ws-param-evidence");
         let deps = h.deps();
-        let own = h.store
+        let own = h
+            .store
             .evidence_put(
                 "tester",
                 "own body",
@@ -3925,13 +3978,19 @@ mod tests {
             )
             .unwrap();
         let out = evidence_list(&deps, Some("other-agent"), None, None).expect("list");
-        assert_eq!(out.workspace, "tester", "the workspace is ALWAYS the caller's");
+        assert_eq!(
+            out.workspace, "tester",
+            "the workspace is ALWAYS the caller's"
+        );
         assert_eq!(
             out.total, 1,
             "foreign rows must not leak through ?workspace="
         );
         assert_eq!(out.evidence.len(), 1);
-        assert_eq!(out.evidence[0].id, own, "only the caller's own row is listed");
+        assert_eq!(
+            out.evidence[0].id, own,
+            "only the caller's own row is listed"
+        );
     }
 
     /// D1: GET retention runs its DESTRUCTIVE sweep on the CALLER's
@@ -3942,7 +4001,8 @@ mod tests {
         let h = TestHarness::new("ws-param-retention");
         let deps = h.deps();
         // A victim workspace with a closed, already-expired case.
-        let ev = h.store
+        let ev = h
+            .store
             .evidence_put(
                 "victim",
                 "victim body",
@@ -3959,7 +4019,9 @@ mod tests {
         h.store
             .evidence_update_meta("victim", &ev, None, None, Some("prog-victim"))
             .unwrap();
-        h.store.retention_policy_put("victim", "prog-victim", 0, 7).unwrap();
+        h.store
+            .retention_policy_put("victim", "prog-victim", 0, 7)
+            .unwrap();
         h.store.retention_close("victim", "prog-victim").unwrap();
         // Ask for the victim's workspace by name.
         let out = retention_list(&deps, Some("victim")).expect("list");
@@ -3969,7 +4031,10 @@ mod tests {
             "no sweep ran on the victim workspace: {:?}",
             out.purged
         );
-        assert!(out.policies.is_empty(), "victim policies must not be listed");
+        assert!(
+            out.policies.is_empty(),
+            "victim policies must not be listed"
+        );
         assert!(
             h.store.evidence_get_scoped("victim", &ev).is_some(),
             "victim evidence must survive"

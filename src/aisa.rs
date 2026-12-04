@@ -332,11 +332,7 @@ pub async fn search(
     let limit = match req.limit {
         None => 5,
         Some(l) if (1..=10).contains(&l) => l,
-        Some(_) => {
-            return Err(AisaError::BadInput(
-                "limit must be between 1 and 10".into(),
-            ))
-        }
+        Some(_) => return Err(AisaError::BadInput("limit must be between 1 and 10".into())),
     };
 
     // Global gateway cap BEFORE any upstream call (owner's rule).
@@ -350,7 +346,10 @@ pub async fn search(
     // Per-agent daily cap: reserve one lookup durably BEFORE the call so
     // concurrent requests cannot overrun it; refunded on failure.
     let day = crate::auth::utc_today();
-    let used_today = match deps.store.aisa_reserve_lookup(deps.agent, &day, client.daily_cap()) {
+    let used_today = match deps
+        .store
+        .aisa_reserve_lookup(deps.agent, &day, client.daily_cap())
+    {
         Ok(Some(used)) => used,
         Ok(None) => {
             deps.metrics.record_agent_429(ROUTE_AISA_SEARCH);
@@ -377,7 +376,8 @@ pub async fn search(
                     tracing::warn!(event = "aisa_cost_record_failed", error = %e, "aisa");
                 }
             }
-            deps.metrics.record_provider(ROUTE_AISA_SEARCH, "aisa-search");
+            deps.metrics
+                .record_provider(ROUTE_AISA_SEARCH, "aisa-search");
             let results: Vec<AisaResult> = parsed
                 .results
                 .into_iter()

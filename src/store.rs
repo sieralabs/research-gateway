@@ -715,7 +715,8 @@ impl Store {
         }
         .map_err(|e| format!("credit update failed: {}", e))?;
 
-        tx.commit().map_err(|e| format!("credit commit failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("credit commit failed: {}", e))?;
         Ok(())
     }
 
@@ -723,10 +724,12 @@ impl Store {
     /// by agent name. Used by the metrics endpoint to report remaining
     /// credits. Never exposes keys — agent names only.
     pub fn firecrawl_credit_usage(&self, cycle: &str) -> Vec<(String, i64)> {
-        let Ok(conn) = self.conn.lock() else { return Vec::new() };
-        let mut stmt = match conn.prepare(
-            "SELECT agent, used FROM firecrawl_credits WHERE cycle = ?1 ORDER BY agent",
-        ) {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let mut stmt = match conn
+            .prepare("SELECT agent, used FROM firecrawl_credits WHERE cycle = ?1 ORDER BY agent")
+        {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
@@ -841,7 +844,9 @@ impl Store {
     /// helper for the AIsa ledger assertions.
     #[cfg(test)]
     pub fn aisa_usage_day(&self, agent: &str, day: &str) -> (i64, i64) {
-        let Ok(conn) = self.conn.lock() else { return (0, 0) };
+        let Ok(conn) = self.conn.lock() else {
+            return (0, 0);
+        };
         conn.query_row(
             "SELECT lookups, cost_micros FROM aisa_usage WHERE agent = ?1 AND day = ?2",
             params![agent, day],
@@ -853,7 +858,9 @@ impl Store {
     /// Per-agent AIsa usage for `day` (ascending by agent name), for
     /// the metrics endpoint. Never exposes keys — agent names only.
     pub fn aisa_usage(&self, day: &str) -> Vec<(String, i64, i64)> {
-        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
         let mut stmt = match conn.prepare(
             "SELECT agent, lookups, cost_micros FROM aisa_usage
              WHERE day = ?1 ORDER BY agent",
@@ -861,12 +868,11 @@ impl Store {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let rows: Vec<(String, i64, i64)> = match stmt.query_map(params![day], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        }) {
-            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
-            Err(_) => Vec::new(),
-        };
+        let rows: Vec<(String, i64, i64)> =
+            match stmt.query_map(params![day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) {
+                Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+                Err(_) => Vec::new(),
+            };
         rows
     }
 
@@ -1071,7 +1077,9 @@ impl Store {
     /// established ownership (evidence_patch after its scoped update,
     /// tests). HTTP handlers must use evidence_get_scoped.
     pub fn evidence_get(&self, id: &str) -> Option<Evidence> {
-        let Ok(conn) = self.conn.lock() else { return None };
+        let Ok(conn) = self.conn.lock() else {
+            return None;
+        };
         conn.query_row(
             "SELECT id, workspace, url, final_url, title, snippet, content_hash,
                     fetched_at, published_at, source, markdown, truncated, served_at, program
@@ -1088,7 +1096,9 @@ impl Store {
     /// row belongs to `workspace`; None otherwise (unknown id and
     /// another workspace's evidence are indistinguishable by design).
     pub fn evidence_get_scoped(&self, workspace: &str, id: &str) -> Option<Evidence> {
-        let Ok(conn) = self.conn.lock() else { return None };
+        let Ok(conn) = self.conn.lock() else {
+            return None;
+        };
         conn.query_row(
             "SELECT id, workspace, url, final_url, title, snippet, content_hash,
                     fetched_at, published_at, source, markdown, truncated, served_at, program
@@ -1109,7 +1119,9 @@ impl Store {
         limit: u32,
         since: Option<i64>,
     ) -> Result<(Vec<EvidenceSummary>, usize), String> {
-        let Ok(conn) = self.conn.lock() else { return Ok((Vec::new(), 0)) };
+        let Ok(conn) = self.conn.lock() else {
+            return Ok((Vec::new(), 0));
+        };
         let since_clause = match since {
             Some(_) => " AND fetched_at > ?2",
             None => "",
@@ -1172,7 +1184,9 @@ impl Store {
         limit: u32,
     ) -> Result<(Vec<EvidenceSummary>, usize), String> {
         let phrase = format!("\"{}\"", query.replace('"', "\"\""));
-        let Ok(conn) = self.conn.lock() else { return Ok((Vec::new(), 0)) };
+        let Ok(conn) = self.conn.lock() else {
+            return Ok((Vec::new(), 0));
+        };
         let total: i64 = conn
             .query_row(
                 "SELECT count(*)
@@ -1225,7 +1239,9 @@ impl Store {
         snippet: Option<&str>,
         program: Option<&str>,
     ) -> Result<bool, String> {
-        let Ok(conn) = self.conn.lock() else { return Ok(false) };
+        let Ok(conn) = self.conn.lock() else {
+            return Ok(false);
+        };
         conn.execute(
             "UPDATE evidence SET
                  title   = COALESCE(?1, title),
@@ -1330,7 +1346,11 @@ impl Store {
         let id = format!(
             "ae_{}",
             &Self::sha256_hex(
-                format!("{}|{}|{}|{}|{}", workspace, evidence_id, action, agent, nonce).as_bytes()
+                format!(
+                    "{}|{}|{}|{}|{}",
+                    workspace, evidence_id, action, agent, nonce
+                )
+                .as_bytes()
             )[..12]
         );
         conn.execute(
@@ -1351,11 +1371,12 @@ impl Store {
         limit: u32,
         since: Option<i64>,
     ) -> Result<(Vec<AuditEvent>, usize), String> {
-        let Ok(conn) = self.conn.lock() else { return Ok((Vec::new(), 0)) };
+        let Ok(conn) = self.conn.lock() else {
+            return Ok((Vec::new(), 0));
+        };
         // One explicit query per filter shape: the placeholder numbering
         // stays in lock-step with the bound parameters.
-        let select_from =
-            "SELECT id, workspace, evidence_id, action, agent, at
+        let select_from = "SELECT id, workspace, evidence_id, action, agent, at
              FROM audit_events WHERE workspace = ?1";
         let order_limit = " ORDER BY at DESC, id DESC";
         let (rows, total): (Vec<_>, i64) = match (evidence_id, since) {
@@ -1512,12 +1533,10 @@ impl Store {
     }
 
     /// One policy by workspace + program, or None.
-    pub fn retention_policy_get(
-        &self,
-        workspace: &str,
-        program: &str,
-    ) -> Option<RetentionPolicy> {
-        let Ok(conn) = self.conn.lock() else { return None };
+    pub fn retention_policy_get(&self, workspace: &str, program: &str) -> Option<RetentionPolicy> {
+        let Ok(conn) = self.conn.lock() else {
+            return None;
+        };
         conn.query_row(
             "SELECT id, workspace, program, retention_days, backup_days,
                     closed_at, expires_at, backup_expires_at, purged_at,
@@ -1533,7 +1552,9 @@ impl Store {
 
     /// All policies of one workspace (created_at ASC).
     pub fn retention_policy_list(&self, workspace: &str) -> Result<Vec<RetentionPolicy>, String> {
-        let Ok(conn) = self.conn.lock() else { return Ok(Vec::new()) };
+        let Ok(conn) = self.conn.lock() else {
+            return Ok(Vec::new());
+        };
         let mut stmt = conn
             .prepare(
                 "SELECT id, workspace, program, retention_days, backup_days,
@@ -1694,8 +1715,7 @@ impl Store {
                         .query_map(params![workspace], |r| r.get::<_, String>(0))
                         .map_err(|e| format!("finding refs query failed: {}", e))?;
                     for row in rows {
-                        let json =
-                            row.map_err(|e| format!("finding refs row failed: {}", e))?;
+                        let json = row.map_err(|e| format!("finding refs row failed: {}", e))?;
                         let cites = serde_json::from_str::<Vec<String>>(&json)
                             .map(|found| found.iter().any(|e| e == ev_id))
                             .unwrap_or(false);
@@ -1727,14 +1747,24 @@ impl Store {
                 let audit_id = format!(
                     "ae_{}",
                     &Self::sha256_hex(
-                        format!("{}|{}|retention_purge|{}|{}", workspace, ev_id, agent, nonce)
-                            .as_bytes()
+                        format!(
+                            "{}|{}|retention_purge|{}|{}",
+                            workspace, ev_id, agent, nonce
+                        )
+                        .as_bytes()
                     )[..12]
                 );
                 tx.execute(
                     "INSERT INTO audit_events (id, workspace, evidence_id, action, agent, at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![audit_id, workspace, ev_id, AUDIT_ACTION_RETENTION_PURGE, agent, now],
+                    params![
+                        audit_id,
+                        workspace,
+                        ev_id,
+                        AUDIT_ACTION_RETENTION_PURGE,
+                        agent,
+                        now
+                    ],
                 )
                 .map_err(|e| format!("retention audit insert failed: {}", e))?;
                 purged += 1;
@@ -1813,7 +1843,15 @@ impl Store {
                  (id, workspace, url, label, last_hash, last_checked_at,
                   last_changed, created_at, check_interval_s, ignore_pattern)
              VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, ?5, ?6, ?7)",
-            params![id, workspace, url, label, now, check_interval_s, ignore_pattern],
+            params![
+                id,
+                workspace,
+                url,
+                label,
+                now,
+                check_interval_s,
+                ignore_pattern
+            ],
         )
         .map_err(|e| format!("monitor insert failed: {}", e))?;
         tx.commit()
@@ -1835,7 +1873,9 @@ impl Store {
 
     /// All monitors for one workspace (created_at ASC).
     pub fn monitor_list(&self, workspace: &str) -> Vec<Monitor> {
-        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
         let Ok(mut stmt) = conn.prepare(
             "SELECT id, workspace, url, label, last_hash, last_checked_at,
                     last_changed, created_at, check_interval_s,
@@ -1894,7 +1934,9 @@ impl Store {
     /// Delete one monitor (scoped to its workspace). True when a row was
     /// removed.
     pub fn monitor_delete(&self, workspace: &str, id: &str) -> bool {
-        let Ok(conn) = self.conn.lock() else { return false };
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
         conn.execute(
             "DELETE FROM monitors WHERE id = ?1 AND workspace = ?2",
             params![id, workspace],
@@ -1954,8 +1996,16 @@ impl Store {
                  content_hash    = excluded.content_hash,
                  permission_label = excluded.permission_label",
             params![
-                id, workspace, program_name, url, fetched_at, scope_in,
-                scope_out, restrictions, raw_markdown, content_hash,
+                id,
+                workspace,
+                program_name,
+                url,
+                fetched_at,
+                scope_in,
+                scope_out,
+                restrictions,
+                raw_markdown,
+                content_hash,
                 permission_label
             ],
         )
@@ -1977,7 +2027,9 @@ impl Store {
 
     /// All scope snapshots for one workspace (fetched_at DESC).
     pub fn scope_list(&self, workspace: &str) -> Vec<Scope> {
-        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
         let Ok(mut stmt) = conn.prepare(
             "SELECT id, workspace, program_name, url, fetched_at, scope_in,
                     scope_out, restrictions, raw_markdown, content_hash,
@@ -1994,7 +2046,9 @@ impl Store {
 
     /// One scope snapshot, scoped to its workspace.
     pub fn scope_get(&self, workspace: &str, id: &str) -> Option<Scope> {
-        let Ok(conn) = self.conn.lock() else { return None };
+        let Ok(conn) = self.conn.lock() else {
+            return None;
+        };
         conn.query_row(
             "SELECT id, workspace, program_name, url, fetched_at, scope_in,
                     scope_out, restrictions, raw_markdown, content_hash,
@@ -2010,7 +2064,9 @@ impl Store {
 
     /// Delete one scope snapshot (workspace-scoped). True when removed.
     pub fn scope_delete(&self, workspace: &str, id: &str) -> bool {
-        let Ok(conn) = self.conn.lock() else { return false };
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
         conn.execute(
             "DELETE FROM program_scopes WHERE id = ?1 AND workspace = ?2",
             params![id, workspace],
@@ -2100,7 +2156,9 @@ impl Store {
 
     /// One disclosure case, scoped to `workspace`.
     pub fn disclosure_case_get(&self, workspace: &str, id: &str) -> Option<DisclosureCase> {
-        let Ok(conn) = self.conn.lock() else { return None };
+        let Ok(conn) = self.conn.lock() else {
+            return None;
+        };
         conn.query_row(
             &format!(
                 "SELECT {} FROM disclosure_cases WHERE id = ?1 AND workspace = ?2",
@@ -2120,7 +2178,9 @@ impl Store {
         status: Option<&str>,
         channel: Option<&str>,
     ) -> Vec<DisclosureCase> {
-        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
         let Ok(mut stmt) = conn.prepare(&format!(
             "SELECT {} FROM disclosure_cases
              WHERE workspace = ?1 AND (?2 IS NULL OR status = ?2)
@@ -2139,7 +2199,9 @@ impl Store {
     /// workspace and created_at never change). True when a row in
     /// this workspace was updated.
     pub fn disclosure_case_update(&self, case: &DisclosureCase) -> bool {
-        let Ok(conn) = self.conn.lock() else { return false };
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
         conn.execute(
             "UPDATE disclosure_cases SET
                  program = ?1, title = ?2, report_ref = ?3, report_id = ?4,
@@ -2198,9 +2260,8 @@ impl Store {
     pub fn authorization_review_id(workspace: &str, program_name: &str, reason: &str) -> String {
         format!(
             "rev_{}",
-            &Self::sha256_hex(
-                format!("{}:{}:{}", workspace, program_name, reason).as_bytes()
-            )[..12]
+            &Self::sha256_hex(format!("{}:{}:{}", workspace, program_name, reason).as_bytes())
+                [..12]
         )
     }
 
@@ -2291,7 +2352,9 @@ impl Store {
 
     /// All policy versions for one workspace (fetched_at DESC).
     pub fn policy_version_list(&self, workspace: &str) -> Vec<PolicyVersion> {
-        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
         let Ok(mut stmt) = conn.prepare(
             "SELECT id, workspace, program_name, source_url, fetched_at,
                     rule_version, content_hash, complete, status,
@@ -2308,7 +2371,9 @@ impl Store {
 
     /// One policy version (workspace-scoped).
     pub fn policy_version_get(&self, workspace: &str, id: &str) -> Option<PolicyVersion> {
-        let Ok(conn) = self.conn.lock() else { return None };
+        let Ok(conn) = self.conn.lock() else {
+            return None;
+        };
         conn.query_row(
             "SELECT id, workspace, program_name, source_url, fetched_at,
                     rule_version, content_hash, complete, status,
@@ -2410,7 +2475,15 @@ impl Store {
                  (id, workspace, program_name, policy_version_id, reason,
                   source_url, status, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7)",
-            params![id, workspace, program_name, policy_version_id, reason, source_url, created_at],
+            params![
+                id,
+                workspace,
+                program_name,
+                policy_version_id,
+                reason,
+                source_url,
+                created_at
+            ],
         )
         .map_err(|e| format!("authorization review insert failed: {}", e))?;
         Ok(AuthorizationReview {
@@ -2435,7 +2508,9 @@ impl Store {
         workspace: &str,
         status: Option<&str>,
     ) -> Vec<AuthorizationReview> {
-        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
         let Ok(mut stmt) = conn.prepare(
             "SELECT id, workspace, program_name, policy_version_id, reason,
                     source_url, status, created_at, resolved_at, resolved_note
@@ -2456,7 +2531,9 @@ impl Store {
         workspace: &str,
         id: &str,
     ) -> Option<AuthorizationReview> {
-        let Ok(conn) = self.conn.lock() else { return None };
+        let Ok(conn) = self.conn.lock() else {
+            return None;
+        };
         conn.query_row(
             "SELECT id, workspace, program_name, policy_version_id, reason,
                     source_url, status, created_at, resolved_at, resolved_note
@@ -2523,9 +2600,8 @@ impl Store {
     pub fn advisory_row_id(workspace: &str, advisory_id: &str, package: &str) -> String {
         format!(
             "adv_{}",
-            &Self::sha256_hex(
-                format!("{}:{}:{}", workspace, advisory_id, package).as_bytes()
-            )[..12]
+            &Self::sha256_hex(format!("{}:{}:{}", workspace, advisory_id, package).as_bytes())
+                [..12]
         )
     }
 
@@ -2574,9 +2650,20 @@ impl Store {
                  published_at = excluded.published_at,
                  fetched_at   = excluded.fetched_at",
             params![
-                id, workspace, advisory_id, cve_id, ecosystem, package,
-                version_range, severity, cvss, summary, aliases, source,
-                published_at, fetched_at
+                id,
+                workspace,
+                advisory_id,
+                cve_id,
+                ecosystem,
+                package,
+                version_range,
+                severity,
+                cvss,
+                summary,
+                aliases,
+                source,
+                published_at,
+                fetched_at
             ],
         )
         .map_err(|e| format!("advisory insert failed: {}", e))?;
@@ -2587,9 +2674,8 @@ impl Store {
     pub fn finding_id(workspace: &str, advisory_row_id: &str, package: &str) -> String {
         format!(
             "fnd_{}",
-            &Self::sha256_hex(
-                format!("{}:{}:{}", workspace, advisory_row_id, package).as_bytes()
-            )[..12]
+            &Self::sha256_hex(format!("{}:{}:{}", workspace, advisory_row_id, package).as_bytes())
+                [..12]
         )
     }
 
@@ -2671,7 +2757,8 @@ impl Store {
                 .collect();
             let has_others = group.iter().any(|m| m.finding_id != id);
             if has_others {
-                let canonical = crate::triage::canonical_advisory_id(cve.as_deref(), &aliases, &osv);
+                let canonical =
+                    crate::triage::canonical_advisory_id(cve.as_deref(), &aliases, &osv);
                 let (fid, status, _) = Self::reconcile_members(
                     &tx,
                     workspace,
@@ -2680,14 +2767,23 @@ impl Store {
                     &canonical,
                     &group,
                 )?;
-                tx.commit().map_err(|e| format!("finding commit failed: {}", e))?;
+                tx.commit()
+                    .map_err(|e| format!("finding commit failed: {}", e))?;
                 return Ok((fid, status));
             }
         }
         // Plain upsert: no duplicates for this advisory in the bucket.
-        let (status, upserted_id) =
-            Self::tx_finding_upsert(&tx, workspace, advisory_row_id, package, installed_version, id, now)?;
-        tx.commit().map_err(|e| format!("finding commit failed: {}", e))?;
+        let (status, upserted_id) = Self::tx_finding_upsert(
+            &tx,
+            workspace,
+            advisory_row_id,
+            package,
+            installed_version,
+            id,
+            now,
+        )?;
+        tx.commit()
+            .map_err(|e| format!("finding commit failed: {}", e))?;
         Ok((upserted_id, status))
     }
 
@@ -2728,7 +2824,15 @@ impl Store {
                      (id, workspace, advisory_id, package, installed_version,
                       status, evidence_ids, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7)",
-                params![id, workspace, advisory_row_id, package, installed_version, status, now],
+                params![
+                    id,
+                    workspace,
+                    advisory_row_id,
+                    package,
+                    installed_version,
+                    status,
+                    now
+                ],
             )
             .map_err(|e| format!("finding insert failed: {}", e))?;
         }
@@ -2765,7 +2869,8 @@ impl Store {
             id,
             now,
         )?;
-        tx.commit().map_err(|e| format!("finding commit failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("finding commit failed: {}", e))?;
         Ok((upserted_id, status))
     }
 
@@ -2787,28 +2892,33 @@ impl Store {
             )
             .map_err(|e| format!("finding bucket prepare failed: {}", e))?;
         let rows = stmt
-            .query_map(
-                params![workspace, package, installed_version],
-                |r| {
-                    let evidence_json: Option<String> = r.get(3)?;
-                    let aliases_json: Option<String> = r.get(7)?;
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        evidence_json,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, Option<String>>(6)?,
-                        aliases_json,
-                    ))
-                },
-            )
+            .query_map(params![workspace, package, installed_version], |r| {
+                let evidence_json: Option<String> = r.get(3)?;
+                let aliases_json: Option<String> = r.get(7)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    evidence_json,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    aliases_json,
+                ))
+            })
             .map_err(|e| format!("finding bucket query failed: {}", e))?;
         let mut members = Vec::new();
         for row in rows {
-            let (finding_id, advisory_row_id, status, evidence_json, created_at, osv_advisory_id, cve_id, aliases_json) =
-                row.map_err(|e| format!("finding bucket row failed: {}", e))?;
+            let (
+                finding_id,
+                advisory_row_id,
+                status,
+                evidence_json,
+                created_at,
+                osv_advisory_id,
+                cve_id,
+                aliases_json,
+            ) = row.map_err(|e| format!("finding bucket row failed: {}", e))?;
             members.push(ReconcileMember {
                 finding_id,
                 advisory_row_id,
@@ -2836,9 +2946,7 @@ impl Store {
     /// review via the conflict marker in merged_from. Returns
     /// (final status, conflict).
     fn merged_status(statuses: &[String]) -> (String, bool) {
-        let verified = statuses
-            .iter()
-            .any(|s| s == crate::triage::STATUS_VERIFIED);
+        let verified = statuses.iter().any(|s| s == crate::triage::STATUS_VERIFIED);
         let odd = statuses
             .iter()
             .find(|s| {
@@ -3063,13 +3171,15 @@ impl Store {
             .map_err(|e| format!("cannot begin tx: {}", e))?;
         let buckets: Vec<(String, String, String)> = {
             let mut stmt = tx
-                .prepare(
-                    "SELECT DISTINCT workspace, package, installed_version FROM findings",
-                )
+                .prepare("SELECT DISTINCT workspace, package, installed_version FROM findings")
                 .map_err(|e| format!("finding buckets prepare failed: {}", e))?;
             let rows = stmt
                 .query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
                 })
                 .map_err(|e| format!("finding buckets query failed: {}", e))?;
             rows.filter_map(|r| r.ok()).collect()
@@ -3099,23 +3209,21 @@ impl Store {
                 let canonical =
                     crate::triage::canonical_advisory_id(cve.as_deref(), &aliases, &raw);
                 let (_, _, absorbed) = Self::reconcile_members(
-                    &tx,
-                    &workspace,
-                    &package,
-                    &version,
-                    &canonical,
-                    &comp,
+                    &tx, &workspace, &package, &version, &canonical, &comp,
                 )?;
                 merged += absorbed;
             }
         }
-        tx.commit().map_err(|e| format!("reconcile commit failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("reconcile commit failed: {}", e))?;
         Ok(merged)
     }
 
     /// One finding row (raw), workspace-scoped.
     pub fn finding_get(&self, workspace: &str, id: &str) -> Option<Finding> {
-        let Ok(conn) = self.conn.lock() else { return None };
+        let Ok(conn) = self.conn.lock() else {
+            return None;
+        };
         conn.query_row(
             "SELECT id, workspace, advisory_id, package, installed_version,
                     status, evidence_ids, created_at, updated_at, merged_from
@@ -3137,7 +3245,9 @@ impl Store {
             return Some(f);
         }
         let canonical_id = {
-            let Ok(conn) = self.conn.lock() else { return None };
+            let Ok(conn) = self.conn.lock() else {
+                return None;
+            };
             let pattern = format!("%\"{}\"%", id);
             conn.query_row(
                 "SELECT id FROM findings
@@ -3187,7 +3297,13 @@ impl Store {
             .execute(
                 "UPDATE findings SET status = ?1, evidence_ids = ?2, updated_at = ?3
                  WHERE id = ?4 AND workspace = ?5",
-                params![crate::triage::STATUS_VERIFIED, evidence_json, now, id, workspace],
+                params![
+                    crate::triage::STATUS_VERIFIED,
+                    evidence_json,
+                    now,
+                    id,
+                    workspace
+                ],
             )
             .map_err(|e| format!("finding verify failed: {}", e))?;
         if updated == 0 {
@@ -3243,8 +3359,14 @@ impl Store {
 
     /// Findings joined with their advisory row, newest first, optionally
     /// filtered by status.
-    pub fn finding_list(&self, workspace: &str, status: Option<&str>) -> Result<Vec<FindingJoined>, String> {
-        let Ok(conn) = self.conn.lock() else { return Ok(Vec::new()) };
+    pub fn finding_list(
+        &self,
+        workspace: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<FindingJoined>, String> {
+        let Ok(conn) = self.conn.lock() else {
+            return Ok(Vec::new());
+        };
         let (clause, has_status): (&str, bool) = match status {
             Some(_) => (" AND f.status = ?2", true),
             None => ("", false),
@@ -3303,7 +3425,9 @@ impl Store {
 
     /// The cached KEV feed (fetched_at + the JSON CVE list), when cached.
     pub fn kev_cache_get(&self) -> Option<(i64, String)> {
-        let Ok(conn) = self.conn.lock() else { return None };
+        let Ok(conn) = self.conn.lock() else {
+            return None;
+        };
         conn.query_row(
             "SELECT fetched_at, cves FROM kev_cache WHERE id = 1",
             [],
@@ -3329,7 +3453,9 @@ impl Store {
     /// The cached OSV vuln DETAIL response (fetched_at + the raw JSON),
     /// when cached. Detail responses are keyed by the OSV vuln id.
     pub fn osv_detail_get(&self, osv_id: &str) -> Option<(i64, String)> {
-        let Ok(conn) = self.conn.lock() else { return None };
+        let Ok(conn) = self.conn.lock() else {
+            return None;
+        };
         conn.query_row(
             "SELECT fetched_at, detail FROM osv_details WHERE osv_id = ?1",
             params![osv_id],
@@ -3767,7 +3893,10 @@ mod tests {
         assert_eq!(store.aisa_reserve_lookup("fable", day, cap).unwrap(), None);
         assert_eq!(store.aisa_usage_day("fable", day), (2, 0));
         // Another agent has their own cap window.
-        assert_eq!(store.aisa_reserve_lookup("vibe", day, cap).unwrap(), Some(1));
+        assert_eq!(
+            store.aisa_reserve_lookup("vibe", day, cap).unwrap(),
+            Some(1)
+        );
 
         // A failed call refunds the reservation, so the agent gets one
         // more lookup before the cap.
@@ -3929,7 +4058,11 @@ mod tests {
             )
             .unwrap();
         let ev = store.evidence_get(&id).unwrap();
-        assert_eq!(ev.truncated, Some(true), "unknown flag keeps the stored value");
+        assert_eq!(
+            ev.truncated,
+            Some(true),
+            "unknown flag keeps the stored value"
+        );
         assert_eq!(ev.title.as_deref(), Some("t"), "title still refreshed");
 
         // A later COMPLETE capture of the same content updates the flag.
@@ -3948,15 +4081,26 @@ mod tests {
             )
             .unwrap();
         let ev = store.evidence_get(&id).unwrap();
-        assert_eq!(ev.truncated, Some(false), "known flag overwrites the stored value");
+        assert_eq!(
+            ev.truncated,
+            Some(false),
+            "known flag overwrites the stored value"
+        );
 
         // P1 cache fix: a fresh row inserted with None (unknown, e.g. a
         // light save where nothing was captured) reads as UNKNOWN, not
         // false — the flag is never guessed.
         let id2 = store
             .evidence_put(
-                "vibe", "md-prov-2", "https://b", None,
-                None, None, None, "manual", "md-prov-2",
+                "vibe",
+                "md-prov-2",
+                "https://b",
+                None,
+                None,
+                None,
+                None,
+                "manual",
+                "md-prov-2",
                 None,
             )
             .unwrap();
@@ -4015,8 +4159,14 @@ mod tests {
             )
             .unwrap();
         let ev = store.evidence_get(&id).unwrap();
-        assert_eq!(ev.fetched_at, origin, "new row starts from the original fetch time");
-        assert!(ev.served_at.unwrap_or(0) > origin, "served_at is the serve time");
+        assert_eq!(
+            ev.fetched_at, origin,
+            "new row starts from the original fetch time"
+        );
+        assert!(
+            ev.served_at.unwrap_or(0) > origin,
+            "served_at is the serve time"
+        );
         assert!(ev.served_at.unwrap_or(0) >= now_secs() as i64 - 5);
 
         // A second cache hit (dedup refresh): fetched_at STAYS at the
@@ -4077,7 +4227,9 @@ mod tests {
         // cache_get — never guessed to "false", never re-stamped.
         let url = "https://legacy.example/x";
         store.cache_put_legacy_for_test(url, "legacy-md", origin);
-        let hit = store.cache_get(&Store::url_hash(url), CACHE_TTL_SECS).unwrap();
+        let hit = store
+            .cache_get(&Store::url_hash(url), CACHE_TTL_SECS)
+            .unwrap();
         assert_eq!(hit.truncated, None, "legacy cache flag stays unknown");
         assert_eq!(hit.fetched_at, origin, "legacy cache time preserved");
 
@@ -4140,11 +4292,15 @@ mod tests {
         let (rs, total) = store.evidence_search("vibe", "rust ownership", 10).unwrap();
         assert_eq!(total, 1);
         assert_eq!(rs[0].url, "https://a");
-        let (rs, total) = store.evidence_search("fable", "rust ownership", 10).unwrap();
+        let (rs, total) = store
+            .evidence_search("fable", "rust ownership", 10)
+            .unwrap();
         assert_eq!(total, 1);
         assert_eq!(rs[0].url, "https://b");
         // Match on markdown only.
-        let (rs, total) = store.evidence_search("vibe", "python tutorial", 10).unwrap();
+        let (rs, total) = store
+            .evidence_search("vibe", "python tutorial", 10)
+            .unwrap();
         assert_eq!(total, 1);
         assert_eq!(rs[0].url, "https://c");
         // No hit.
@@ -4188,7 +4344,16 @@ mod tests {
         let store = Store::open(path.to_str().unwrap()).unwrap();
 
         let id_old = store
-            .evidence_put("vibe", "old content", "https://old", None, None, None, None, "manual", "old content",
+            .evidence_put(
+                "vibe",
+                "old content",
+                "https://old",
+                None,
+                None,
+                None,
+                None,
+                "manual",
+                "old content",
                 None, // truncated: not under test here
             )
             .unwrap();
@@ -4196,7 +4361,16 @@ mod tests {
         // Ensure a later fetched_at (the clock is second-granular).
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let id_new = store
-            .evidence_put("vibe", "new content", "https://new", None, None, None, None, "manual", "new content",
+            .evidence_put(
+                "vibe",
+                "new content",
+                "https://new",
+                None,
+                None,
+                None,
+                None,
+                "manual",
+                "new content",
                 None, // truncated: not under test here
             )
             .unwrap();
@@ -4214,7 +4388,9 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, id_new);
         // since: only rows fetched AFTER it.
-        let (items, total) = store.evidence_list("vibe", 10, Some(old_fetched_at)).unwrap();
+        let (items, total) = store
+            .evidence_list("vibe", 10, Some(old_fetched_at))
+            .unwrap();
         assert_eq!(total, 1);
         assert_eq!(items[0].id, id_new);
         // Other workspaces see nothing.
@@ -4233,7 +4409,13 @@ mod tests {
 
         for i in 0..MONITOR_CAP_PER_WORKSPACE {
             store
-                .monitor_add("vibe", &format!("https://example.com/{}", i), None, None, None)
+                .monitor_add(
+                    "vibe",
+                    &format!("https://example.com/{}", i),
+                    None,
+                    None,
+                    None,
+                )
                 .unwrap();
         }
         let err = store
@@ -4244,7 +4426,10 @@ mod tests {
         store
             .monitor_add("fable", "https://example.com/other", None, None, None)
             .unwrap();
-        assert_eq!(store.monitor_list("vibe").len(), MONITOR_CAP_PER_WORKSPACE as usize);
+        assert_eq!(
+            store.monitor_list("vibe").len(),
+            MONITOR_CAP_PER_WORKSPACE as usize
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -4259,7 +4444,13 @@ mod tests {
         let store = Store::open(path.to_str().unwrap()).unwrap();
 
         let m = store
-            .monitor_add("vibe", "https://example.com/docs", Some("docs"), Some(300), Some("noise"))
+            .monitor_add(
+                "vibe",
+                "https://example.com/docs",
+                Some("docs"),
+                Some(300),
+                Some("noise"),
+            )
             .unwrap();
         assert!(m.id.starts_with("mon_"));
         assert_eq!(m.last_hash, None);
@@ -4331,13 +4522,21 @@ mod tests {
         assert_eq!(store.disclosure_case_list("vibe", None, None).len(), 1);
         assert_eq!(
             store
-                .disclosure_case_list("vibe", Some(crate::triage::DISCLOSURE_STATUS_DRAFT_READY), None)
+                .disclosure_case_list(
+                    "vibe",
+                    Some(crate::triage::DISCLOSURE_STATUS_DRAFT_READY),
+                    None
+                )
                 .len(),
             0
         );
         assert_eq!(
             store
-                .disclosure_case_list("vibe", Some(crate::triage::DISCLOSURE_STATUS_SENT_PRIVATE), Some("github"))
+                .disclosure_case_list(
+                    "vibe",
+                    Some(crate::triage::DISCLOSURE_STATUS_SENT_PRIVATE),
+                    Some("github")
+                )
                 .len(),
             1
         );
@@ -4380,16 +4579,18 @@ mod tests {
                 Some(false),
             )
             .unwrap();
-        assert!(
-            store
-                .evidence_update_meta("tester", &ev, None, None, Some("prog-sweep"))
-                .unwrap()
-        );
+        assert!(store
+            .evidence_update_meta("tester", &ev, None, None, Some("prog-sweep"))
+            .unwrap());
         let (finding, _status) = store
             .finding_put("tester", "advrow-sweep", "pkg-sweep", "1.0")
             .unwrap();
-        store.finding_verify("tester", &finding, &[ev.clone()]).unwrap();
-        store.retention_policy_put("tester", "prog-sweep", 0, 7).unwrap();
+        store
+            .finding_verify("tester", &finding, &[ev.clone()])
+            .unwrap();
+        store
+            .retention_policy_put("tester", "prog-sweep", 0, 7)
+            .unwrap();
         store.retention_close("tester", "prog-sweep").unwrap();
 
         // First sweep: the evidence is held (still referenced), so the

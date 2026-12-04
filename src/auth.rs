@@ -80,9 +80,16 @@ pub struct AuthState {
 /// Extract the presented credential from a request:
 /// Authorization: Bearer <key> (canonical), X-Api-Key: <key> (compat).
 fn presented_key(req: &Request) -> Option<String> {
-    if let Some(v) = req.headers().get("authorization").and_then(|v| v.to_str().ok()) {
+    if let Some(v) = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+    {
         let v = v.trim();
-        if let Some(token) = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")) {
+        if let Some(token) = v
+            .strip_prefix("Bearer ")
+            .or_else(|| v.strip_prefix("bearer "))
+        {
             let token = token.trim();
             if !token.is_empty() {
                 return Some(token.to_string());
@@ -98,7 +105,10 @@ fn presented_key(req: &Request) -> Option<String> {
 }
 
 impl AuthState {
-    pub fn load(keys_file: &str, metrics: Arc<crate::metrics::Metrics>) -> Result<AuthState, String> {
+    pub fn load(
+        keys_file: &str,
+        metrics: Arc<crate::metrics::Metrics>,
+    ) -> Result<AuthState, String> {
         let content = std::fs::read_to_string(keys_file)
             .map_err(|e| format!("cannot read keys file {}: {}", keys_file, e))?;
         let mut keys = HashMap::new();
@@ -307,8 +317,7 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
         // same request_id / error shape as the rest of /v1/research/*.
         .route(
             "/v1/research/evidence",
-            axum::routing::get(crate::handle_evidence_list)
-                .post(crate::handle_evidence_create),
+            axum::routing::get(crate::handle_evidence_list).post(crate::handle_evidence_create),
         )
         .route(
             "/v1/research/evidence/search",
@@ -345,8 +354,7 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
         )
         .route(
             "/v1/research/monitor",
-            axum::routing::get(crate::handle_monitor_list)
-                .post(crate::handle_monitor_create),
+            axum::routing::get(crate::handle_monitor_list).post(crate::handle_monitor_create),
         )
         .route(
             "/v1/research/monitor/{id}",
@@ -364,8 +372,7 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
         )
         .route(
             "/v1/research/scope/{id}",
-            axum::routing::get(crate::handle_scope_get)
-                .delete(crate::handle_scope_delete),
+            axum::routing::get(crate::handle_scope_get).delete(crate::handle_scope_delete),
         )
         // Policy versions + authorization reviews (P0 policy-versions) —
         // same auth middleware, same request_id / error shape. A
@@ -415,13 +422,11 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
         // pernah boleh diekspor publik (gerbang ekspor memblokir).
         .route(
             "/v1/research/disclosure-cases",
-            axum::routing::get(crate::handle_disclosure_list)
-                .post(crate::handle_disclosure_create),
+            axum::routing::get(crate::handle_disclosure_list).post(crate::handle_disclosure_create),
         )
         .route(
             "/v1/research/disclosure-cases/{id}",
-            axum::routing::get(crate::handle_disclosure_get)
-                .patch(crate::handle_disclosure_patch),
+            axum::routing::get(crate::handle_disclosure_get).patch(crate::handle_disclosure_patch),
         )
         .route(
             "/v1/research/disclosure-cases/{id}/export",
@@ -440,10 +445,7 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
             axum::routing::post(crate::handle_triage_draft),
         )
         .method_not_allowed_fallback(crate::method_not_allowed)
-        .route_layer(axum::middleware::from_fn_with_state(
-            state,
-            auth_middleware,
-        ))
+        .route_layer(axum::middleware::from_fn_with_state(state, auth_middleware))
 }
 
 async fn auth_middleware(
@@ -457,11 +459,23 @@ async fn auth_middleware(
 
     let Some(presented) = presented_key(&req) else {
         tracing::info!(agent = "unknown", method = %method, path = %path, status = 401, "request");
-        return error_response(&request_id, StatusCode::UNAUTHORIZED, "unauthorized", "missing or invalid API key", None);
+        return error_response(
+            &request_id,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid API key",
+            None,
+        );
     };
     let Some(agent) = state.authenticate(&presented) else {
         tracing::info!(agent = "unknown", method = %method, path = %path, status = 401, "request");
-        return error_response(&request_id, StatusCode::UNAUTHORIZED, "unauthorized", "missing or invalid API key", None);
+        return error_response(
+            &request_id,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid API key",
+            None,
+        );
     };
     let agent = agent.to_string();
 
@@ -583,7 +597,11 @@ mod tests {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("rgw-keys-test-{}.txt", std::process::id()));
         std::fs::write(&path, "tester=0123456789abcdef\n").unwrap();
-        let state = AuthState::load(path.to_str().unwrap(), Arc::new(crate::metrics::Metrics::new())).unwrap();
+        let state = AuthState::load(
+            path.to_str().unwrap(),
+            Arc::new(crate::metrics::Metrics::new()),
+        )
+        .unwrap();
         let _ = std::fs::remove_file(&path);
         for i in 0..(AGENT_ROUTE_PER_MIN + 5) {
             // The first AGENT_ROUTE_PER_MIN requests are within the

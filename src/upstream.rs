@@ -253,8 +253,7 @@ impl SearchProviderClient {
         // Header name is operator configured; a malformed name is skipped
         // rather than panicking. The value is a static title, never a key.
         if !self.title_header.is_empty() {
-            if let Ok(name) =
-                reqwest::header::HeaderName::from_bytes(self.title_header.as_bytes())
+            if let Ok(name) = reqwest::header::HeaderName::from_bytes(self.title_header.as_bytes())
             {
                 h.insert(
                     name,
@@ -456,10 +455,7 @@ impl FirecrawlClient {
     /// `keys` may contain empty entries (unconfigured vars); they are
     /// filtered out. Key order = rotation preference.
     pub fn new(keys: Vec<String>) -> Self {
-        let keys: Vec<String> = keys
-            .into_iter()
-            .filter(|k| !k.trim().is_empty())
-            .collect();
+        let keys: Vec<String> = keys.into_iter().filter(|k| !k.trim().is_empty()).collect();
         let n = keys.len();
         Self {
             http: reqwest::Client::builder()
@@ -497,10 +493,7 @@ impl FirecrawlClient {
     /// Access the rotation state, resetting 402-exhausted flags when the
     /// billing cycle (YYYY-MM) changed since they were set.
     fn with_state<R>(&self, f: impl FnOnce(&mut FirecrawlKeyState) -> R) -> R {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let cycle = crate::auth::utc_year_month();
         if st.cycle != cycle {
             st.cycle = cycle;
@@ -572,10 +565,9 @@ impl FirecrawlClient {
         let out: UpstreamOutcome<FirecrawlScrapeResponse> = self
             .rotate(|idx| {
                 let mut headers = reqwest::header::HeaderMap::new();
-                if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!(
-                    "Bearer {}",
-                    self.keys[idx]
-                )) {
+                if let Ok(v) =
+                    reqwest::header::HeaderValue::from_str(&format!("Bearer {}", self.keys[idx]))
+                {
                     headers.insert("authorization", v);
                 }
                 let body = FirecrawlScrapeBody::new(url);
@@ -692,8 +684,9 @@ mod tests {
     #[tokio::test]
     async fn rotation_all_keys_402_reports_quota_exhausted() {
         let c = FirecrawlClient::new(vec!["k-one".into(), "k-two".into()]);
-        let out: UpstreamOutcome<u32> =
-            c.rotate(|_idx| async move { UpstreamOutcome::QuotaExhausted }).await;
+        let out: UpstreamOutcome<u32> = c
+            .rotate(|_idx| async move { UpstreamOutcome::QuotaExhausted })
+            .await;
         assert!(matches!(out, UpstreamOutcome::QuotaExhausted));
         assert_eq!(c.key_status().1, vec![true, true]);
     }
@@ -707,7 +700,9 @@ mod tests {
         let out: UpstreamOutcome<u32> = c
             .rotate(|idx| async move {
                 if idx == 0 {
-                    UpstreamOutcome::RateLimited { retry_after_s: Some(30) }
+                    UpstreamOutcome::RateLimited {
+                        retry_after_s: Some(30),
+                    }
                 } else {
                     UpstreamOutcome::Ok(1)
                 }
@@ -725,7 +720,12 @@ mod tests {
                 }
             })
             .await;
-        assert!(matches!(out2, UpstreamOutcome::RateLimited { retry_after_s: Some(30) }));
+        assert!(matches!(
+            out2,
+            UpstreamOutcome::RateLimited {
+                retry_after_s: Some(30)
+            }
+        ));
     }
 
     /// Key-independent failures (transport/timeout/status) do NOT rotate:
@@ -755,7 +755,8 @@ mod tests {
         let c = FirecrawlClient::new(vec![String::new(), "  ".into()]);
         assert!(!c.is_configured());
         assert_eq!(c.key_status(), (None, Vec::new()));
-        let out: UpstreamOutcome<u32> = c.rotate(|_idx| async move { UpstreamOutcome::Ok(1) }).await;
+        let out: UpstreamOutcome<u32> =
+            c.rotate(|_idx| async move { UpstreamOutcome::Ok(1) }).await;
         assert!(matches!(out, UpstreamOutcome::QuotaExhausted));
     }
 
