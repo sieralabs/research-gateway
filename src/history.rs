@@ -546,6 +546,25 @@ pub async fn map(deps: &Deps<'_>, req: &MapRequest) -> Result<MapOutcome, CoreEr
         });
     }
     let url = req.url.trim().to_string();
+    // Same admission controls as the scrape fallback: map is a Firecrawl
+    // call, so it spends the shared per-minute budget, takes one of the
+    // parallel slots, and is counted in the per-agent credit ledger.
+    if let Err(e) = deps
+        .store
+        .record_firecrawl_credit(deps.agent, &crate::auth::utc_year_month())
+    {
+        return Err(CoreError::upstream(format!(
+            "credit accounting failed: {}",
+            e
+        )));
+    }
+    if let Some(retry) = deps.limits.check_firecrawl_min() {
+        return Err(CoreError::rate_limited(
+            "firecrawl rate limit exceeded, try again shortly",
+            Some(retry),
+        ));
+    }
+    let _slot = deps.limits.acquire_firecrawl_slot().await;
     let outcome = deps.firecrawl.map(&url, limit, sitemap_only).await;
     let result = match outcome {
         UpstreamOutcome::Ok(v) => v,

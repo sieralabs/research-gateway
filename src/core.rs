@@ -40,6 +40,9 @@ const MIN_ADEQUATE_CHARS: usize = 200;
 // Request / result types (plain serde; no HTTP types)
 // ---------------------------------------------------------------------------
 
+/// Provider search limit: default and hard cap.
+pub const SEARCH_MAX_LIMIT: u32 = 50;
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SearchRequest {
     /// Required, non-empty.
@@ -568,8 +571,13 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
     }
     let limit = match req.limit {
         None => 10,
-        Some(l) if (1..=50).contains(&l) => l,
-        Some(_) => return Err(CoreError::BadInput("limit must be between 1 and 50".into())),
+        Some(l) if (1..=SEARCH_MAX_LIMIT).contains(&l) => l,
+        Some(_) => {
+            return Err(CoreError::BadInput(format!(
+                "limit must be between 1 and {}",
+                SEARCH_MAX_LIMIT
+            )))
+        }
     };
     if let Some(site) = &req.site {
         if !valid_site_or_path(site) {

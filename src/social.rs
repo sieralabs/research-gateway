@@ -42,6 +42,13 @@ pub const X_SNIPPET_MAX_CHARS: usize = 2_000;
 /// Evidence source tag for X posts.
 pub const X_EVIDENCE_SOURCE: &str = "x";
 
+/// The X route allows a larger limit than provider search; a degraded
+/// answer must not turn into a 502 just because the caller asked for more
+/// posts than the fallback provider can return in one call.
+fn fallback_limit(limit: u32) -> u32 {
+    limit.min(crate::core::SEARCH_MAX_LIMIT)
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct XSearchRequest {
     /// Required, non-empty. Keywords, a handle, or a phrase.
@@ -489,7 +496,7 @@ async fn fallback_search(
 ) -> Result<XSearchOutcome, AisaError> {
     let req = crate::core::SearchRequest {
         query: query.to_string(),
-        limit: Some(limit),
+        limit: Some(fallback_limit(limit)),
         site: Some("x.com".to_string()),
         published_after: filters.since.clone(),
     };
@@ -692,6 +699,12 @@ mod tests {
     #[test]
     fn validates_query_limit_and_dates() {
         assert!(matches!(validate(&req("  ")), Err(AisaError::BadInput(_))));
+        assert_eq!(
+            fallback_limit(X_MAX_LIMIT),
+            crate::core::SEARCH_MAX_LIMIT,
+            "the degraded search fallback caps the request instead of 502ing"
+        );
+        assert_eq!(fallback_limit(3), 3, "a small limit is passed through");
         assert!(matches!(
             validate(&XSearchRequest {
                 query: "acme".into(),

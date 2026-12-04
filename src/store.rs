@@ -349,8 +349,6 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_evidence_ws_fetched
                  ON evidence(workspace, fetched_at);
-             CREATE INDEX IF NOT EXISTS idx_evidence_visible
-                 ON evidence(visibility, fetched_at);
              CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(
                  title, snippet, markdown,
                  content='evidence', content_rowid='rowid'
@@ -4184,10 +4182,26 @@ impl<'a> IntelFilter<'a> {
     }
 }
 
+/// Resolve `name` to its canonical entity over one open connection.
+fn resolve_alias(conn: &Connection, workspace: &str, name: &str) -> String {
+    conn.query_row(
+        "SELECT canonical FROM entity_aliases WHERE workspace = ?1 AND alias = ?2",
+        params![workspace, name],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| name.to_string())
+}
+
 impl Store {
     /// Change how one evidence row is shared. Scoped to the owner, so a
     /// teammate can never re-share (or un-share) someone else's row;
     /// `None` means the id is unknown or not owned by this workspace.
+    /// Requests go through `evidence_set_intel_meta`; this single-field
+    /// form is kept for the store tests.
+    #[cfg(test)]
     pub fn evidence_set_visibility(
         &self,
         workspace: &str,
@@ -4219,6 +4233,7 @@ impl Store {
 
     /// Tag one owned evidence row with an entity (None clears the tag).
     /// Returns false when the id is unknown or owned by another workspace.
+    #[cfg(test)]
     pub fn evidence_set_entity(
         &self,
         workspace: &str,
@@ -4236,6 +4251,54 @@ impl Store {
             )
             .map_err(|e| format!("entity update failed: {}", e))?;
         Ok(n > 0)
+    }
+
+    /// Apply the intel metadata of one owned row in a single transaction:
+    /// the share level and/or the entity tag land together or not at all,
+    /// so a reader never sees one without the other. Returns false when
+    /// the id is unknown or owned by another workspace.
+    pub fn evidence_set_intel_meta(
+        &self,
+        workspace: &str,
+        id: &str,
+        share: Option<&str>,
+        entity: Option<Option<&str>>,
+    ) -> Result<bool, String> {
+        if share.is_none() && entity.is_none() {
+            return Ok(true);
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("intel meta begin failed: {}", e))?;
+        if let Some(visibility) = share {
+            let n = tx
+                .execute(
+                    "UPDATE evidence SET visibility = ?3 WHERE id = ?1 AND workspace = ?2",
+                    params![id, workspace, visibility],
+                )
+                .map_err(|e| format!("visibility update failed: {}", e))?;
+            if n == 0 {
+                return Ok(false);
+            }
+        }
+        if let Some(entity) = entity {
+            let n = tx
+                .execute(
+                    "UPDATE evidence SET entity = ?3 WHERE id = ?1 AND workspace = ?2",
+                    params![id, workspace, entity],
+                )
+                .map_err(|e| format!("entity update failed: {}", e))?;
+            if n == 0 {
+                return Ok(false);
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("intel meta commit failed: {}", e))?;
+        Ok(true)
     }
 
     /// Evidence list under a read scope ("own", "team", "all") with the
@@ -4478,15 +4541,7 @@ impl Store {
         let Ok(conn) = self.conn.lock() else {
             return fallback;
         };
-        conn.query_row(
-            "SELECT canonical FROM entity_aliases WHERE workspace = ?1 AND alias = ?2",
-            params![workspace, fallback],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .unwrap_or(fallback)
+        resolve_alias(&conn, workspace, &fallback)
     }
 
     /// Merge one entity into another inside a workspace: re-tags evidence,
@@ -4498,7 +4553,9 @@ impl Store {
         from: &str,
         into: &str,
     ) -> Result<(usize, usize), String> {
-        if from.trim().eq_ignore_ascii_case(into.trim()) {
+        let from = from.trim().to_lowercase();
+        let into = into.trim().to_lowercase();
+        if from == into {
             return Err("from and into must differ".to_string());
         }
         let mut conn = self
@@ -4508,38 +4565,31 @@ impl Store {
         let tx = conn
             .transaction()
             .map_err(|e| format!("entity merge begin failed: {}", e))?;
+        // `into` may itself be an alias; rows and aliases must point at the
+        // canonical name or the rollup for that name never sees them.
+        let into = resolve_alias(&tx, workspace, &into);
+        if into == from {
+            return Err("merge would make the entity an alias of itself".to_string());
+        }
         let moved = tx
             .execute(
                 "UPDATE evidence SET entity = ?3
                  WHERE workspace = ?1 AND lower(entity) = ?2",
-                params![
-                    workspace,
-                    from.trim().to_lowercase(),
-                    into.trim().to_lowercase()
-                ],
+                params![workspace, &from, &into],
             )
             .map_err(|e| format!("entity merge evidence failed: {}", e))?;
         let aliases = tx
             .execute(
                 "UPDATE entity_aliases SET canonical = ?3
                  WHERE workspace = ?1 AND (canonical = ?2 OR alias = ?2)",
-                params![
-                    workspace,
-                    from.trim().to_lowercase(),
-                    into.trim().to_lowercase()
-                ],
+                params![workspace, &from, &into],
             )
             .map_err(|e| format!("entity merge aliases failed: {}", e))?;
         tx.execute(
             "INSERT INTO entity_aliases (workspace, alias, canonical, added_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(workspace, alias) DO UPDATE SET canonical = excluded.canonical",
-            params![
-                workspace,
-                from.trim().to_lowercase(),
-                into.trim().to_lowercase(),
-                now_secs() as i64
-            ],
+            params![workspace, &from, &into, now_secs() as i64],
         )
         .map_err(|e| format!("entity merge alias insert failed: {}", e))?;
         tx.commit()
@@ -5427,6 +5477,111 @@ mod intel_tests {
     /// An intel filter with one read scope cut and nothing else.
     fn intel_scope(scope: &str) -> IntelFilter<'_> {
         IntelFilter::new(scope)
+    }
+
+    /// A database created before Item 6 has neither the visibility nor the
+    /// entity column; opening it must migrate instead of failing on an index
+    /// over a column that does not exist yet.
+    #[test]
+    fn opening_a_pre_item6_database_migrates() {
+        let path =
+            std::env::temp_dir().join(format!("rgw-intel-test-{}-preitem6.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE evidence (
+                     id            TEXT PRIMARY KEY,
+                     workspace     TEXT NOT NULL DEFAULT 'default',
+                     url           TEXT NOT NULL,
+                     final_url     TEXT,
+                     title         TEXT,
+                     snippet       TEXT,
+                     content_hash  TEXT NOT NULL,
+                     fetched_at    INTEGER NOT NULL,
+                     published_at  TEXT,
+                     source        TEXT,
+                     markdown      TEXT NOT NULL DEFAULT '',
+                     UNIQUE(content_hash, workspace)
+                 );
+                 INSERT INTO evidence (id, workspace, url, content_hash, fetched_at, markdown)
+                 VALUES ('ev_legacy', 'alpha', 'https://old.example/x', 'legacyhash', 1, 'old row');",
+            )
+            .unwrap();
+        }
+        let store =
+            Store::open(path.to_str().unwrap()).expect("a pre-Item-6 database must migrate");
+        let row = store.evidence_get("ev_legacy").expect("legacy row kept");
+        assert_eq!(row.visibility, "private", "legacy rows default to private");
+        assert!(row.entity.is_none());
+        // The migrated database must be writable through the new paths.
+        let id = save(&store, "alpha", "https://old.example/y", "New", "new row");
+        assert!(store
+            .evidence_set_intel_meta("alpha", &id, Some("team"), Some(Some("old.example")))
+            .unwrap());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The share level and the entity tag of one row change together, and
+    /// only for the workspace that owns the row.
+    #[test]
+    fn intel_meta_update_is_atomic_and_owner_scoped() {
+        let store = store("intel-meta");
+        let id = save(&store, "alpha", "https://acme.example/m", "M", "body m");
+        assert!(
+            !store
+                .evidence_set_intel_meta("beta", &id, Some("team"), Some(Some("acme.example")))
+                .unwrap(),
+            "another workspace cannot edit the row"
+        );
+        let row = store.evidence_get(&id).unwrap();
+        assert_eq!(
+            row.visibility, "private",
+            "the refused call changed nothing"
+        );
+        assert!(row.entity.is_none());
+        assert!(store
+            .evidence_set_intel_meta("alpha", &id, Some("team"), Some(Some("acme.example")))
+            .unwrap());
+        let row = store.evidence_get(&id).unwrap();
+        assert_eq!(row.visibility, "team");
+        assert_eq!(row.entity.as_deref(), Some("acme.example"));
+    }
+
+    /// Merging into an alias must land on the canonical name, and a merge
+    /// that would make an entity its own alias is refused.
+    #[test]
+    fn entity_merge_targets_the_canonical_name() {
+        let store = store("merge-canon");
+        let a = save(&store, "alpha", "https://acme.example/a", "A", "body a");
+        store.evidence_set_entity("alpha", &a, Some("b")).unwrap();
+        let b = save(&store, "alpha", "https://acme.example/b", "B", "body b");
+        store.evidence_set_entity("alpha", &b, Some("z")).unwrap();
+
+        store.entity_merge("alpha", "b", "acme.example").unwrap();
+        store.entity_merge("alpha", "z", "b").unwrap();
+        assert_eq!(store.entity_resolve("alpha", "b"), "acme.example");
+        assert_eq!(
+            store.entity_resolve("alpha", "z"),
+            "acme.example",
+            "merging into an alias must follow it to the canonical name"
+        );
+        let (_, total) = store
+            .evidence_list_visible(
+                "alpha",
+                &IntelFilter {
+                    entity: Some("acme.example"),
+                    ..intel_scope(EVIDENCE_SCOPE_ALL)
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(total, 2, "both rows roll up under the canonical name");
+
+        let err = store
+            .entity_merge("alpha", "acme.example", "z")
+            .unwrap_err();
+        assert!(err.contains("alias of itself"), "got: {}", err);
     }
 
     /// Privacy guarantee 1: evidence saved by one agent is invisible to

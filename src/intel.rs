@@ -163,31 +163,29 @@ pub fn apply_intel_meta(
     share: Option<&str>,
     entity: Option<&str>,
 ) -> Result<(), CoreError> {
-    if let Some(share) = parse_share(share)? {
-        if deps
-            .store
-            .evidence_set_visibility(deps.agent, id, &share)
-            .map_err(store_err)?
-            .is_none()
-        {
-            return Err(CoreError::NotFound(format!("evidence {} not found", id)));
-        }
-    }
-    if let Some(raw) = entity.map(str::trim) {
-        let entity = if raw.is_empty() {
+    let share = parse_share(share)?;
+    let entity = entity.map(|raw| {
+        let raw = raw.trim();
+        if raw.is_empty() {
             None
         } else {
             Some(deps.store.entity_resolve(deps.agent, raw))
-        };
-        if !deps
-            .store
-            .evidence_set_entity(deps.agent, id, entity.as_deref())
-            .map_err(store_err)?
-        {
-            return Err(CoreError::NotFound(format!("evidence {} not found", id)));
         }
+    });
+    if deps
+        .store
+        .evidence_set_intel_meta(
+            deps.agent,
+            id,
+            share.as_deref(),
+            entity.as_ref().map(|e| e.as_deref()),
+        )
+        .map_err(store_err)?
+    {
+        Ok(())
+    } else {
+        Err(CoreError::NotFound(format!("evidence {} not found", id)))
     }
-    Ok(())
 }
 
 /// Create body = the existing manual-evidence body plus the two shared
@@ -230,14 +228,15 @@ pub fn patch_with_intel(
             "body must include at least one of title, snippet, program, share, or entity".into(),
         ));
     }
+    // Narrow the row before replacing its metadata: when this request makes
+    // a row private again, no reader may see the new text while the row is
+    // still shared. The store call is owner-scoped and atomic, so it also
+    // proves ownership: a teammate may read a shared row but never re-share
+    // it, and share+entity land together or not at all.
+    apply_intel_meta(deps, id, share.as_deref(), entity)?;
     if has_meta {
         crate::core::evidence_patch(deps, id, &ext.base)?;
-    } else if deps.store.evidence_get_scoped(deps.agent, id).is_none() {
-        // No metadata write to prove ownership, so prove it here: a
-        // teammate may read a shared row but never re-share it.
-        return Err(CoreError::NotFound(format!("evidence {} not found", id)));
     }
-    apply_intel_meta(deps, id, share.as_deref(), entity)?;
     deps.store
         .evidence_get(id)
         .ok_or_else(|| CoreError::NotFound(format!("evidence {} not found", id)))
