@@ -5385,20 +5385,41 @@ impl Store {
 
     pub fn watch_item_put(
         &self,
+        workspace: &str,
         watch_id: &str,
         item_key: &str,
         evidence_id: &str,
     ) -> Result<(), String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
+        // The capture can be purged between saving it and linking it here,
+        // so existence is checked in the same transaction: a change is
+        // stored with no citation rather than a citation to a gone row.
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("watch item tx failed: {}", e))?;
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM evidence WHERE id = ?1 AND workspace = ?2",
+                params![evidence_id, workspace],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("watch item evidence check failed: {}", e))?;
+        let citation = if exists > 0 {
+            Some(evidence_id.to_string())
+        } else {
+            None
+        };
+        tx.execute(
             "INSERT INTO watch_items (watch_id, item_key, evidence_id, saved_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(watch_id, item_key) DO UPDATE SET
                  evidence_id = excluded.evidence_id,
                  saved_at = excluded.saved_at",
-            params![watch_id, item_key, evidence_id, now_secs() as i64],
+            params![watch_id, item_key, citation, now_secs() as i64],
         )
         .map_err(|e| format!("watch item insert failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("watch item commit failed: {}", e))?;
         Ok(())
     }
 

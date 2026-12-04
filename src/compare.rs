@@ -571,31 +571,52 @@ fn normalize_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// Match response items to requested URLs. The provider answers one item
-/// per requested URL in request order, so position decides when the counts
-/// agree; otherwise a normalized URL match (case and a trailing slash are
-/// not meaningful differences) decides. Never hand a row the result of a
-/// different requested URL just because the provider reordered the list.
-fn take_item_for(
-    requested: &str,
-    position: usize,
-    slots: &mut [Option<ProviderFetchItem>],
-    by_url: &HashMap<String, Vec<usize>>,
-    positional: bool,
-) -> Option<ProviderFetchItem> {
-    if positional {
-        if let Some(slot) = slots.get_mut(position) {
-            return slot.take();
+/// Hand each requested URL the provider item that belongs to it.
+///
+/// The provider answers one item per requested URL in request order, so a
+/// batch of equal length is paired by position (a reordered response is
+/// never handed to the wrong URL). A shorter response is matched by
+/// normalized URL first — case and a trailing slash are not meaningful —
+/// and whatever is left is paired in order only when the counts agree, so
+/// a redirected URL is not reported as a failed page. Anything still
+/// ambiguous stays unclaimed and becomes a failed row.
+fn assign_items(urls: &[String], items: Vec<ProviderFetchItem>) -> Vec<Option<ProviderFetchItem>> {
+    let mut slots: Vec<Option<ProviderFetchItem>> = items.into_iter().map(Some).collect();
+    let mut assigned: Vec<Option<ProviderFetchItem>> = urls.iter().map(|_| None).collect();
+    if slots.len() == urls.len() {
+        for (pos, slot) in slots.iter_mut().enumerate() {
+            assigned[pos] = slot.take();
         }
+        return assigned;
     }
-    if let Some(indices) = by_url.get(&normalize_url(requested)) {
-        for &i in indices {
-            if slots[i].is_some() {
-                return slots[i].take();
+
+    let mut by_url: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, slot) in slots.iter().enumerate() {
+        if let Some(url) = slot.as_ref().and_then(|i| i.url.as_deref()) {
+            if !url.trim().is_empty() {
+                by_url.entry(normalize_url(url)).or_default().push(idx);
             }
         }
     }
-    None
+    for (pos, url) in urls.iter().enumerate() {
+        if let Some(indices) = by_url.get(&normalize_url(url)) {
+            for &i in indices {
+                if slots[i].is_some() {
+                    assigned[pos] = slots[i].take();
+                    break;
+                }
+            }
+        }
+    }
+
+    let remaining: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].is_some()).collect();
+    let unmatched: Vec<usize> = (0..urls.len()).filter(|&i| assigned[i].is_none()).collect();
+    if !remaining.is_empty() && remaining.len() == unmatched.len() {
+        for (pos, idx) in unmatched.into_iter().zip(remaining) {
+            assigned[pos] = slots[idx].take();
+        }
+    }
+    assigned
 }
 
 /// Run typed extraction for one URL list. Never fails because one URL
@@ -650,19 +671,10 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
     );
     deps.metrics.record_provider(ROUTE_EXTRACT, backend);
 
-    // Index the response by URL so redirects still match the request.
-    let mut by_url: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, item) in items.iter().enumerate() {
-        if let Some(url) = item.url.as_deref().filter(|u| !u.trim().is_empty()) {
-            by_url.entry(normalize_url(url)).or_default().push(idx);
-        }
-    }
-    let mut slots: Vec<Option<ProviderFetchItem>> = items.into_iter().map(Some).collect();
-    let positional = slots.len() == urls.len();
+    let assigned = assign_items(&urls, items);
 
     let mut profiles = Vec::with_capacity(urls.len());
-    for (position, requested) in urls.iter().enumerate() {
-        let item = take_item_for(requested, position, &mut slots, &by_url, positional);
+    for (requested, item) in urls.iter().zip(assigned) {
         profiles.push(profile_one(deps, requested, item, &profile, &schema, &names).await);
     }
     let failed = profiles.iter().filter(|p| p.status == "failed").count();
@@ -1473,7 +1485,10 @@ async fn page_changes(
                     None,
                 ) {
                     Ok(id) => {
-                        if let Err(e) = deps.store.watch_item_put(&watch.id, &item_id, &id) {
+                        if let Err(e) = deps
+                            .store
+                            .watch_item_put(deps.agent, &watch.id, &item_id, &id)
+                        {
                             tracing::warn!(event = "watch_item_save_failed", error = %e, "watch");
                         }
                         id
@@ -1559,7 +1574,10 @@ async fn topic_changes(
                     None,
                 ) {
                     Ok(id) => {
-                        if let Err(e) = deps.store.watch_item_put(&watch.id, &item_id, &id) {
+                        if let Err(e) = deps
+                            .store
+                            .watch_item_put(deps.agent, &watch.id, &item_id, &id)
+                        {
                             tracing::warn!(event = "watch_item_save_failed", error = %e, "watch");
                         }
                         id
@@ -2019,9 +2037,56 @@ mod tests {
         assert!(capture.contains("Source: https://rival.example/pricing"));
     }
 
-    /// The published schema must mark every field the payload can emit as
-    /// null, so a client that validates responses does not reject a real
-    /// failed URL or a final page.
+    /// The provider answers in request order, so a reordered equal batch is
+    /// paired by position, a shorter batch falls back to URL matching even
+    /// when the reported URL differs by a trailing slash, and a genuinely
+    /// ambiguous leftover is left unclaimed instead of guessed.
+    #[test]
+    fn items_are_assigned_to_the_request_that_asked_for_them() {
+        let item = |url: &str| crate::upstream::ProviderFetchItem {
+            url: Some(url.to_string()),
+            title: None,
+            content: url.to_string(),
+            truncated: false,
+            error: None,
+            structured: None,
+            answer_error: None,
+        };
+        let urls = vec![
+            "https://a.example".to_string(),
+            "https://b.example".to_string(),
+        ];
+
+        let ordered = assign_items(
+            &urls,
+            vec![item("https://b.example"), item("https://a.example")],
+        );
+        assert_eq!(ordered[0].as_ref().unwrap().content, "https://b.example");
+        assert_eq!(ordered[1].as_ref().unwrap().content, "https://a.example");
+
+        let redirected = assign_items(&urls, vec![item("https://a.example/")]);
+        assert_eq!(
+            redirected[0].as_ref().unwrap().content,
+            "https://a.example/"
+        );
+        assert!(redirected[1].is_none(), "the unanswered URL has no item");
+
+        // Counts differ and no reported URL matches: nothing may be
+        // guessed, so every row stays unanswered.
+        let three = vec![
+            "https://a.example".to_string(),
+            "https://b.example".to_string(),
+            "https://c.example".to_string(),
+        ];
+        let ambiguous = assign_items(
+            &three,
+            vec![item("https://other.example"), item("https://third.example")],
+        );
+        assert!(
+            ambiguous.iter().all(Option::is_none),
+            "no guessing when counts and URLs both disagree"
+        );
+    }
     #[test]
     fn published_schema_allows_the_nulls_the_payload_emits() {
         let spec = crate::docs::openapi_json();
