@@ -590,10 +590,7 @@ fn normalize_url(url: &str) -> String {
     let Some((scheme, rest)) = t.split_once("://") else {
         return t.trim_end_matches('/').to_string();
     };
-    let split_at = [rest.find('/'), rest.find('?')]
-        .into_iter()
-        .flatten()
-        .min();
+    let split_at = [rest.find('/'), rest.find('?')].into_iter().flatten().min();
     let (authority, path) = match split_at {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
