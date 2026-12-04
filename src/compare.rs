@@ -567,8 +567,25 @@ fn profile_error(code: &str, message: impl Into<String>) -> FieldError {
 
 /// Compare two URLs the way a redirect-tolerant matcher should: case and
 /// a trailing slash are not meaningful differences for this lookup.
+/// Normalize a URL for matching: scheme and host are case-insensitive, the
+/// path is not, so only those two are lowercased and a trailing slash is
+/// dropped. Two pages that differ only in path case therefore never
+/// collapse into one key.
 fn normalize_url(url: &str) -> String {
-    url.trim().trim_end_matches('/').to_ascii_lowercase()
+    let t = url.trim();
+    let Some((scheme, rest)) = t.split_once("://") else {
+        return t.trim_end_matches('/').to_string();
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    format!(
+        "{}://{}{}",
+        scheme.to_ascii_lowercase(),
+        authority.to_ascii_lowercase(),
+        path.trim_end_matches('/')
+    )
 }
 
 /// Hand each requested URL the provider item that belongs to it.
@@ -861,9 +878,17 @@ async fn profile_one(
         &status,
     );
     // A row that could not be stored has no profile_id, so the caller must
-    // not be told "ok": report the storage error against this URL.
-    let (profile_id, status, error) = match stored {
-        Ok(row) => (row.id, status, error),
+    // not be told "ok": report the storage error against this URL. A row
+    // that was stored reports the citations that were actually committed
+    // (a capture purged mid-request leaves none), never the pre-insert view.
+    let (profile_id, status, error, evidence_id, fields) = match stored {
+        Ok(row) => (
+            row.id,
+            status,
+            error,
+            row.evidence_id,
+            parse_fields(&row.fields_json),
+        ),
         Err(e) => {
             tracing::warn!(event = "profile_save_failed", error = %e, "profiles");
             (
@@ -873,6 +898,8 @@ async fn profile_one(
                     "profile_save_failed",
                     format!("the profile row could not be stored: {}", e),
                 )),
+                None,
+                fields,
             )
         }
     };
@@ -1485,11 +1512,18 @@ async fn page_changes(
                     None,
                 ) {
                     Ok(id) => {
+                        // The mapping is what makes a later poll idempotent:
+                        // if it is not stored, stop before the cursor moves
+                        // and let the retry serve this change again.
                         if let Err(e) = deps
                             .store
                             .watch_item_put(deps.agent, &watch.id, &item_id, &id)
                         {
                             tracing::warn!(event = "watch_item_save_failed", error = %e, "watch");
+                            return Err(CoreError::upstream(format!(
+                                "could not record change {} for this watch; retry this page with the same cursor: {}",
+                                item_id, e
+                            )));
                         }
                         id
                     }
@@ -1574,11 +1608,18 @@ async fn topic_changes(
                     None,
                 ) {
                     Ok(id) => {
+                        // The mapping is what makes a later poll idempotent:
+                        // if it is not stored, stop before the cursor moves
+                        // and let the retry serve this change again.
                         if let Err(e) = deps
                             .store
                             .watch_item_put(deps.agent, &watch.id, &item_id, &id)
                         {
                             tracing::warn!(event = "watch_item_save_failed", error = %e, "watch");
+                            return Err(CoreError::upstream(format!(
+                                "could not record change {} for this watch; retry this page with the same cursor: {}",
+                                item_id, e
+                            )));
                         }
                         id
                     }
@@ -2035,6 +2076,44 @@ mod tests {
         assert!(capture.contains("Enterprise price raised"));
         assert!(capture.contains("- + $999"));
         assert!(capture.contains("Source: https://rival.example/pricing"));
+    }
+
+    /// Scheme and host are case-insensitive, the path is not: two pages that
+    /// differ only in path case must not collapse into one matching key.
+    #[test]
+    fn url_normalization_keeps_path_case() {
+        assert_eq!(
+            normalize_url("HTTPS://Example.COM/A/"),
+            "https://example.com/A"
+        );
+        assert_ne!(
+            normalize_url("https://example.com/A"),
+            normalize_url("https://example.com/a")
+        );
+        assert_eq!(
+            normalize_url("https://example.com"),
+            normalize_url("https://example.com/")
+        );
+
+        let urls = vec![
+            "https://x.example/A".to_string(),
+            "https://x.example/a".to_string(),
+        ];
+        let item = crate::upstream::ProviderFetchItem {
+            url: Some("https://x.example/a/".to_string()),
+            title: None,
+            content: "later page".to_string(),
+            truncated: false,
+            error: None,
+            structured: None,
+            answer_error: None,
+        };
+        let assigned = assign_items(&urls, vec![item]);
+        assert!(
+            assigned[0].is_none(),
+            "the capital-path URL must not take the lowercase page"
+        );
+        assert_eq!(assigned[1].as_ref().unwrap().content, "later page");
     }
 
     /// The provider answers in request order, so a reordered equal batch is
