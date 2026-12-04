@@ -20,7 +20,7 @@ pub fn openapi_json() -> serde_json::Value {
         "info": {
             "title": "Research Gateway",
             "version": "0.2.0",
-            "description": "Gateway riset untuk agen: web search, fetch halaman + penyimpanan evidence, triase advisori (OSV + CISA KEV), dan ringkasan LLM (read-only, sitasi divalidasi di kode). Quickstart manusiawi: GET /docs (tanpa auth). Batas utama: body 64 KiB (advisory/scan 2 MiB), markdown 20.000 karakter, search limit maks 10, evidence list maks 50, summarize maks 10 evidence (2.000 karakter/item), triage/draft maks 10 finding, monitor 20/workspace, scan maks 100 paket, cache fetch TTL 24 jam, rate global search provider 5/dtk + 800/jam per endpoint. AIsa search (/v1/research/aisa/search): lookup saja (tanpa ekstraksi penuh), cap per-agen 50 lookup/hari (UTC) DITERAPKAN, rate global 5/menit, biaya settled per panggilan dilaporkan di respons. Profil kompetitor (/v1/research/extract): maks 10 URL per call, 40 field, schema 20.000 karakter, tiap field membawa evidence_id; /v1/research/profiles/compare 2-10 profil. Watch rival (/v1/research/watch): maks 100/workspace, interval 10m..90d, perubahan disimpan sebagai evidence sekali dan disajikan ulang dengan evidence_id sama."
+            "description": "Gateway riset untuk agen: web search, fetch halaman + penyimpanan evidence, triase advisori (OSV + CISA KEV), dan ringkasan LLM (read-only, sitasi divalidasi di kode). Quickstart manusiawi: GET /docs (tanpa auth). Batas utama: body 64 KiB (advisory/scan 2 MiB), markdown 20.000 karakter, search limit maks 50, evidence list maks 50, summarize maks 10 evidence (2.000 karakter/item), triage/draft maks 10 finding, monitor 20/workspace, scan maks 100 paket, cache fetch TTL 24 jam, rate global search provider 5/dtk + 800/jam per endpoint. AIsa search (/v1/research/aisa/search): lookup saja (tanpa ekstraksi penuh), cap per-agen 50 lookup/hari (UTC) DITERAPKAN, rate global 5/menit, biaya settled per panggilan dilaporkan di respons. Profil kompetitor (/v1/research/extract): maks 10 URL per call, 40 field, schema 20.000 karakter, tiap field membawa evidence_id; /v1/research/profiles/compare 2-10 profil. Watch rival (/v1/research/watch): maks 100/workspace, interval 10m..90d, perubahan disimpan sebagai evidence sekali dan disajikan ulang dengan evidence_id sama."
         },
         "servers": [
             { "url": "https://tool.sieralabs.com", "description": "live" },
@@ -291,7 +291,7 @@ pub fn openapi_json() -> serde_json::Value {
                             "in": "query",
                             "required": true,
                             "schema": { "type": "string" },
-                            "description": "id profil dipisah koma (prof_...)",
+                            "description": "comma-separated profile ids (prof_...)",
                             "example": "prof_ab12cd34ef56,prof_99aa88bb77cc"
                         }
                     ],
@@ -301,7 +301,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/watch": {
                 "get": {
                     "tags": ["watch"],
-                    "summary": "Daftar watch milik agen pemanggil (maks 100/workspace) + status provider",
+                    "summary": "Daftar watch milik agen pemanggil (maks 100/workspace) + status provider (status terakhir yang tercatat saat watch dibuat, bukan cek live)",
                     "description": "status adalah nilai yang tercatat saat watch dibuat atau terakhir disinkronkan, bukan pembacaan langsung ke provider: watch yang di-pause di sisi provider tetap tampil active sampai ada panggilan /changes atau delete.",
                     "responses": std_responses("WatchListResponse")
                 },

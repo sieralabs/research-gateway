@@ -5042,6 +5042,8 @@ impl Store {
             .unwrap_or(0);
         Ok(EntityCounts { monitors, findings })
     }
+}
+
 // ---------------------------------------------------------------------------
 // Competitor profiles + rival watches (compare/track lane)
 // ---------------------------------------------------------------------------
@@ -5456,7 +5458,6 @@ impl Store {
             .map_err(|e| format!("watch item commit failed: {}", e))?;
         Ok(citation)
     }
-
 }
 
 #[cfg(test)]
