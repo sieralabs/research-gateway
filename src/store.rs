@@ -613,6 +613,9 @@ impl Store {
 
     /// Insert or replace a cache entry (called only after a successful
     /// upstream fetch with adequate content).
+    // The wide signature is intentional: one parameter per cache-row
+    // column keeps the SQL mapping explicit.
+    #[allow(clippy::too_many_arguments)]
     pub fn cache_put(
         &self,
         url_hash: &str,
@@ -697,7 +700,7 @@ impl Store {
             .map_err(|e| format!("credit select failed: {}", e))?;
 
         let used_this_cycle = match &row {
-            Some((c, used)) if c == &cycle => *used,
+            Some((c, used)) if *c == cycle => *used,
             _ => 0,
         };
 
@@ -894,6 +897,9 @@ impl Store {
     ///
     /// Fetched_at semantics (P1 cache fix): a REAL fetch stamps
     /// fetched_at = now on insert and on dedup refresh.
+    // The wide signature is intentional: one parameter per evidence
+    // column keeps the SQL mapping explicit.
+    #[allow(clippy::too_many_arguments)]
     pub fn evidence_put(
         &self,
         workspace: &str,
@@ -930,6 +936,9 @@ impl Store {
     /// (e.g. the evidence was deleted while the cache entry lived on).
     /// served_at is stamped "now" either way: the response was served
     /// now, and that is exactly what served_at records.
+    // The wide signature is intentional: one parameter per evidence
+    // column keeps the SQL mapping explicit.
+    #[allow(clippy::too_many_arguments)]
     pub fn evidence_put_preserving_fetch_time(
         &self,
         workspace: &str,
@@ -963,6 +972,9 @@ impl Store {
     /// `origin_fetched_at`: None = real fetch (fetched_at = now on insert
     /// AND refresh); Some(t) = cache hit (refresh keeps the existing
     /// fetched_at, insert uses t — the cache entry's original time).
+    // The wide signature is intentional: shared body of the two public
+    // evidence_put variants (one parameter per column).
+    #[allow(clippy::too_many_arguments)]
     fn evidence_put_inner(
         &self,
         workspace: &str,
@@ -1963,6 +1975,9 @@ impl Store {
     /// parsed fields stay NULL when the page did not clearly present
     /// them — nothing is ever guessed; raw_markdown keeps the page
     /// exactly as fetched.
+    // The wide signature is intentional: one parameter per scope
+    /// snapshot column keeps the SQL mapping explicit.
+    #[allow(clippy::too_many_arguments)]
     pub fn scope_put(
         &self,
         workspace: &str,
@@ -2096,6 +2111,9 @@ impl Store {
     }
 
     /// Insert a new disclosure case (status starts at "draf siap").
+    // The wide signature is intentional: one parameter per
+    /// disclosure-case field keeps the SQL mapping explicit.
+    #[allow(clippy::too_many_arguments)]
     pub fn disclosure_case_add(
         &self,
         workspace: &str,
@@ -2574,7 +2592,9 @@ impl Store {
         };
         if !updated {
             return match self.authorization_review_get(workspace, id) {
-                Some(row) => Err(AuthorizationReviewResolveError::AlreadyResolved(row)),
+                Some(row) => Err(AuthorizationReviewResolveError::AlreadyResolved(Box::new(
+                    row,
+                ))),
                 None => Err(AuthorizationReviewResolveError::NotFound),
             };
         }
@@ -3562,8 +3582,9 @@ pub enum AuthorizationReviewResolveError {
     /// The id does not exist in this workspace.
     NotFound,
     /// A human already resolved this row; the row as resolved is
-    /// carried along (the caller turns it into a 409).
-    AlreadyResolved(AuthorizationReview),
+    /// carried along (the caller turns it into a 409). Boxed to keep
+    /// the error enum small.
+    AlreadyResolved(Box<AuthorizationReview>),
 }
 
 /// One finding row (status + evidence_ids; advisory info comes via a
@@ -4326,7 +4347,7 @@ mod tests {
                 None, // truncated: not under test here
             )
             .unwrap();
-        let (rs, total) = store.evidence_search("vibe", "rust ownership", 10).unwrap();
+        let (_, total) = store.evidence_search("vibe", "rust ownership", 10).unwrap();
         assert_eq!(total, 2);
         let (rs, total) = store.evidence_search("vibe", "rust ownership", 1).unwrap();
         assert_eq!(total, 2);
@@ -4586,7 +4607,7 @@ mod tests {
             .finding_put("tester", "advrow-sweep", "pkg-sweep", "1.0")
             .unwrap();
         store
-            .finding_verify("tester", &finding, &[ev.clone()])
+            .finding_verify("tester", &finding, std::slice::from_ref(&ev))
             .unwrap();
         store
             .retention_policy_put("tester", "prog-sweep", 0, 7)

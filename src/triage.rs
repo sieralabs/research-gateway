@@ -304,22 +304,19 @@ pub fn parse_sbom(v: &Value) -> Result<(Vec<Pkg>, Vec<UnscannablePkg>), String> 
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .or_else(|| coords.as_ref().map(|c| c.ecosystem.to_string()));
-        if ecosystem.is_none() && purl.is_some() {
-            let unknown_ty = purl
-                .and_then(|p| p.strip_prefix("pkg:"))
-                .and_then(|t| t.split('/').next())
-                .unwrap_or("");
-            let reason = format!("ekosistem tidak dikenal dari purl: {}", unknown_ty);
-            if seen_unscannable.insert((
-                raw_name.unwrap_or(purl.unwrap()).to_string(),
-                reason.clone(),
-            )) {
-                unscannable.push(UnscannablePkg {
-                    name: raw_name.unwrap_or(purl.unwrap()).to_string(),
-                    reason,
-                });
+        if ecosystem.is_none() {
+            if let Some(purl) = purl {
+                let unknown_ty = purl
+                    .strip_prefix("pkg:")
+                    .and_then(|t| t.split('/').next())
+                    .unwrap_or("");
+                let reason = format!("ekosistem tidak dikenal dari purl: {}", unknown_ty);
+                let name = raw_name.unwrap_or(purl).to_string();
+                if seen_unscannable.insert((name.clone(), reason.clone())) {
+                    unscannable.push(UnscannablePkg { name, reason });
+                }
+                continue;
             }
-            continue;
         }
         // Fable QA v2 bug 2: a bare `group` field (no purl, no explicit
         // ecosystem) means Maven — the SBOM convention that carries a
@@ -421,6 +418,7 @@ fn classify_heading(line: &str) -> Option<&'static str> {
 /// - Sections following a heading mentioning "in scope" (scope_in),
 ///   "out of scope" (scope_out), or restrictions/rules/permissions
 ///   (restrictions) are captured verbatim until the next heading.
+///
 /// Nothing is guessed: unrecognized pages keep every field empty.
 pub fn parse_scope_markdown(md: &str) -> ScopeParsed {
     let lower = md.to_ascii_lowercase();
@@ -1888,6 +1886,9 @@ pub async fn advisory_scan(
 /// simulated failure in tests. `osv_query` Err (transport failure) or
 /// an unparsable response both degrade to feeds.osv.status "unknown"
 /// with every scannable package marked "failed" — never "clean".
+// The wide signature is intentional: the pipeline takes every feed
+// input explicitly so tests can inject each one.
+#[allow(clippy::too_many_arguments)]
 pub async fn scan_pipeline(
     deps: &Deps<'_>,
     osv: &OsvClient,
@@ -1940,6 +1941,9 @@ pub async fn scan_pipeline(
 /// separated so the detail-enrichment path stays pure and testable.
 /// Also builds the per-package scan list (P1 #3 (a)) and carries the
 /// feed states (P1 #3 (b)) into the response.
+// The wide signature is intentional: historical pipeline boundary kept
+// stable for tests and call sites.
+#[allow(clippy::too_many_arguments)]
 pub fn scan_from_hits(
     deps: &Deps<'_>,
     pkgs: &[Pkg],
@@ -2381,7 +2385,7 @@ pub fn report_draft(
             .joined
             .cve_id
             .clone()
-            .or_else(|| f.aliases.iter().cloned().find(|a| a.starts_with("CVE-")))
+            .or_else(|| f.aliases.iter().find(|&a| a.starts_with("CVE-")).cloned())
             .unwrap_or_else(|| META_UNAVAILABLE.into());
         // The KEV flag from finding_view already matches ALL CVE aliases.
         let kev_flag = f.kev;
@@ -4976,7 +4980,7 @@ mod tests {
             )
             .unwrap();
         h.store
-            .finding_verify("tester", &fid_b, &[ev_id.clone()])
+            .finding_verify("tester", &fid_b, std::slice::from_ref(&ev_id))
             .unwrap();
 
         let deps = h.deps();
@@ -5102,7 +5106,7 @@ mod tests {
             )
             .unwrap();
         h.store
-            .finding_verify("tester", &fid, &[ev_id.clone()])
+            .finding_verify("tester", &fid, std::slice::from_ref(&ev_id))
             .unwrap();
 
         let deps = h.deps();

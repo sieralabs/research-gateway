@@ -5,17 +5,17 @@
 //!   The key value is only ever used as a lookup; the agent NAME is what
 //!   gets logged.
 //! - Accepted credentials (canonical first, compatibility second):
-//!     Authorization: Bearer <per-agent key>
-//!     X-Api-Key: <per-agent key>
+//!   Authorization: Bearer <per-agent key>
+//!   X-Api-Key: <per-agent key>
 //!   Missing or wrong key -> 401 with the error shape. The agent Bearer
 //!   token is NEVER forwarded to any upstream.
 //! - Per agent per route: 10 requests/minute reference rate (fixed 60s
 //!   windows) — METRICS-ONLY (revised #2): requests are always counted
 //!   per agent and "over reference rate" is recorded as a metric, but
 //!   NOTHING is ever rejected.
-//! - Search provider global caps (enforced BEFORE any upstream call): 5 req/sec
-//!   + 800/hour per endpoint, search and fetch counted separately.
-//!   Exceeded -> 429 without calling upstream.
+//! - Search provider global caps (enforced BEFORE any upstream call):
+//!   5 req/sec + 800/hour per endpoint, search and fetch counted
+//!   separately. Exceeded -> 429 without calling upstream.
 //! - Firecrawl: 5 req/min + max 2 parallel scrapes (semaphore). Credits
 //!   (150/agent + 900 total per cycle) are reserved in SQLite (store.rs).
 //! - One log line per request: timestamp, agent NAME (never the key

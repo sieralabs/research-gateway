@@ -305,7 +305,7 @@ impl MuseBackend for MetaMuseClient {
                         .as_ref()
                         .map(|m| m.content.as_deref())
                         .unwrap_or(None)
-                        .map_or(true, |s| s.is_empty())
+                        .is_none_or(|s| s.is_empty())
                     {
                         tracing::warn!(
                             finish_reason = c.finish_reason.as_deref().unwrap_or(""),
@@ -618,10 +618,10 @@ fn normalize_task(task: Option<&str>) -> Result<&'static str, LlmError> {
 /// exist under the requesting agent's workspace is SKIPPED with a
 /// reason (unknown and foreign-workspace ids are indistinguishable —
 /// no existence leak); a call in which NO id resolves is a 400.
-fn load_evidence(
-    deps: &Deps<'_>,
-    ids: &[String],
-) -> Result<(Vec<Evidence>, Vec<String>, Vec<SkippedSource>), LlmError> {
+/// The loaded evidence, the processed ids, and the per-id skip reasons.
+type LoadedEvidence = (Vec<Evidence>, Vec<String>, Vec<SkippedSource>);
+
+fn load_evidence(deps: &Deps<'_>, ids: &[String]) -> Result<LoadedEvidence, LlmError> {
     let mut evidence = Vec::with_capacity(ids.len());
     let mut processed: Vec<String> = Vec::with_capacity(ids.len());
     let mut skipped: Vec<SkippedSource> = Vec::new();
@@ -1100,9 +1100,6 @@ mod tests {
                 calls: AtomicUsize::new(0),
             }
         }
-        fn ok(content: &str) -> Step {
-            Step::Ok(content.to_string())
-        }
     }
 
     impl MuseBackend for ScriptedMuse {
@@ -1422,7 +1419,7 @@ mod tests {
             program: None,
             markdown,
         };
-        let prompt = build_prompt(TASK_RINGKAS, &[], &[ev.clone()]);
+        let prompt = build_prompt(TASK_RINGKAS, &[], std::slice::from_ref(&ev));
         assert!(prompt.contains("ev_test12345678"), "id present");
         assert!(prompt.contains("https://example.com/a"), "url present");
         assert!(prompt.contains("AWAL-DOC"), "head kept");
@@ -1663,7 +1660,7 @@ mod tests {
         // The completion budget must exceed the observed reasoning burn
         // (1,998 tokens on the 2-evidence Fable prompt) with room for
         // the JSON reply.
-        assert!(MUSE_MAX_TOKENS > 4000, "reasoning needs headroom");
+        const { assert!(MUSE_MAX_TOKENS > 4000, "reasoning needs headroom") };
     }
 
     // ---------------------------------------------------------------------
@@ -1778,7 +1775,7 @@ mod tests {
 
         // Verify it with evidence, then draft: citations validated.
         h.store
-            .finding_verify("tester", &fid, &[ev_id.clone()])
+            .finding_verify("tester", &fid, std::slice::from_ref(&ev_id))
             .unwrap();
         let muse = MockMuse::ok(&format!(
             "{{\"ringkasan\":\"draf triase\",\"evidence_ids\":[\"{}\"],\"belum_diketahui\":[\"perlu cek aset\"]}}",

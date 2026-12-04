@@ -619,2635 +619,6 @@ fn query_param_decoded(uri: &axum::http::Uri, name: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn uri_with_query(q: &str) -> axum::http::Uri {
-        format!("/x?{}", q).parse().unwrap()
-    }
-
-    #[test]
-    fn query_param_decoded_handles_plus_and_percent() {
-        let uri = uri_with_query("workspace=vibe&status=temuan+terverifikasi");
-        assert_eq!(
-            query_param_decoded(&uri, "workspace").as_deref(),
-            Some("vibe")
-        );
-        assert_eq!(
-            query_param_decoded(&uri, "status").as_deref(),
-            Some("temuan terverifikasi")
-        );
-        let uri = uri_with_query("status=temuan%20terverifikasi");
-        assert_eq!(
-            query_param_decoded(&uri, "status").as_deref(),
-            Some("temuan terverifikasi")
-        );
-        let uri = uri_with_query("status=abc%zz");
-        assert_eq!(
-            query_param_decoded(&uri, "status").as_deref(),
-            Some("abc%zz")
-        );
-        assert_eq!(query_param_decoded(&uri, "missing"), None);
-    }
-
-    fn test_app() -> (Router, Arc<AppState>, String) {
-        // Unconfigured AIsa client (empty key) — matches the default
-        // AppState shape; the AIsa tests inject a configured one.
-        test_app_inner(Arc::new(aisa::AisaClient::new(
-            String::new(),
-            "https://api.aisa.one".to_string(),
-            "/search".to_string(),
-            aisa::AISA_DEFAULT_MAX_CALL_USD,
-            aisa::AISA_DEFAULT_AGENT_DAILY_CAP,
-        )))
-    }
-
-    fn test_app_inner(aisa: Arc<aisa::AisaClient>) -> (Router, Arc<AppState>, String) {
-        let unique = uuid::Uuid::new_v4();
-        let metrics = Arc::new(metrics::Metrics::new());
-        let keys_path = std::env::temp_dir().join(format!(
-            "rgw-main-keys-{}-{}.txt",
-            std::process::id(),
-            unique
-        ));
-        let key = "0123456789abcdef".to_string();
-        std::fs::write(&keys_path, format!("tester={}\n", key)).unwrap();
-        let auth_state =
-            Arc::new(auth::AuthState::load(keys_path.to_str().unwrap(), metrics.clone()).unwrap());
-        let _ = std::fs::remove_file(&keys_path);
-
-        let db_path =
-            std::env::temp_dir().join(format!("rgw-main-{}-{}.db", std::process::id(), unique));
-        let _ = std::fs::remove_file(&db_path);
-        let app_state = Arc::new(AppState {
-            limits: Arc::new(auth::UpstreamLimits::new()),
-            store: Arc::new(store::Store::open(db_path.to_str().unwrap()).unwrap()),
-            search: Arc::new(upstream::SearchProviderClient::new(
-                String::new(),
-                String::new(),
-                String::new(),
-            )),
-            firecrawl: Arc::new(upstream::FirecrawlClient::new(Vec::new())),
-            metrics,
-            singleflight: Arc::new(core::FetchFlight::new()),
-            osv: Arc::new(triage::OsvClient::new()),
-            kev: Arc::new(triage::KevClient::new()),
-            llm: Arc::new(llm::MetaMuseClient::new(String::new())),
-            aisa,
-        });
-        (build_app(auth_state, app_state.clone()), app_state, key)
-    }
-
-    async fn spawn_test_app() -> (String, String) {
-        let (base, key, _state) = spawn_test_app_with_state().await;
-        (base, key)
-    }
-
-    /// Like spawn_test_app, but hands back the AppState so a test can
-    /// seed the store directly (e.g. legacy rows that no HTTP route
-    /// can produce).
-    async fn spawn_test_app_with_state() -> (String, String, Arc<AppState>) {
-        let (app, state, key) = test_app();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (format!("http://{}", addr), key, state)
-    }
-
-    /// P0 policy-versions over HTTP: a TRUNCATED rule capture opens a
-    /// pending human review ("perlu baca sumber asli"), the report/draft
-    /// export is refused (409) while the review is pending, and a human
-    /// resolve lifts the gate.
-    #[tokio::test]
-    async fn policy_version_truncated_review_and_export_gate_over_http() {
-        let (base, key, state) = spawn_test_app_with_state().await;
-        let url = "https://yeswehack.com/programs/doctolib-public-bug-bounty-program";
-        // The copy as the gateway captured it: cut at the capture cap.
-        state.store.cache_put(
-            &store::Store::url_hash(url),
-            url,
-            None,
-            Some("Doctolib Public Bug Bounty"),
-            "# Doctolib policy\n\n## Rules\n- ...",
-            "search-public",
-            true,
-        );
-        let client = reqwest::Client::new();
-
-        // 1. Capture: truncated -> review opened.
-        let resp = client
-            .post(format!("{}/v1/research/policy-versions", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({
-                "program_name": "doctolib",
-                "source_url": url
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(
-            body["policy_version"]["status"],
-            serde_json::json!("truncated")
-        );
-        assert_eq!(body["policy_version"]["complete"], serde_json::json!(false));
-        assert_eq!(body["review_required"], serde_json::json!(true));
-        assert!(
-            body["review"]["required_action"]
-                .as_str()
-                .unwrap_or("")
-                .contains("perlu baca sumber asli"),
-            "review must tell the human to read the original source"
-        );
-        let review_id = body["review"]["id"].as_str().unwrap().to_string();
-
-        // 2. The review is listed as pending.
-        let resp = client
-            .get(format!("{}/v1/research/authorization-reviews", base))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body["pending"], serde_json::json!(1));
-        assert_eq!(body["reviews"][0]["id"], serde_json::json!(review_id));
-
-        // 3. The export is refused while the review is pending (409).
-        let resp = client
-            .post(format!("{}/v1/research/report/draft", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({ "finding_ids": ["f_x"] }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body["error"]["code"], serde_json::json!("conflict"));
-
-        // 4. A human resolves the review -> the gate lifts.
-        let resp = client
-            .post(format!(
-                "{}/v1/research/authorization-reviews/{}/resolve",
-                base, review_id
-            ))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({ "note": "sumber asli dibaca" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body["status"], serde_json::json!("resolved"));
-
-        // 5. The export now passes the gate (the unknown finding id
-        // 404s normally instead of the review conflict).
-        let resp = client
-            .post(format!("{}/v1/research/report/draft", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({ "finding_ids": ["f_x"] }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
-
-        // 6. The policy-versions list shows the version, zero pending.
-        let resp = client
-            .get(format!("{}/v1/research/policy-versions", base))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body["total"], serde_json::json!(1));
-        assert_eq!(body["pending_reviews"], serde_json::json!(0));
-        assert_eq!(
-            body["policy_versions"][0]["status"],
-            serde_json::json!("truncated")
-        );
-    }
-
-    /// Fable P0 #1 regression: EVERY LlmError variant maps to an
-    /// application/json envelope carrying a request_id — the gateway
-    /// never answers a summarize/draft failure with bare text/plain.
-    /// (A 502 seen as text/plain by a client therefore did not come
-    /// from these paths; with the retry + re-ask added, the transient
-    /// upstream failures that produced the 502s are also absorbed.)
-    #[tokio::test]
-    async fn llm_error_response_always_is_a_json_envelope_with_request_id() {
-        let cases = vec![
-            (llm::LlmError::NotConfigured, 503, "llm_not_configured"),
-            (
-                llm::LlmError::BadInput("task tidak dikenal".into()),
-                400,
-                "bad_input",
-            ),
-            (
-                llm::LlmError::NotFound("finding x not found".into()),
-                404,
-                "not_found",
-            ),
-            (llm::LlmError::BadOutput, 502, "llm_bad_output"),
-            (
-                llm::LlmError::RateLimited {
-                    retry_after_s: Some(30),
-                },
-                429,
-                "rate_limited",
-            ),
-            (llm::LlmError::Timeout, 504, "upstream_timeout"),
-            (
-                llm::LlmError::Upstream("muse upstream status 502".into()),
-                502,
-                "upstream_error",
-            ),
-        ];
-        for (err, status, code) in cases {
-            let request_id = uuid::Uuid::new_v4().to_string();
-            let resp = llm_error_response(&request_id, err);
-            assert_eq!(resp.status().as_u16(), status);
-            let content_type = resp
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            assert!(
-                content_type.starts_with("application/json"),
-                "{} content-type: {}",
-                code,
-                content_type
-            );
-            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-                .await
-                .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(
-                body["request_id"],
-                serde_json::json!(request_id),
-                "{}",
-                code
-            );
-            assert_eq!(body["error"]["code"], serde_json::json!(code));
-        }
-    }
-
-    /// Over HTTP: an unconfigured LLM answers 503 llm_not_configured as
-    /// the same JSON envelope with a fresh request_id (a resolvable
-    /// evidence id is needed first — unknown ids are 400 before the
-    /// backend is ever consulted).
-    #[tokio::test]
-    async fn summarize_unconfigured_answers_503_envelope_over_http() {
-        let (base, key) = spawn_test_app().await;
-        let client = reqwest::Client::new();
-
-        // Manual evidence upload (no upstream involved) -> an id that
-        // resolves in the tester's workspace.
-        let resp = client
-            .post(format!("{}/v1/research/evidence", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({
-                "url": "https://example.com/doc",
-                "title": "Dokumen uji",
-                "markdown": "isi dokumen uji"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let saved: serde_json::Value = resp.json().await.unwrap();
-        let ev_id = saved["id"]
-            .as_str()
-            .expect("manual upload returns id")
-            .to_string();
-
-        let resp = client
-            .post(format!("{}/v1/research/summarize", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({"evidence_ids": [ev_id]}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-        assert!(resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .starts_with("application/json"));
-        let body: serde_json::Value = resp.json().await.unwrap();
-        let request_id = body["request_id"].as_str().expect("request_id").to_string();
-        assert!(uuid::Uuid::parse_str(&request_id).is_ok());
-        assert_eq!(
-            body["error"]["code"],
-            serde_json::json!("llm_not_configured")
-        );
-    }
-
-    #[tokio::test]
-    async fn method_not_allowed_uses_error_envelope() {
-        let (base, key) = spawn_test_app().await;
-        let client = reqwest::Client::new();
-        let cases = [
-            ("/v1/research/evidence/search", "POST"),
-            ("/v1/research/monitor/mon_test", "DELETE"),
-        ];
-        let mut request_ids = Vec::new();
-
-        for (path, expected_allow) in cases {
-            let resp = client
-                .get(format!("{}{}", base, path))
-                .bearer_auth(&key)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(
-                resp.status(),
-                reqwest::StatusCode::METHOD_NOT_ALLOWED,
-                "{}",
-                path
-            );
-            assert_eq!(
-                resp.headers().get("allow").and_then(|v| v.to_str().ok()),
-                Some(expected_allow),
-                "{}",
-                path
-            );
-            let content_type = resp
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            assert!(
-                content_type.starts_with("application/json"),
-                "{} content-type: {}",
-                path,
-                content_type
-            );
-            let body: serde_json::Value = resp.json().await.unwrap();
-            let request_id = body["request_id"]
-                .as_str()
-                .expect("request_id must be a string")
-                .to_string();
-            assert!(uuid::Uuid::parse_str(&request_id).is_ok());
-            assert_eq!(
-                body["error"]["code"],
-                serde_json::json!("method_not_allowed")
-            );
-            assert_eq!(
-                body["error"]["message"],
-                serde_json::json!("method not allowed for this route")
-            );
-            assert!(body["error"].get("retry_after_s").is_none());
-            request_ids.push(request_id);
-        }
-        assert_ne!(request_ids[0], request_ids[1]);
-
-        let resp = client
-            .get(format!("{}{}", base, "/v1/research/evidence/search"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body["error"]["code"], serde_json::json!("unauthorized"));
-    }
-
-    /// P1 #4: GET /docs is served WITHOUT auth (a new agent must be able
-    /// to read the quickstart before it has a key) and contains the
-    /// essentials: both auth headers, the exact limits, freshness,
-    /// envelope + status codes, the endpoint list, and the full
-    /// end-to-end example flow.
-    #[tokio::test]
-    async fn docs_served_without_auth_and_contains_quickstart_essentials() {
-        let (base, _key) = spawn_test_app().await;
-        let client = reqwest::Client::new();
-
-        let resp = client.get(format!("{}/docs", base)).send().await.unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        assert!(
-            resp.headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .starts_with("text/html"),
-            "docs must be HTML"
-        );
-        let body = resp.text().await.unwrap();
-        for keyword in [
-            "Authorization: Bearer",
-            "X-Api-Key",
-            "request_id",
-            "retry_after_s",
-            "max_age_s",
-            // exact limits, straight from the code
-            "65.536",
-            "20.000",
-            "2.000",
-            "2 MiB",
-            "100",
-            "50",
-            "20",
-            "10",
-            "5 req/detik",
-            "800",
-            "86.400",
-            // endpoint list + example flow
-            "/v1/research/search",
-            "/v1/research/aisa/search",
-            "/v1/research/fetch",
-            "/v1/research/evidence",
-            "/v1/research/monitor",
-            "/v1/research/scope",
-            "/v1/research/policy-versions",
-            "/v1/research/authorization-reviews",
-            "/v1/research/advisory/scan",
-            "/v1/research/advisory/verify",
-            "/v1/research/advisory/findings",
-            "/v1/research/report/draft",
-            "/v1/research/summarize",
-            "/v1/research/triage/draft",
-            "evidence_id",
-            "finding_id",
-            "temuan terverifikasi",
-            "Contoh alur",
-        ] {
-            assert!(body.contains(keyword), "docs must mention {:?}", keyword);
-        }
-    }
-
-    /// P2 DM 159: every documented operation's 200 response now carries
-    /// an application/json schema $ref (the three public routes carry the
-    /// right content type instead), every $ref in the spec resolves, and
-    /// every 200 response schema documents request_id.
-    #[tokio::test]
-    async fn openapi_response_schemas_complete_and_refs_resolve() {
-        let (base, _key) = spawn_test_app().await;
-        let client = reqwest::Client::new();
-        let resp = client
-            .get(format!("{}/openapi.json", base))
-            .send()
-            .await
-            .unwrap();
-        let spec: serde_json::Value = resp.json().await.unwrap();
-
-        // Every $ref pointer in the whole spec must resolve.
-        fn collect_refs(v: &serde_json::Value, out: &mut Vec<String>) {
-            match v {
-                serde_json::Value::Object(map) => {
-                    if let Some(r) = map.get("$ref") {
-                        if let Some(s) = r.as_str() {
-                            out.push(s.to_string());
-                        }
-                    }
-                    for child in map.values() {
-                        collect_refs(child, out);
-                    }
-                }
-                serde_json::Value::Array(items) => {
-                    for child in items {
-                        collect_refs(child, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-        fn resolve<'a>(
-            spec: &'a serde_json::Value,
-            pointer: &str,
-        ) -> Option<&'a serde_json::Value> {
-            let mut cur = spec;
-            for token in pointer.trim_start_matches("#/").split('/') {
-                cur = cur.get(token)?;
-            }
-            Some(cur)
-        }
-        let mut refs = Vec::new();
-        collect_refs(&spec, &mut refs);
-        assert!(!refs.is_empty(), "spec must contain $refs");
-        for r in &refs {
-            assert!(
-                resolve(&spec, r).is_some(),
-                "unresolved $ref {:?} in spec",
-                r
-            );
-        }
-
-        // The public routes document the right content type, not schemas.
-        assert!(
-            spec["paths"]["/healthz"]["get"]["responses"]["200"]["content"]["application/json"]
-                .is_object(),
-            "/healthz 200 must be application/json"
-        );
-        assert!(
-            spec["paths"]["/docs"]["get"]["responses"]["200"]["content"]["text/html"].is_object(),
-            "/docs 200 must be text/html"
-        );
-        assert!(
-            spec["paths"]["/openapi.json"]["get"]["responses"]["200"]["content"]
-                ["application/json"]
-                .is_object(),
-            "/openapi.json 200 must be application/json"
-        );
-
-        // Every documented operation 200 under /v1/ references a
-        // response schema that exists and requires request_id.
-        for (path, item) in spec["paths"].as_object().unwrap() {
-            if matches!(path.as_str(), "/healthz" | "/docs" | "/openapi.json") {
-                continue;
-            }
-            for (method, op) in item.as_object().unwrap() {
-                if !matches!(method.as_str(), "get" | "post" | "patch" | "delete") {
-                    continue;
-                }
-                let resp200 = &op["responses"]["200"];
-                let schema = &resp200["content"]["application/json"]["schema"];
-                let ref_name = schema["$ref"].as_str().unwrap_or_else(|| {
-                    panic!("{} {} 200 must reference a response schema", method, path)
-                });
-                let target = resolve(&spec, ref_name).unwrap_or_else(|| {
-                    panic!("unresolved ref {} for {} {}", ref_name, method, path)
-                });
-                fn mentions_request_id(v: &serde_json::Value) -> bool {
-                    v.get("request_id").is_some()
-                        || v.as_object()
-                            .map(|m| {
-                                m.values().any(mentions_request_id)
-                                    || m.get("allOf")
-                                        .and_then(|a| a.as_array())
-                                        .map(|arr| arr.iter().any(mentions_request_id))
-                                        .unwrap_or(false)
-                            })
-                            .unwrap_or(false)
-                }
-                assert!(
-                    mentions_request_id(target),
-                    "{} {} response schema {} must document request_id",
-                    method,
-                    path,
-                    ref_name
-                );
-            }
-        }
-    }
-
-    /// P1 #4: GET /openapi.json without auth is valid JSON with the
-    /// main paths, both security schemes, and limits consistent with
-    /// /docs.
-    #[tokio::test]
-    async fn openapi_json_is_valid_and_lists_main_paths() {
-        let (base, _key) = spawn_test_app().await;
-        let client = reqwest::Client::new();
-
-        let resp = client
-            .get(format!("{}/openapi.json", base))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        assert!(resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .starts_with("application/json"));
-        let spec: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(spec["openapi"], serde_json::json!("3.0.3"));
-        assert!(
-            spec["components"]["securitySchemes"]["bearerAuth"].is_object(),
-            "bearerAuth security scheme"
-        );
-        assert!(
-            spec["components"]["securitySchemes"]["apiKeyHeader"]["name"]
-                == serde_json::json!("X-Api-Key"),
-            "X-Api-Key security scheme"
-        );
-        for path in [
-            "/healthz",
-            "/docs",
-            "/openapi.json",
-            "/v1/research/search",
-            "/v1/research/aisa/search",
-            "/v1/research/fetch",
-            "/v1/research/metrics",
-            "/v1/research/evidence",
-            "/v1/research/evidence/search",
-            "/v1/research/evidence/intake-review",
-            "/v1/research/evidence/{id}",
-            "/v1/research/monitor",
-            "/v1/research/monitor/{id}",
-            "/v1/research/monitor/{id}/check",
-            "/v1/research/scope",
-            "/v1/research/scope/{id}",
-            "/v1/research/advisory/scan",
-            "/v1/research/advisory/verify",
-            "/v1/research/advisory/findings",
-            "/v1/research/report/draft",
-            "/v1/research/summarize",
-            "/v1/research/triage/draft",
-            "/v1/research/disclosure-cases",
-            "/v1/research/disclosure-cases/{id}",
-            "/v1/research/disclosure-cases/{id}/export",
-        ] {
-            assert!(
-                spec["paths"][path].is_object(),
-                "openapi must list path {:?}",
-                path
-            );
-        }
-        // Limits consistent with the code and /docs.
-        assert_eq!(
-            spec["components"]["schemas"]["FetchRequest"]["properties"]["max_age_s"]["maximum"],
-            serde_json::json!(86400)
-        );
-        assert_eq!(
-            spec["components"]["schemas"]["SummarizeRequest"]["properties"]["evidence_ids"]
-                ["maxItems"],
-            serde_json::json!(10)
-        );
-        // The docs routes are the only ones with security: [] (no auth).
-        assert!(
-            spec["paths"]["/docs"]["get"]["security"] == serde_json::json!([]),
-            "docs route must be marked unauthenticated"
-        );
-    }
-
-    /// Minimal JSON Schema checker for the constructs the spec uses
-    /// ($ref, allOf, type, nullable, required, properties, items).
-    /// `format` is ignored. Used by the contract test below to prove
-    /// the live responses validate against the published schemas.
-    fn schema_validate(
-        spec: &serde_json::Value,
-        schema: &serde_json::Value,
-        value: &serde_json::Value,
-        path: &str,
-        errors: &mut Vec<String>,
-    ) {
-        if let Some(reference) = schema.get("$ref").and_then(|v| v.as_str()) {
-            let mut cur = spec;
-            for token in reference.trim_start_matches("#/").split('/') {
-                cur = &cur[token];
-            }
-            schema_validate(spec, cur, value, path, errors);
-            return;
-        }
-        if let Some(subs) = schema.get("allOf").and_then(|v| v.as_array()) {
-            for sub in subs {
-                schema_validate(spec, sub, value, path, errors);
-            }
-        }
-        if let Some(expected) = schema.get("type").and_then(|v| v.as_str()) {
-            let type_ok = match expected {
-                "object" => value.is_object(),
-                "array" => value.is_array(),
-                "string" => value.is_string(),
-                "integer" => value.is_i64() || value.is_u64(),
-                "number" => value.is_number(),
-                "boolean" => value.is_boolean(),
-                other => panic!("unsupported type {} in test validator", other),
-            };
-            // OpenAPI 3.0 nullability: null passes only with nullable.
-            let nullable = schema
-                .get("nullable")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if !type_ok && !(value.is_null() && nullable) {
-                errors.push(format!(
-                    "{}: expected type {}, got {}",
-                    path, expected, value
-                ));
-            }
-        }
-        if let Some(required) = schema.get("required").and_then(|v| v.as_array()) {
-            for name in required.iter().filter_map(|v| v.as_str()) {
-                let present = value
-                    .as_object()
-                    .map(|m| m.contains_key(name))
-                    .unwrap_or(false);
-                if !present {
-                    errors.push(format!("{}: missing required property {:?}", path, name));
-                }
-            }
-        }
-        if let (Some(props), Some(obj)) = (
-            schema.get("properties").and_then(|v| v.as_object()),
-            value.as_object(),
-        ) {
-            for (name, sub) in props {
-                if let Some(v) = obj.get(name) {
-                    schema_validate(spec, sub, v, &format!("{}.{}", path, name), errors);
-                }
-            }
-        }
-        if let (Some(items), Some(arr)) = (schema.get("items"), value.as_array()) {
-            for (i, v) in arr.iter().enumerate() {
-                schema_validate(spec, items, v, &format!("{}[{}]", path, i), errors);
-            }
-        }
-    }
-
-    /// P2 DM 163: when a capture's completeness is unknown (legacy rows
-    /// stored before the truncated flag existed) the API answers
-    /// `truncated: null` — never false. The OpenAPI schemas must accept
-    /// that: nullable: true on FetchResponse.truncated, Evidence.truncated
-    /// and Citation.truncated. This contract test seeds a legacy row,
-    /// exercises the live report/draft and evidence GET responses, and
-    /// validates them against the schemas served by /openapi.json. On
-    /// the old schemas (plain type: boolean) the null truncated values
-    /// fail validation, proving the fix.
-    #[tokio::test]
-    async fn openapi_nullable_truncated_matches_live_null_responses() {
-        // Legacy evidence row (truncated = None) seeded directly in the
-        // store — the only way this state arises; no HTTP route
-        // produces it anymore.
-        let (base, key, state) = spawn_test_app_with_state().await;
-        let adv_id = state
-            .store
-            .advisory_put(
-                "tester",
-                "GHSA-null",
-                Some("CVE-2026-4444"),
-                Some("crates.io"),
-                "tokio",
-                None,
-                Some("HIGH"),
-                None,
-                Some("nullable truncated finding"),
-                None,
-                "osv",
-                None,
-            )
-            .unwrap();
-        let (fid, _) = state
-            .store
-            .finding_put("tester", &adv_id, "tokio", "1.0.0")
-            .unwrap();
-        let ev_id = state
-            .store
-            .evidence_put(
-                "tester",
-                "poc body",
-                "https://target.example/legacy",
-                None,
-                Some("PoC"),
-                None,
-                None,
-                "manual",
-                "poc body",
-                None, // legacy row: completeness unknown — truncated stays null
-            )
-            .unwrap();
-        state
-            .store
-            .finding_verify("tester", &fid, &[ev_id.clone()])
-            .unwrap();
-
-        let client = reqwest::Client::new();
-        let spec: serde_json::Value = client
-            .get(format!("{}/openapi.json", base))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-
-        // The three truncated fields must be nullable booleans.
-        for schema_name in ["FetchResponse", "Evidence", "Citation"] {
-            let truncated = &spec["components"]["schemas"][schema_name]["properties"]["truncated"];
-            assert_eq!(
-                truncated["type"],
-                serde_json::json!("boolean"),
-                "{}.truncated must stay type boolean",
-                schema_name
-            );
-            assert_eq!(
-                truncated["nullable"],
-                serde_json::json!(true),
-                "{}.truncated must accept null (API returns null when unknown)",
-                schema_name
-            );
-        }
-
-        // Live POST /v1/research/report/draft: citations[0].truncated is
-        // null (NOT false) and the whole response validates against
-        // ReportDraftResponse.
-        let draft: serde_json::Value = client
-            .post(format!("{}/v1/research/report/draft", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({ "finding_ids": [fid] }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(draft["draft_markdown"].as_str().is_some(), true);
-        assert!(
-            draft["citations"][0]["truncated"].is_null(),
-            "unknown truncated must be returned as null, never coerced to false"
-        );
-
-        // Live GET /v1/research/evidence/{id}: truncated is null (NOT
-        // false) and the response validates against EvidenceResponse.
-        let evidence: serde_json::Value = client
-            .get(format!("{}/v1/research/evidence/{}", base, ev_id))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(evidence["id"].as_str(), Some(ev_id.as_str()));
-        assert!(
-            evidence["truncated"].is_null(),
-            "unknown truncated must be returned as null, never coerced to false"
-        );
-
-        // FetchResponse cannot produce a null truncated over HTTP
-        // anymore (every fetch knows its outcome), but the same legacy
-        // unknown state is contractual: validate a truncated:null
-        // fixture against the published schema.
-        let fetch_fixture = serde_json::json!({
-            "provider": "search",
-            "url": "https://target.example/legacy",
-            "markdown": "poc body",
-            "truncated": null,
-            "cached": false,
-            "request_id": "00000000-0000-0000-0000-000000000000"
-        });
-
-        // Validate all three live/fixture payloads against the schemas
-        // actually served by /openapi.json.
-        let mut errors = Vec::new();
-        schema_validate(
-            &spec,
-            &spec["components"]["schemas"]["ReportDraftResponse"],
-            &draft,
-            "draft",
-            &mut errors,
-        );
-        schema_validate(
-            &spec,
-            &spec["components"]["schemas"]["EvidenceResponse"],
-            &evidence,
-            "evidence",
-            &mut errors,
-        );
-        schema_validate(
-            &spec,
-            &spec["components"]["schemas"]["FetchResponse"],
-            &fetch_fixture,
-            "fetch",
-            &mut errors,
-        );
-        assert!(
-            errors.is_empty(),
-            "live responses with truncated:null must validate against the OpenAPI schemas: {:?}",
-            errors
-        );
-    }
-
-    /// P1 #4: the documentation routes do not disturb the existing
-    /// routes: /healthz still answers, /v1/* still requires auth, an
-    /// unknown path still gets the JSON 404 envelope, and a wrong
-    /// method on a docs route gets the JSON 405 envelope (never bare
-    /// text).
-    #[tokio::test]
-    async fn docs_routes_do_not_disturb_existing_routes() {
-        let (base, key) = spawn_test_app().await;
-        let client = reqwest::Client::new();
-
-        let resp = client
-            .get(format!("{}/healthz", base))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(
-            resp.json::<serde_json::Value>().await.unwrap()["status"],
-            serde_json::json!("ok")
-        );
-
-        // /v1/* still requires auth.
-        let resp = client
-            .post(format!("{}/v1/research/search", base))
-            .json(&serde_json::json!({"query": "x"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
-
-        // Unknown path -> JSON 404 envelope with request_id.
-        let resp = client
-            .get(format!("{}/v1/unknown", base))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert!(uuid::Uuid::parse_str(body["request_id"].as_str().unwrap()).is_ok());
-        assert_eq!(body["error"]["code"], serde_json::json!("not_found"));
-
-        // Wrong method on a docs route -> JSON 405 envelope.
-        let resp = client.post(format!("{}/docs", base)).send().await.unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert!(uuid::Uuid::parse_str(body["request_id"].as_str().unwrap()).is_ok());
-        assert_eq!(
-            body["error"]["code"],
-            serde_json::json!("method_not_allowed")
-        );
-    }
-
-    // -------------------------------------------------------------------
-    // AIsa search provider (/v1/research/aisa/search)
-    // -------------------------------------------------------------------
-
-    /// Spawn the app with a CONFIGURED AIsa client (the same shape the
-    /// aisa tests need: real-looking key, mock base URL).
-    async fn spawn_test_app_with_aisa(client: Arc<aisa::AisaClient>) -> (String, String) {
-        let (app, _state, key) = test_app_inner(client);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (format!("http://{}", addr), key)
-    }
-
-    /// A local mock of the AIsa upstream (POST the configured search route).
-    /// Records every Authorization / X-AISA-Max-Price-USD header pair and
-    /// request body it saw; answers with `status`, the given response
-    /// headers and the given JSON body.
-    async fn spawn_mock_aisa(
-        status: u16,
-        response_headers: Vec<(String, String)>,
-        body: serde_json::Value,
-    ) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
-        use axum::response::IntoResponse;
-        let seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen_req = seen.clone();
-        let app = axum::Router::new().route(
-            "/search",
-            axum::routing::post(
-                move |headers: axum::http::HeaderMap, req: axum::Json<serde_json::Value>| {
-                    let seen_req = seen_req.clone();
-                    async move {
-                        seen_req.lock().unwrap().push(json!({
-                            "authorization": headers
-                                .get("authorization")
-                                .and_then(|v| v.to_str().ok()),
-                            "x_aisa_max_price_usd": headers
-                                .get("x-aisa-max-price-usd")
-                                .and_then(|v| v.to_str().ok()),
-                            "body": req.0,
-                        }));
-                        let mut resp = (
-                            axum::http::StatusCode::from_u16(status).unwrap(),
-                            axum::Json(body),
-                        )
-                            .into_response();
-                        for (k, v) in response_headers {
-                            resp.headers_mut().insert(
-                                k.parse::<axum::http::HeaderName>().unwrap(),
-                                v.parse::<axum::http::HeaderValue>().unwrap(),
-                            );
-                        }
-                        resp
-                    }
-                },
-            ),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (format!("http://{}", addr), seen)
-    }
-
-    /// A canned successful AIsa answer (search response shape).
-    fn aisa_ok_body() -> serde_json::Value {
-        json!({
-            "query": "acme smartwatch complaints",
-            "request_id": "aisa-req-1",
-            "response_time": 1234,
-            "results": [
-                {
-                    "title": "Acme watch stopped after a week - Reddit",
-                    "url": "https://www.reddit.com/r/smartwatch/comments/1/acme_stopped",
-                    "content": "My Acme watch died after 7 days. Support ignored me for weeks.",
-                    "score": 0.97
-                },
-                {
-                    "title": "Acme Smartwatch review - Trustpilot",
-                    "url": "https://www.trustpilot.com/review/acme.example",
-                    "content": "Complaints about battery life and the refund process.",
-                    "score": 0.88
-                }
-            ]
-        })
-    }
-
-    /// Unconfigured (AISA_API_KEY empty) -> 503 aisa_not_configured in
-    /// the shared JSON envelope — and NO upstream call is attempted.
-    #[tokio::test]
-    async fn aisa_search_unconfigured_answers_503_envelope() {
-        let (base, key) = spawn_test_app().await;
-        let client = reqwest::Client::new();
-        let resp = client
-            .post(format!("{}/v1/research/aisa/search", base))
-            .bearer_auth(&key)
-            .json(&json!({"query": "acme complaints"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-        assert!(resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .starts_with("application/json"));
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert!(uuid::Uuid::parse_str(body["request_id"].as_str().unwrap()).is_ok());
-        assert_eq!(
-            body["error"]["code"],
-            serde_json::json!("aisa_not_configured")
-        );
-        assert!(body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("AISA_API_KEY"));
-    }
-
-    /// The route requires auth like every /v1/* route (401 without a
-    /// key, before any AIsa logic runs).
-    #[tokio::test]
-    async fn aisa_search_requires_auth() {
-        let (base, _key) = spawn_test_app().await;
-        let client = reqwest::Client::new();
-        let resp = client
-            .post(format!("{}/v1/research/aisa/search", base))
-            .json(&json!({"query": "x"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body["error"]["code"], serde_json::json!("unauthorized"));
-    }
-
-    /// Input validation: empty query and out-of-range limit are 400
-    /// bad_input — and never reach the upstream.
-    #[tokio::test]
-    async fn aisa_search_validates_query_and_limit() {
-        let (mock_base, seen) = spawn_mock_aisa(200, vec![], aisa_ok_body()).await;
-        let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
-            "aisa-test-key".into(),
-            mock_base,
-            "/search".into(),
-            0.05,
-            50,
-        )))
-        .await;
-        let client = reqwest::Client::new();
-        for bad in [
-            json!({"query": "   "}),
-            json!({"limit": 5}),
-            json!({"query": "x", "limit": 0}),
-            json!({"query": "x", "limit": 11}),
-        ] {
-            let resp = client
-                .post(format!("{}/v1/research/aisa/search", base))
-                .bearer_auth(&key)
-                .json(&bad)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "{:?}", bad);
-            let body: serde_json::Value = resp.json().await.unwrap();
-            assert_eq!(body["error"]["code"], serde_json::json!("bad_input"));
-        }
-        // Nothing was sent upstream (no reservation burned either).
-        assert!(seen.lock().unwrap().is_empty());
-    }
-
-    /// Happy path against a mock upstream: 200 with cited results
-    /// (title, url, snippet, score), the settled cost from the AIsa
-    /// cost header, per-agent daily usage — and the upstream saw the
-    /// Bearer key, the per-call price ceiling and the lookups-only body
-    /// (max_results = limit, no raw content). Results are also saved
-    /// as light evidence, and the metrics endpoint reports usage.
-    #[tokio::test]
-    async fn aisa_search_mock_success_maps_results_and_cost() {
-        let (mock_base, seen) = spawn_mock_aisa(
-            200,
-            vec![(
-                "x-aisa-customer-cost-micros-usd".to_string(),
-                "16000".to_string(),
-            )],
-            aisa_ok_body(),
-        )
-        .await;
-        let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
-            "aisa-test-key".into(),
-            mock_base,
-            "/search".into(),
-            0.05,
-            50,
-        )))
-        .await;
-        let client = reqwest::Client::new();
-
-        let resp = client
-            .post(format!("{}/v1/research/aisa/search", base))
-            .bearer_auth(&key)
-            .json(&json!({"query": "acme smartwatch complaints", "limit": 2}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert!(uuid::Uuid::parse_str(body["request_id"].as_str().unwrap()).is_ok());
-        assert_eq!(body["provider"], serde_json::json!("aisa-search"));
-        assert_eq!(
-            body["query"],
-            serde_json::json!("acme smartwatch complaints")
-        );
-        assert_eq!(body["results"].as_array().unwrap().len(), 2);
-        let first = &body["results"][0];
-        assert_eq!(
-            first["url"],
-            serde_json::json!("https://www.reddit.com/r/smartwatch/comments/1/acme_stopped")
-        );
-        assert!(first["title"].as_str().unwrap().contains("Acme"));
-        assert!(first["snippet"]
-            .as_str()
-            .unwrap()
-            .contains("died after 7 days"));
-        assert_eq!(first["score"], serde_json::json!(0.97));
-        // Settled cost from the header: 16000 micro-USD = $0.016.
-        assert_eq!(body["cost_usd"], serde_json::json!(0.016));
-        assert_eq!(body["cost_known"], serde_json::json!(true));
-        assert_eq!(body["lookups_today"], serde_json::json!(1));
-        assert_eq!(body["daily_cap"], serde_json::json!(50));
-
-        // What the upstream actually received.
-        let calls = seen.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(
-            calls[0]["authorization"],
-            serde_json::json!("Bearer aisa-test-key")
-        );
-        assert_eq!(calls[0]["x_aisa_max_price_usd"], serde_json::json!("0.05"));
-        assert_eq!(calls[0]["body"]["max_results"], serde_json::json!(2));
-        assert_eq!(
-            calls[0]["body"]["query"],
-            serde_json::json!("acme smartwatch complaints")
-        );
-        assert_eq!(
-            calls[0]["body"]["include_raw_content"],
-            serde_json::json!(false)
-        );
-
-        // The results were saved as light evidence in the agent's
-        // workspace (citable later).
-        let evidence: serde_json::Value = client
-            .get(format!("{}/v1/research/evidence?limit=10", base))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let serialized = evidence.to_string();
-        assert!(
-            serialized.contains("acme_stopped"),
-            "evidence must keep the URL"
-        );
-
-        // The metrics endpoint reports AIsa usage (lookups + cost) and
-        // the enforced caps.
-        let metrics: serde_json::Value = client
-            .get(format!("{}/v1/research/metrics", base))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(metrics["aisa"]["configured"], serde_json::json!(true));
-        assert_eq!(
-            metrics["aisa"]["per_agent"]["tester"]["lookups"],
-            serde_json::json!(1)
-        );
-        assert_eq!(
-            metrics["aisa"]["per_agent"]["tester"]["cost_usd"],
-            serde_json::json!(0.016)
-        );
-        assert_eq!(
-            metrics["aisa"]["cap_enforced"]["per_agent_per_day"],
-            serde_json::json!(50)
-        );
-        assert_eq!(
-            metrics["aisa"]["cap_enforced"]["global_per_min"],
-            serde_json::json!(5)
-        );
-    }
-
-    /// A missing cost header means UNKNOWN, never free: cost_usd is
-    /// null and cost_known false.
-    #[tokio::test]
-    async fn aisa_search_missing_cost_header_means_unknown() {
-        let (mock_base, _seen) = spawn_mock_aisa(200, vec![], aisa_ok_body()).await;
-        let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
-            "aisa-test-key".into(),
-            mock_base,
-            "/search".into(),
-            0.05,
-            50,
-        )))
-        .await;
-        let client = reqwest::Client::new();
-        let body: serde_json::Value = client
-            .post(format!("{}/v1/research/aisa/search", base))
-            .bearer_auth(&key)
-            .json(&json!({"query": "acme complaints"}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert!(body["cost_usd"].is_null());
-        assert_eq!(body["cost_known"], serde_json::json!(false));
-    }
-
-    /// Upstream failure (500) -> 502 upstream_error in the shared
-    /// envelope: no stack trace, no upstream body, and NO key value in
-    /// the response. The failed call also never burns the daily cap
-    /// (the reservation is refunded).
-    #[tokio::test]
-    async fn aisa_search_upstream_500_maps_to_clean_502_and_refunds_cap() {
-        let (mock_base, _seen) = spawn_mock_aisa(
-            500,
-            vec![],
-            json!({"error": {"message": "internal upstream failure"}}),
-        )
-        .await;
-        let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
-            "aisa-test-key".into(),
-            mock_base,
-            "/search".into(),
-            0.05,
-            1, // cap 1: the refunded reservation must allow a retry
-        )))
-        .await;
-        let client = reqwest::Client::new();
-        let resp = client
-            .post(format!("{}/v1/research/aisa/search", base))
-            .bearer_auth(&key)
-            .json(&json!({"query": "acme complaints"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
-        let text = resp.text().await.unwrap();
-        assert!(text.contains("\"upstream_error\""));
-        assert!(text.contains("status 500"));
-        // No key leak, no upstream body echoed.
-        assert!(!text.contains("aisa-test-key"));
-        assert!(!text.contains("internal upstream failure"));
-        assert!(!text.contains("Bearer"));
-
-        // The refund means the agent still has their full daily cap.
-        // (Point the same app at a healthy mock: swap is not possible,
-        // so just verify the ledger — the failed call recorded 0.)
-        let metrics: serde_json::Value = client
-            .get(format!("{}/v1/research/metrics", base))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let lookups = &metrics["aisa"]["per_agent"]["tester"]["lookups"];
-        assert!(
-            lookups.is_null() || lookups == &serde_json::json!(0),
-            "failed call must not burn the daily cap (got {})",
-            lookups
-        );
-    }
-
-    /// Upstream 429 -> 429 rate_limited with the upstream Retry-After
-    /// honored; the failed call is refunded.
-    #[tokio::test]
-    async fn aisa_search_upstream_429_maps_to_429_with_retry_after() {
-        let (mock_base, _seen) = spawn_mock_aisa(
-            429,
-            vec![("retry-after".to_string(), "7".to_string())],
-            json!({"error": {"message": "slow down"}}),
-        )
-        .await;
-        let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
-            "aisa-test-key".into(),
-            mock_base,
-            "/search".into(),
-            0.05,
-            50,
-        )))
-        .await;
-        let client = reqwest::Client::new();
-        let resp = client
-            .post(format!("{}/v1/research/aisa/search", base))
-            .bearer_auth(&key)
-            .json(&json!({"query": "acme complaints"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body["error"]["code"], serde_json::json!("rate_limited"));
-        assert_eq!(body["error"]["retry_after_s"], serde_json::json!(7));
-    }
-
-    /// The enforced per-agent DAILY cap (owner's key rule): with cap 2,
-    /// the third lookup of the day is 429 rate_limited with a retry
-    /// hint until UTC midnight — and the upstream is not called.
-    #[tokio::test]
-    async fn aisa_search_per_agent_daily_cap_is_enforced() {
-        let (mock_base, seen) = spawn_mock_aisa(200, vec![], aisa_ok_body()).await;
-        let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
-            "aisa-test-key".into(),
-            mock_base,
-            "/search".into(),
-            0.05,
-            2, // daily cap 2
-        )))
-        .await;
-        let client = reqwest::Client::new();
-        for expected_lookups in [1, 2] {
-            let body: serde_json::Value = client
-                .post(format!("{}/v1/research/aisa/search", base))
-                .bearer_auth(&key)
-                .json(&json!({"query": "acme complaints"}))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            assert_eq!(body["lookups_today"], serde_json::json!(expected_lookups));
-        }
-        // Third call: cap reached -> 429 with a retry hint, no upstream
-        // call (the mock saw exactly 2 requests).
-        let resp = client
-            .post(format!("{}/v1/research/aisa/search", base))
-            .bearer_auth(&key)
-            .json(&json!({"query": "acme complaints"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body["error"]["code"], serde_json::json!("rate_limited"));
-        let retry = body["error"]["retry_after_s"].as_u64().unwrap();
-        assert!(retry >= 1 && retry <= 86_400);
-        assert!(body["error"]["message"].as_str().unwrap().contains("daily"));
-        assert_eq!(seen.lock().unwrap().len(), 2);
-    }
-
-    // ----------------------- evidence intake review (T2/P0) --------------
-
-    /// REQUIRED acceptance test (T2/P0), over HTTP: a SYNTHETIC
-    /// attachment marked with private data (a patient name) MUST be
-    /// rejected BEFORE anything is stored — the evidence list and the
-    /// FTS index stay empty afterwards.
-    #[tokio::test]
-    async fn intake_review_rejects_synthetic_private_data_over_http() {
-        let (base, key) = spawn_test_app().await;
-        let client = reqwest::Client::new();
-
-        let resp = client
-            .post(format!("{}/v1/research/evidence/intake-review", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({
-                "url": "https://example.com/attachment",
-                "title": "Mock screenshot",
-                "markdown": "Patient: Jean Dupont — synthetic mock-up",
-                "synthetic": true
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body["error"]["code"], serde_json::json!("bad_input"));
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("nothing was stored"),
-            "{}",
-            body
-        );
-        assert!(body["request_id"].as_str().is_some());
-
-        // Nothing was stored: the evidence list is empty.
-        let resp = client
-            .get(format!("{}/v1/research/evidence", base))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let list: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(list["total"], serde_json::json!(0), "{}", list);
-
-        // And the FTS index never saw the patient name either.
-        let resp = client
-            .post(format!("{}/v1/research/evidence/search", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({"query": "Dupont"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let search: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(search["total"], serde_json::json!(0), "{}", search);
-    }
-
-    /// Over HTTP: real evidence carrying a patient name is HELD with
-    /// 409 + a request for the redacted version, and nothing is
-    /// stored (OneDoc rule). A clean resubmission is then stored.
-    #[tokio::test]
-    async fn intake_review_holds_patient_evidence_over_http() {
-        let (base, key) = spawn_test_app().await;
-        let client = reqwest::Client::new();
-
-        let resp = client
-            .post(format!("{}/v1/research/evidence/intake-review", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({
-                "url": "https://app.onedoc.example/record/1",
-                "title": "OneDoc attachment",
-                "markdown": "nama pasien: Budi Santoso\nrekam medis lengkap"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body["error"]["code"], serde_json::json!("conflict"));
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("redacted"),
-            "{}",
-            body
-        );
-
-        // Nothing stored; the redacted resubmission passes and IS
-        // stored (with local redaction applied).
-        let resp = client
-            .get(format!("{}/v1/research/evidence", base))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        let list: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(list["total"], serde_json::json!(0), "{}", list);
-
-        let resp = client
-            .post(format!("{}/v1/research/evidence/intake-review", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({
-                "url": "https://app.onedoc.example/record/1",
-                "title": "OneDoc attachment (redacted)",
-                "markdown": "the patient record export, redacted by the uploader"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let saved: serde_json::Value = resp.json().await.unwrap();
-        let ev_id = saved["id"]
-            .as_str()
-            .expect("stored intake evidence id")
-            .to_string();
-        assert_eq!(saved["decision"], serde_json::json!("stored"));
-        assert_eq!(saved["llm_forwarded"], serde_json::json!(false));
-
-        let resp = client
-            .get(format!("{}/v1/research/evidence/{}", base, ev_id))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let stored: serde_json::Value = resp.json().await.unwrap();
-        assert!(
-            stored["markdown"]
-                .as_str()
-                .unwrap()
-                .contains("redacted by the uploader"),
-            "{}",
-            stored
-        );
-    }
-
-    /// Over HTTP: a synthetic illustration is stored with the
-    /// mandatory label, and a clean submission is stored with local
-    /// redaction applied (email/IP/URL param placeholders).
-    #[tokio::test]
-    async fn intake_review_labels_synthetic_and_redacts_over_http() {
-        let (base, key) = spawn_test_app().await;
-        let client = reqwest::Client::new();
-
-        // Synthetic -> labeled.
-        let resp = client
-            .post(format!("{}/v1/research/evidence/intake-review", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({
-                "url": "https://example.com/mock",
-                "title": "Login page mock",
-                "markdown": "# mock login page",
-                "synthetic": true
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let saved: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(saved["synthetic"], serde_json::json!(true));
-        assert_eq!(saved["synthetic_labeled"], serde_json::json!(true));
-        let ev_id = saved["id"].as_str().unwrap().to_string();
-        let resp = client
-            .get(format!("{}/v1/research/evidence/{}", base, ev_id))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        let stored: serde_json::Value = resp.json().await.unwrap();
-        assert!(
-            stored["title"]
-                .as_str()
-                .unwrap()
-                .starts_with("[SYNTHETIC ILLUSTRATION]"),
-            "{}",
-            stored
-        );
-
-        // Clean real evidence -> stored as the locally redacted
-        // minimum version.
-        let resp = client
-            .post(format!("{}/v1/research/evidence/intake-review", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({
-                "url": "https://example.com/report?token=abc123&page=1",
-                "title": "Report from admin@example.com",
-                "markdown": "host 10.0.0.7 leaked data"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let saved: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(saved["redactions"]["emails"], serde_json::json!(1));
-        assert_eq!(saved["redactions"]["ip_addresses"], serde_json::json!(1));
-        assert_eq!(saved["redactions"]["url_parameters"], serde_json::json!(1));
-        let ev_id = saved["id"].as_str().unwrap().to_string();
-        let resp = client
-            .get(format!("{}/v1/research/evidence/{}", base, ev_id))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        let stored: serde_json::Value = resp.json().await.unwrap();
-        let md = stored["markdown"].as_str().unwrap();
-        assert!(md.contains("[REDACTED:ip]"), "{}", md);
-        assert!(!md.contains("10.0.0.7"), "{}", md);
-        let url = stored["url"].as_str().unwrap();
-        assert!(url.contains("token=[REDACTED]"), "{}", url);
-        assert!(!url.contains("abc123"), "{}", url);
-    }
-
-    /// LIVE wiring test against the REAL AIsa API (aisa.one). Ignored
-    /// by default because every run bills the owner's AIsa wallet;
-    /// run explicitly:
-    ///   cargo test --release aisa_live -- --ignored --nocapture
-    /// Uses one cheap query (limit 2, basic depth) and prints the
-    /// settled cost from the response so it can be reported.
-    #[tokio::test]
-    #[ignore = "bills the real AIsa wallet; run explicitly with --ignored"]
-    async fn aisa_live_search_wiring_against_real_api() {
-        let cfg = config::Config::load();
-        if cfg.aisa_api_key.is_empty() {
-            eprintln!("SKIP: AISA_API_KEY not configured");
-            return;
-        }
-        let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
-            cfg.aisa_api_key.clone(),
-            cfg.aisa_base_url.clone(),
-            cfg.aisa_search_path.clone(),
-            cfg.aisa_max_call_usd,
-            cfg.aisa_agent_daily_cap,
-        )))
-        .await;
-        let client = reqwest::Client::new();
-        let started = std::time::Instant::now();
-        let resp = client
-            .post(format!("{}/v1/research/aisa/search", base))
-            .bearer_auth(&key)
-            .json(&json!({"query": "rust programming language", "limit": 2}))
-            .send()
-            .await
-            .unwrap();
-        let status = resp.status();
-        let body: serde_json::Value = resp.json().await.unwrap();
-        println!(
-            "aisa_live_search: status {} in {} ms, cost_usd {:?} (known: {}), results {}",
-            status,
-            started.elapsed().as_millis(),
-            body["cost_usd"],
-            body["cost_known"],
-            body["results"].as_array().map(|r| r.len()).unwrap_or(0)
-        );
-        assert_eq!(status, reqwest::StatusCode::OK);
-        assert_eq!(body["provider"], serde_json::json!("aisa-search"));
-        assert!(
-            !body["results"].as_array().unwrap().is_empty(),
-            "live query must return results"
-        );
-        for r in body["results"].as_array().unwrap() {
-            assert!(r["url"].as_str().is_some_and(|u| u.starts_with("http")));
-            assert!(r["title"].as_str().is_some_and(|t| !t.is_empty()));
-        }
-    }
-
-    // ---------------------- retention + audit (Tugas 3 P1) --------------
-
-    /// Helper: seed one evidence row tagged with a program and (option)
-    /// a fetch_cache derivative for the same URL.
-    async fn seed_tagged_evidence(
-        state: &Arc<AppState>,
-        body: &str,
-        url: &str,
-        program: &str,
-        with_cache: bool,
-    ) -> String {
-        let id = state
-            .store
-            .evidence_put(
-                "tester",
-                body,
-                url,
-                None,
-                Some(&format!("title {}", body)),
-                None,
-                None,
-                "manual",
-                body,
-                Some(false),
-            )
-            .unwrap();
-        assert!(state
-            .store
-            .evidence_update_meta("tester", &id, None, None, Some(program))
-            .unwrap());
-        if with_cache {
-            state.store.cache_put(
-                &store::Store::url_hash(url),
-                url,
-                None,
-                None,
-                body,
-                "search-public",
-                false,
-            );
-        }
-        id
-    }
-
-    /// Retention is PER PROGRAM: closing program A (retention 0 days =
-    /// immediate) purges only A's evidence + derivatives, while program
-    /// B (30 days) keeps everything. The purge removes the evidence, its
-    /// FTS row and the fetch_cache derivative, stamps purged_at, and
-    /// leaves an audit trail.
-    #[tokio::test]
-    async fn retention_per_program_purges_expired_case_and_derivatives() {
-        let (base, key, state) = spawn_test_app_with_state().await;
-        let ev_a = seed_tagged_evidence(
-            &state,
-            "retention poc alpha",
-            "https://target.example/alpha",
-            "program-alpha",
-            true,
-        )
-        .await;
-        let ev_b = seed_tagged_evidence(
-            &state,
-            "retention poc beta",
-            "https://target.example/beta",
-            "program-beta",
-            false,
-        )
-        .await;
-        let client = reqwest::Client::new();
-
-        // Set the two per-program policies.
-        let pol: serde_json::Value = client
-            .post(format!("{}/v1/research/evidence/retention", base))
-            .bearer_auth(&key)
-            .json(&json!({ "program": "program-alpha", "retention_days": 0, "backup_days": 7 }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(
-            pol["policy"]["retention_days"],
-            serde_json::json!(0),
-            "policy is per program — alpha gets its own number"
-        );
-        let pol_b: serde_json::Value = client
-            .post(format!("{}/v1/research/evidence/retention", base))
-            .bearer_auth(&key)
-            .json(&json!({ "program": "program-beta", "retention_days": 30 }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(
-            pol_b["policy"]["backup_days"],
-            serde_json::json!(30),
-            "default backup_days"
-        );
-
-        // Close case alpha: the retention clock starts now.
-        let closed: serde_json::Value = client
-            .post(format!("{}/v1/research/evidence/retention/close", base))
-            .bearer_auth(&key)
-            .json(&json!({ "program": "program-alpha" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let closed_at = closed["policy"]["closed_at"].as_i64().unwrap();
-        let expires_at = closed["policy"]["expires_at"].as_i64().unwrap();
-        let backup_expires_at = closed["policy"]["backup_expires_at"].as_i64().unwrap();
-        assert_eq!(expires_at, closed_at, "retention 0 days: expires at close");
-        assert_eq!(
-            backup_expires_at,
-            expires_at + 7 * 86_400,
-            "backup expiry recorded"
-        );
-        assert!(closed["policy"]["purged_at"].is_null());
-
-        // GET retention sweeps the expired case first.
-        let listed: serde_json::Value = client
-            .get(format!("{}/v1/research/evidence/retention", base))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(listed["policies"].as_array().unwrap().len(), 2);
-        let purged = listed["purged"].as_array().unwrap();
-        assert_eq!(purged.len(), 1, "only the expired case is swept");
-        assert_eq!(purged[0]["program"], serde_json::json!("program-alpha"));
-        assert_eq!(purged[0]["purged_evidence"], serde_json::json!(1));
-        assert_eq!(purged[0]["cache_deleted"], serde_json::json!(1));
-        assert_eq!(purged[0]["skipped_referenced"], serde_json::json!(0));
-        assert!(purged[0]["purged_at"].as_i64().is_some());
-
-        // Evidence alpha is gone (row + FTS + cache derivative);
-        // evidence beta is untouched.
-        let resp = client
-            .get(format!("{}/v1/research/evidence/{}", base, ev_a))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::NOT_FOUND,
-            "purged evidence 404"
-        );
-        assert!(
-            state
-                .store
-                .cache_get(
-                    &store::Store::url_hash("https://target.example/alpha"),
-                    86_400
-                )
-                .is_none(),
-            "fetch_cache derivative of the purged URL is gone"
-        );
-        let fts: serde_json::Value = client
-            .post(format!("{}/v1/research/evidence/search", base))
-            .bearer_auth(&key)
-            .json(&json!({ "query": "retention" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(
-            fts["total"],
-            serde_json::json!(1),
-            "FTS holds only beta now"
-        );
-        assert_eq!(fts["results"][0]["id"].as_str(), Some(ev_b.as_str()));
-        let resp = client
-            .get(format!("{}/v1/research/evidence/{}", base, ev_b))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::OK,
-            "other program's evidence kept"
-        );
-
-        // The purge is in the audit log; a second sweep is a no-op.
-        let audit: serde_json::Value = client
-            .get(format!(
-                "{}/v1/research/audit-events?evidence_id={}",
-                base, ev_a
-            ))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(audit["total"], serde_json::json!(1));
-        assert_eq!(
-            audit["events"][0]["action"],
-            serde_json::json!("retention_purge")
-        );
-        let listed2: serde_json::Value = client
-            .get(format!("{}/v1/research/evidence/retention", base))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(
-            listed2["purged"].as_array().unwrap().len(),
-            0,
-            "idempotent sweep"
-        );
-        // program-beta never closed: no dates stamped.
-        let beta_policy = listed2["policies"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["program"] == serde_json::json!("program-beta"))
-            .cloned()
-            .unwrap();
-        assert!(beta_policy["closed_at"].is_null());
-    }
-
-    /// Validation + close semantics: bad days -> 400, unknown program
-    /// close -> 404, double close -> 409, policy edit after close -> 409
-    /// (the stamped dates are the record of the obligation).
-    #[tokio::test]
-    async fn retention_validation_and_close_state_rules() {
-        let (base, key) = spawn_test_app().await;
-        let client = reqwest::Client::new();
-        let set = |body: serde_json::Value| {
-            let client = reqwest::Client::new();
-            let base = base.clone();
-            let key = key.clone();
-            async move {
-                client
-                    .post(format!("{}/v1/research/evidence/retention", base))
-                    .bearer_auth(&key)
-                    .json(&body)
-                    .send()
-                    .await
-                    .unwrap()
-            }
-        };
-        for bad in [
-            json!({ "program": "", "retention_days": 10 }),
-            json!({ "program": "  ", "retention_days": 10 }),
-            json!({ "program": "p", "retention_days": -1 }),
-            json!({ "program": "p", "retention_days": 3651 }),
-            json!({ "program": "p", "retention_days": 10, "backup_days": -1 }),
-        ] {
-            let resp = set(bad).await;
-            assert_eq!(
-                resp.status(),
-                reqwest::StatusCode::BAD_REQUEST,
-                "bad input rejected"
-            );
-        }
-        // Close without a policy -> 404.
-        let resp = client
-            .post(format!("{}/v1/research/evidence/retention/close", base))
-            .bearer_auth(&key)
-            .json(&json!({ "program": "nope" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
-        // Set + close once -> OK; close again -> 409; edit policy after
-        // close -> 409.
-        assert_eq!(
-            set(json!({ "program": "p", "retention_days": 5 }))
-                .await
-                .status(),
-            reqwest::StatusCode::OK
-        );
-        let resp = client
-            .post(format!("{}/v1/research/evidence/retention/close", base))
-            .bearer_auth(&key)
-            .json(&json!({ "program": "p" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let resp = client
-            .post(format!("{}/v1/research/evidence/retention/close", base))
-            .bearer_auth(&key)
-            .json(&json!({ "program": "p" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT, "double close");
-        assert_eq!(
-            set(json!({ "program": "p", "retention_days": 99 }))
-                .await
-                .status(),
-            reqwest::StatusCode::CONFLICT,
-            "policy is final after close"
-        );
-        // Without auth -> 401 like every /v1 route.
-        let resp = client
-            .get(format!("{}/v1/research/audit-events", base))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
-    }
-
-    /// The sweep holds back evidence still cited by a finding (same
-    /// rule as manual DELETE — findings are never silently broken) and
-    /// reports it in skipped_referenced.
-    #[tokio::test]
-    async fn retention_sweep_keeps_evidence_cited_by_findings() {
-        let (base, key, state) = spawn_test_app_with_state().await;
-        let ev = seed_tagged_evidence(
-            &state,
-            "cited poc gamma",
-            "https://target.example/gamma",
-            "program-gamma",
-            false,
-        )
-        .await;
-        let adv_id = state
-            .store
-            .advisory_put(
-                "tester",
-                "GHSA-gamma",
-                Some("CVE-2026-7777"),
-                Some("crates.io"),
-                "gamma",
-                None,
-                Some("HIGH"),
-                None,
-                Some("cited by finding"),
-                None,
-                "osv",
-                None,
-            )
-            .unwrap();
-        let (fid, _) = state
-            .store
-            .finding_put("tester", &adv_id, "gamma", "1.0.0")
-            .unwrap();
-        state
-            .store
-            .finding_verify("tester", &fid, &[ev.clone()])
-            .unwrap();
-        let client = reqwest::Client::new();
-        assert_eq!(
-            client
-                .post(format!("{}/v1/research/evidence/retention", base))
-                .bearer_auth(&key)
-                .json(&json!({ "program": "program-gamma", "retention_days": 0 }))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            reqwest::StatusCode::OK
-        );
-        assert_eq!(
-            client
-                .post(format!("{}/v1/research/evidence/retention/close", base))
-                .bearer_auth(&key)
-                .json(&json!({ "program": "program-gamma" }))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            reqwest::StatusCode::OK
-        );
-        let listed: serde_json::Value = client
-            .get(format!("{}/v1/research/evidence/retention", base))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let purged = listed["purged"].as_array().unwrap();
-        assert_eq!(purged.len(), 1);
-        assert_eq!(purged[0]["purged_evidence"], serde_json::json!(0));
-        assert_eq!(purged[0]["skipped_referenced"], serde_json::json!(1));
-        let resp = client
-            .get(format!("{}/v1/research/evidence/{}", base, ev))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::OK,
-            "cited evidence kept"
-        );
-    }
-
-    /// The audit log records WHO accessed/exported WHICH evidence
-    /// version WHEN — and never any evidence content. A full-record GET
-    /// is "access"; a report draft is "export"; a 404 read is NOT
-    /// logged (nothing was served).
-    #[tokio::test]
-    async fn audit_events_record_access_and_export_without_content() {
-        let (base, key, state) = spawn_test_app_with_state().await;
-        let ev = seed_tagged_evidence(
-            &state,
-            "audit poc delta",
-            "https://target.example/delta",
-            "program-delta",
-            false,
-        )
-        .await;
-        let adv_id = state
-            .store
-            .advisory_put(
-                "tester",
-                "GHSA-delta",
-                Some("CVE-2026-8888"),
-                Some("crates.io"),
-                "delta",
-                None,
-                Some("LOW"),
-                None,
-                Some("audit export finding"),
-                None,
-                "osv",
-                None,
-            )
-            .unwrap();
-        let (fid, _) = state
-            .store
-            .finding_put("tester", &adv_id, "delta", "1.0.0")
-            .unwrap();
-        state
-            .store
-            .finding_verify("tester", &fid, &[ev.clone()])
-            .unwrap();
-        let client = reqwest::Client::new();
-
-        // A failed read logs nothing.
-        let resp = client
-            .get(format!("{}/v1/research/evidence/ev_missing000000", base))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
-
-        // Full-record GET -> one "access" event.
-        assert_eq!(
-            client
-                .get(format!("{}/v1/research/evidence/{}", base, ev))
-                .bearer_auth(&key)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            reqwest::StatusCode::OK
-        );
-        let audit: serde_json::Value = client
-            .get(format!("{}/v1/research/audit-events", base))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(audit["workspace"], serde_json::json!("tester"));
-        assert_eq!(audit["total"], serde_json::json!(1), "404 read not logged");
-        let event = &audit["events"][0];
-        assert_eq!(event["action"], serde_json::json!("access"));
-        assert_eq!(event["evidence_id"].as_str(), Some(ev.as_str()));
-        assert_eq!(event["agent"], serde_json::json!("tester"));
-        assert_eq!(event["workspace"], serde_json::json!("tester"));
-        assert!(event["at"].as_i64().is_some());
-        // No evidence content ever enters the log: the event object
-        // carries exactly the six metadata keys.
-        let keys: std::collections::BTreeSet<String> =
-            event.as_object().unwrap().keys().cloned().collect();
-        assert_eq!(
-            keys,
-            ["at", "action", "agent", "evidence_id", "id", "workspace"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<std::collections::BTreeSet<_>>(),
-            "audit events are metadata only"
-        );
-
-        // Report draft exports the evidence content into an artifact ->
-        // one "export" event.
-        assert_eq!(
-            client
-                .post(format!("{}/v1/research/report/draft", base))
-                .bearer_auth(&key)
-                .json(&json!({ "finding_ids": [fid] }))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            reqwest::StatusCode::OK
-        );
-        let audit: serde_json::Value = client
-            .get(format!(
-                "{}/v1/research/audit-events?evidence_id={}",
-                base, ev
-            ))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(audit["total"], serde_json::json!(2));
-        assert_eq!(
-            audit["evidence_id"].as_str(),
-            Some(ev.as_str()),
-            "filter echoed"
-        );
-        let actions: Vec<&str> = audit["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| e["action"].as_str().unwrap())
-            .collect();
-        assert!(actions.contains(&"access") && actions.contains(&"export"));
-    }
-
-    /// PATCH with only `program` tags evidence (previously title/snippet
-    /// only) and `program: ""` clears the tag — an untagged row is never
-    /// purged by retention.
-    #[tokio::test]
-    async fn evidence_patch_program_tag_set_and_clear() {
-        let (base, key, state) = spawn_test_app_with_state().await;
-        let ev = seed_tagged_evidence(
-            &state,
-            "tag poc epsilon",
-            "https://target.example/epsilon",
-            "program-epsilon",
-            false,
-        )
-        .await;
-        let client = reqwest::Client::new();
-        // Body with none of the three fields stays a 400.
-        let resp = client
-            .patch(format!("{}/v1/research/evidence/{}", base, ev))
-            .bearer_auth(&key)
-            .json(&json!({}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
-        // Program-only PATCH retags the row.
-        let patched: serde_json::Value = client
-            .patch(format!("{}/v1/research/evidence/{}", base, ev))
-            .bearer_auth(&key)
-            .json(&json!({ "program": "program-zeta" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(patched["program"], serde_json::json!("program-zeta"));
-        // Clearing the tag unlinks the row from any retention sweep.
-        let patched: serde_json::Value = client
-            .patch(format!("{}/v1/research/evidence/{}", base, ev))
-            .bearer_auth(&key)
-            .json(&json!({ "program": "" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert!(patched["program"].is_null(), "empty string clears the tag");
-        // Close + sweep program-zeta: the untagged row survives.
-        assert_eq!(
-            client
-                .post(format!("{}/v1/research/evidence/retention", base))
-                .bearer_auth(&key)
-                .json(&json!({ "program": "program-zeta", "retention_days": 0 }))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            reqwest::StatusCode::OK
-        );
-        client
-            .post(format!("{}/v1/research/evidence/retention/close", base))
-            .bearer_auth(&key)
-            .json(&json!({ "program": "program-zeta" }))
-            .send()
-            .await
-            .unwrap();
-        let listed: serde_json::Value = client
-            .get(format!("{}/v1/research/evidence/retention", base))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(listed["purged"][0]["purged_evidence"], serde_json::json!(0));
-        let resp = client
-            .get(format!("{}/v1/research/evidence/{}", base, ev))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::OK,
-            "untagged evidence survives"
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // Disclosure cases (Tugas 4 / P1) — over HTTP, same JSON envelope.
-    // ------------------------------------------------------------------
-
-    /// Helper: jalankan satu langkah PATCH disclosure + assert status.
-    async fn dc_patch_ok(base: &str, key: &str, id: &str, body: serde_json::Value) {
-        let client = reqwest::Client::new();
-        let resp = client
-            .patch(format!("{}/v1/research/disclosure-cases/{}", base, id))
-            .bearer_auth(key)
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK, "patch {:?}", body);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert!(body["request_id"].as_str().is_some(), "envelope request_id");
-    }
-
-    #[tokio::test]
-    async fn disclosure_cases_crud_and_acceptance_over_http() {
-        let (base, key) = spawn_test_app().await;
-        let client = reqwest::Client::new();
-
-        // Tanpa auth -> 401 (middleware sama seperti rute lain).
-        let resp = client
-            .get(format!("{}/v1/research/disclosure-cases", base))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
-
-        // Buat kasus (kanal tidak dikenal -> 400; github -> 200).
-        let resp = client
-            .post(format!("{}/v1/research/disclosure-cases", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({
-                "channel": "hackerone",
-                "version": "v1"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
-
-        let resp = client
-            .post(format!("{}/v1/research/disclosure-cases", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({
-                "channel": "github",
-                "program": "GitHub Security Bug Bounty (HackerOne)",
-                "title": "XSS di halaman tagihan",
-                "report_ref": "rpt_demo",
-                "version": "v1"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let case: serde_json::Value = resp.json().await.unwrap();
-        let id = case["id"].as_str().unwrap().to_string();
-        assert_eq!(case["status"], serde_json::json!("draf siap"));
-        assert_eq!(case["export"]["exportable"], serde_json::json!(false));
-
-        // Kirim privat (butuh report_id) -> ditanggapi -> persetujuan
-        // versi + kebijakan program -> boleh dipublikasikan.
-        let resp = client
-            .patch(format!("{}/v1/research/disclosure-cases/{}", base, id))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({ "status": "dikirim privat" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::BAD_REQUEST,
-            "butuh report_id"
-        );
-
-        dc_patch_ok(
-            &base,
-            &key,
-            &id,
-            serde_json::json!({
-                "report_id": "H1-987654",
-                "status": "dikirim privat"
-            }),
-        )
-        .await;
-        dc_patch_ok(
-            &base,
-            &key,
-            &id,
-            serde_json::json!({ "status": "ditanggapi" }),
-        )
-        .await;
-
-        // Lompatan status mundur -> 400 (transisi hanya maju satu langkah).
-        let resp = client
-            .patch(format!("{}/v1/research/disclosure-cases/{}", base, id))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({ "status": "draf siap" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
-
-        dc_patch_ok(
-            &base,
-            &key,
-            &id,
-            serde_json::json!({
-                "consent": { "by": "Sekar", "version": "v1" },
-                "policy": { "permits": true, "note": "program policy permits" },
-                "status": "boleh dipublikasikan"
-            }),
-        )
-        .await;
-
-        // Gerbang ekspor terbuka untuk kasus github yang lengkap.
-        let resp = client
-            .post(format!(
-                "{}/v1/research/disclosure-cases/{}/export",
-                base, id
-            ))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let exported: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(exported["export"]["exportable"], serde_json::json!(true));
-
-        // Ganti versi -> persetujuan lama tidak cocok -> ekspor 409.
-        dc_patch_ok(&base, &key, &id, serde_json::json!({ "version": "v2" })).await;
-        let resp = client
-            .post(format!(
-                "{}/v1/research/disclosure-cases/{}/export",
-                base, id
-            ))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
-
-        // OneDoc: program melarang publikasi — ekspor selalu 409,
-        // status tetap bisa dilacak.
-        let resp = client
-            .post(format!("{}/v1/research/disclosure-cases", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({ "channel": "onedoc", "version": "v1" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let onedoc: serde_json::Value = resp.json().await.unwrap();
-        let onedoc_id = onedoc["id"].as_str().unwrap().to_string();
-        let resp = client
-            .post(format!(
-                "{}/v1/research/disclosure-cases/{}/export",
-                base, onedoc_id
-            ))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
-        let blocked: serde_json::Value = resp.json().await.unwrap();
-        assert!(blocked["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("dilarang oleh aturan program"));
-
-        // List: filter status (nilai+urlencode) + workspace default agen.
-        let resp = client
-            .get(format!(
-                "{}/v1/research/disclosure-cases?status=draf%20siap",
-                base
-            ))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let listed: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(listed["total"], serde_json::json!(1));
-        assert_eq!(listed["cases"][0]["channel"], serde_json::json!("onedoc"));
-
-        // GET satu kasus; 404 untuk id tak dikenal.
-        let resp = client
-            .get(format!("{}/v1/research/disclosure-cases/{}", base, id))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let got: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(got["id"], serde_json::json!(id));
-        let resp = client
-            .get(format!("{}/v1/research/disclosure-cases/dsc_nope", base))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
-    }
-
-    /// TES PENERIMAAN WAJIB (HTTP): laporan privat yang ditutup
-    /// otomatis TIDAK BOLEH berubah jadi publik — PATCH ke
-    /// "boleh dipublikasikan" ditolak 409 dan gerbang ekspor memblokir.
-    #[tokio::test]
-    async fn disclosure_http_auto_closed_private_case_stays_private() {
-        let (base, key) = spawn_test_app().await;
-        let client = reqwest::Client::new();
-
-        let resp = client
-            .post(format!("{}/v1/research/disclosure-cases", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({
-                "channel": "github",
-                "version": "v1",
-                "report_ref": "rpt_privat"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let case: serde_json::Value = resp.json().await.unwrap();
-        let id = case["id"].as_str().unwrap().to_string();
-
-        // Laporan dikirim privat dan ditanggapi, semua syarat publikasi
-        // disiapkan (persetujuan versi + kebijakan program).
-        dc_patch_ok(
-            &base,
-            &key,
-            &id,
-            serde_json::json!({
-                "report_id": "H1-123456",
-                "status": "dikirim privat"
-            }),
-        )
-        .await;
-        dc_patch_ok(
-            &base,
-            &key,
-            &id,
-            serde_json::json!({ "status": "ditanggapi" }),
-        )
-        .await;
-        dc_patch_ok(
-            &base,
-            &key,
-            &id,
-            serde_json::json!({
-                "consent": { "by": "Sekar", "version": "v1" },
-                "policy": { "permits": true }
-            }),
-        )
-        .await;
-
-        // Platform menutup kasus secara otomatis.
-        dc_patch_ok(
-            &base,
-            &key,
-            &id,
-            serde_json::json!({ "closed_automatically": true }),
-        )
-        .await;
-
-        // Percobaan menjadikan publik DITOLAK 409 — bahkan dengan semua
-        // syarat lain lengkap.
-        let resp = client
-            .patch(format!("{}/v1/research/disclosure-cases/{}", base, id))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({ "status": "boleh dipublikasikan" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert!(body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("ditutup otomatis"));
-
-        // Gerbang ekspor memblokir (409), dan status tersimpan tetap
-        // privat — tidak pernah berubah jadi publik.
-        let resp = client
-            .post(format!(
-                "{}/v1/research/disclosure-cases/{}/export",
-                base, id
-            ))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
-
-        let resp = client
-            .get(format!("{}/v1/research/disclosure-cases/{}", base, id))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let got: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(got["status"], serde_json::json!("ditanggapi"));
-        assert_eq!(got["closed_automatically"], serde_json::json!(true));
-        assert_eq!(got["export"]["exportable"], serde_json::json!(false));
-        assert!(got["export"]["blockers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|b| b.as_str().unwrap().contains("ditutup otomatis")));
-    }
-}
-
 fn bad_query(request_id: &str, what: &str) -> Response {
     auth::error_response(request_id, StatusCode::BAD_REQUEST, "bad_input", what, None)
 }
@@ -4389,9 +1760,9 @@ pub(crate) async fn handle_disclosure_get(
 }
 
 /// PATCH /v1/research/disclosure-cases/{id} — perbarui pelacukan
-/// (transisi status tervalidasi; "boleh dipublikasikan" butuh ID laporan
-/// + persetujuan versi yang tepat, dan ditolak keras untuk kasus yang
-/// ditutup otomatis).
+/// (transisi status tervalidasi; "boleh dipublikasikan" butuh ID
+/// laporan + persetujuan versi yang tepat, dan ditolak keras untuk
+/// kasus yang ditutup otomatis).
 pub(crate) async fn handle_disclosure_patch(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -4444,5 +1815,2636 @@ pub(crate) async fn handle_disclosure_export(
     match triage::disclosure_case_export(&deps, &id) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
         Err(e) => core_error_response(&ctx.request_id, e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uri_with_query(q: &str) -> axum::http::Uri {
+        format!("/x?{}", q).parse().unwrap()
+    }
+
+    #[test]
+    fn query_param_decoded_handles_plus_and_percent() {
+        let uri = uri_with_query("workspace=vibe&status=temuan+terverifikasi");
+        assert_eq!(
+            query_param_decoded(&uri, "workspace").as_deref(),
+            Some("vibe")
+        );
+        assert_eq!(
+            query_param_decoded(&uri, "status").as_deref(),
+            Some("temuan terverifikasi")
+        );
+        let uri = uri_with_query("status=temuan%20terverifikasi");
+        assert_eq!(
+            query_param_decoded(&uri, "status").as_deref(),
+            Some("temuan terverifikasi")
+        );
+        let uri = uri_with_query("status=abc%zz");
+        assert_eq!(
+            query_param_decoded(&uri, "status").as_deref(),
+            Some("abc%zz")
+        );
+        assert_eq!(query_param_decoded(&uri, "missing"), None);
+    }
+
+    fn test_app() -> (Router, Arc<AppState>, String) {
+        // Unconfigured AIsa client (empty key) — matches the default
+        // AppState shape; the AIsa tests inject a configured one.
+        test_app_inner(Arc::new(aisa::AisaClient::new(
+            String::new(),
+            "https://api.aisa.one".to_string(),
+            "/search".to_string(),
+            aisa::AISA_DEFAULT_MAX_CALL_USD,
+            aisa::AISA_DEFAULT_AGENT_DAILY_CAP,
+        )))
+    }
+
+    fn test_app_inner(aisa: Arc<aisa::AisaClient>) -> (Router, Arc<AppState>, String) {
+        let unique = uuid::Uuid::new_v4();
+        let metrics = Arc::new(metrics::Metrics::new());
+        let keys_path = std::env::temp_dir().join(format!(
+            "rgw-main-keys-{}-{}.txt",
+            std::process::id(),
+            unique
+        ));
+        let key = "0123456789abcdef".to_string();
+        std::fs::write(&keys_path, format!("tester={}\n", key)).unwrap();
+        let auth_state =
+            Arc::new(auth::AuthState::load(keys_path.to_str().unwrap(), metrics.clone()).unwrap());
+        let _ = std::fs::remove_file(&keys_path);
+
+        let db_path =
+            std::env::temp_dir().join(format!("rgw-main-{}-{}.db", std::process::id(), unique));
+        let _ = std::fs::remove_file(&db_path);
+        let app_state = Arc::new(AppState {
+            limits: Arc::new(auth::UpstreamLimits::new()),
+            store: Arc::new(store::Store::open(db_path.to_str().unwrap()).unwrap()),
+            search: Arc::new(upstream::SearchProviderClient::new(
+                String::new(),
+                String::new(),
+                String::new(),
+            )),
+            firecrawl: Arc::new(upstream::FirecrawlClient::new(Vec::new())),
+            metrics,
+            singleflight: Arc::new(core::FetchFlight::new()),
+            osv: Arc::new(triage::OsvClient::new()),
+            kev: Arc::new(triage::KevClient::new()),
+            llm: Arc::new(llm::MetaMuseClient::new(String::new())),
+            aisa,
+        });
+        (build_app(auth_state, app_state.clone()), app_state, key)
+    }
+
+    async fn spawn_test_app() -> (String, String) {
+        let (base, key, _state) = spawn_test_app_with_state().await;
+        (base, key)
+    }
+
+    /// Like spawn_test_app, but hands back the AppState so a test can
+    /// seed the store directly (e.g. legacy rows that no HTTP route
+    /// can produce).
+    async fn spawn_test_app_with_state() -> (String, String, Arc<AppState>) {
+        let (app, state, key) = test_app();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{}", addr), key, state)
+    }
+
+    /// P0 policy-versions over HTTP: a TRUNCATED rule capture opens a
+    /// pending human review ("perlu baca sumber asli"), the report/draft
+    /// export is refused (409) while the review is pending, and a human
+    /// resolve lifts the gate.
+    #[tokio::test]
+    async fn policy_version_truncated_review_and_export_gate_over_http() {
+        let (base, key, state) = spawn_test_app_with_state().await;
+        let url = "https://yeswehack.com/programs/doctolib-public-bug-bounty-program";
+        // The copy as the gateway captured it: cut at the capture cap.
+        state.store.cache_put(
+            &store::Store::url_hash(url),
+            url,
+            None,
+            Some("Doctolib Public Bug Bounty"),
+            "# Doctolib policy\n\n## Rules\n- ...",
+            "search-public",
+            true,
+        );
+        let client = reqwest::Client::new();
+
+        // 1. Capture: truncated -> review opened.
+        let resp = client
+            .post(format!("{}/v1/research/policy-versions", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "program_name": "doctolib",
+                "source_url": url
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["policy_version"]["status"],
+            serde_json::json!("truncated")
+        );
+        assert_eq!(body["policy_version"]["complete"], serde_json::json!(false));
+        assert_eq!(body["review_required"], serde_json::json!(true));
+        assert!(
+            body["review"]["required_action"]
+                .as_str()
+                .unwrap_or("")
+                .contains("perlu baca sumber asli"),
+            "review must tell the human to read the original source"
+        );
+        let review_id = body["review"]["id"].as_str().unwrap().to_string();
+
+        // 2. The review is listed as pending.
+        let resp = client
+            .get(format!("{}/v1/research/authorization-reviews", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["pending"], serde_json::json!(1));
+        assert_eq!(body["reviews"][0]["id"], serde_json::json!(review_id));
+
+        // 3. The export is refused while the review is pending (409).
+        let resp = client
+            .post(format!("{}/v1/research/report/draft", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({ "finding_ids": ["f_x"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], serde_json::json!("conflict"));
+
+        // 4. A human resolves the review -> the gate lifts.
+        let resp = client
+            .post(format!(
+                "{}/v1/research/authorization-reviews/{}/resolve",
+                base, review_id
+            ))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({ "note": "sumber asli dibaca" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], serde_json::json!("resolved"));
+
+        // 5. The export now passes the gate (the unknown finding id
+        // 404s normally instead of the review conflict).
+        let resp = client
+            .post(format!("{}/v1/research/report/draft", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({ "finding_ids": ["f_x"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // 6. The policy-versions list shows the version, zero pending.
+        let resp = client
+            .get(format!("{}/v1/research/policy-versions", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], serde_json::json!(1));
+        assert_eq!(body["pending_reviews"], serde_json::json!(0));
+        assert_eq!(
+            body["policy_versions"][0]["status"],
+            serde_json::json!("truncated")
+        );
+    }
+
+    /// Fable P0 #1 regression: EVERY LlmError variant maps to an
+    /// application/json envelope carrying a request_id — the gateway
+    /// never answers a summarize/draft failure with bare text/plain.
+    /// (A 502 seen as text/plain by a client therefore did not come
+    /// from these paths; with the retry + re-ask added, the transient
+    /// upstream failures that produced the 502s are also absorbed.)
+    #[tokio::test]
+    async fn llm_error_response_always_is_a_json_envelope_with_request_id() {
+        let cases = vec![
+            (llm::LlmError::NotConfigured, 503, "llm_not_configured"),
+            (
+                llm::LlmError::BadInput("task tidak dikenal".into()),
+                400,
+                "bad_input",
+            ),
+            (
+                llm::LlmError::NotFound("finding x not found".into()),
+                404,
+                "not_found",
+            ),
+            (llm::LlmError::BadOutput, 502, "llm_bad_output"),
+            (
+                llm::LlmError::RateLimited {
+                    retry_after_s: Some(30),
+                },
+                429,
+                "rate_limited",
+            ),
+            (llm::LlmError::Timeout, 504, "upstream_timeout"),
+            (
+                llm::LlmError::Upstream("muse upstream status 502".into()),
+                502,
+                "upstream_error",
+            ),
+        ];
+        for (err, status, code) in cases {
+            let request_id = uuid::Uuid::new_v4().to_string();
+            let resp = llm_error_response(&request_id, err);
+            assert_eq!(resp.status().as_u16(), status);
+            let content_type = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                content_type.starts_with("application/json"),
+                "{} content-type: {}",
+                code,
+                content_type
+            );
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                body["request_id"],
+                serde_json::json!(request_id),
+                "{}",
+                code
+            );
+            assert_eq!(body["error"]["code"], serde_json::json!(code));
+        }
+    }
+
+    /// Over HTTP: an unconfigured LLM answers 503 llm_not_configured as
+    /// the same JSON envelope with a fresh request_id (a resolvable
+    /// evidence id is needed first — unknown ids are 400 before the
+    /// backend is ever consulted).
+    #[tokio::test]
+    async fn summarize_unconfigured_answers_503_envelope_over_http() {
+        let (base, key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+
+        // Manual evidence upload (no upstream involved) -> an id that
+        // resolves in the tester's workspace.
+        let resp = client
+            .post(format!("{}/v1/research/evidence", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "url": "https://example.com/doc",
+                "title": "Dokumen uji",
+                "markdown": "isi dokumen uji"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let saved: serde_json::Value = resp.json().await.unwrap();
+        let ev_id = saved["id"]
+            .as_str()
+            .expect("manual upload returns id")
+            .to_string();
+
+        let resp = client
+            .post(format!("{}/v1/research/summarize", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({"evidence_ids": [ev_id]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("application/json"));
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let request_id = body["request_id"].as_str().expect("request_id").to_string();
+        assert!(uuid::Uuid::parse_str(&request_id).is_ok());
+        assert_eq!(
+            body["error"]["code"],
+            serde_json::json!("llm_not_configured")
+        );
+    }
+
+    #[tokio::test]
+    async fn method_not_allowed_uses_error_envelope() {
+        let (base, key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+        let cases = [
+            ("/v1/research/evidence/search", "POST"),
+            ("/v1/research/monitor/mon_test", "DELETE"),
+        ];
+        let mut request_ids = Vec::new();
+
+        for (path, expected_allow) in cases {
+            let resp = client
+                .get(format!("{}{}", base, path))
+                .bearer_auth(&key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::METHOD_NOT_ALLOWED,
+                "{}",
+                path
+            );
+            assert_eq!(
+                resp.headers().get("allow").and_then(|v| v.to_str().ok()),
+                Some(expected_allow),
+                "{}",
+                path
+            );
+            let content_type = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            assert!(
+                content_type.starts_with("application/json"),
+                "{} content-type: {}",
+                path,
+                content_type
+            );
+            let body: serde_json::Value = resp.json().await.unwrap();
+            let request_id = body["request_id"]
+                .as_str()
+                .expect("request_id must be a string")
+                .to_string();
+            assert!(uuid::Uuid::parse_str(&request_id).is_ok());
+            assert_eq!(
+                body["error"]["code"],
+                serde_json::json!("method_not_allowed")
+            );
+            assert_eq!(
+                body["error"]["message"],
+                serde_json::json!("method not allowed for this route")
+            );
+            assert!(body["error"].get("retry_after_s").is_none());
+            request_ids.push(request_id);
+        }
+        assert_ne!(request_ids[0], request_ids[1]);
+
+        let resp = client
+            .get(format!("{}{}", base, "/v1/research/evidence/search"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], serde_json::json!("unauthorized"));
+    }
+
+    /// P1 #4: GET /docs is served WITHOUT auth (a new agent must be able
+    /// to read the quickstart before it has a key) and contains the
+    /// essentials: both auth headers, the exact limits, freshness,
+    /// envelope + status codes, the endpoint list, and the full
+    /// end-to-end example flow.
+    #[tokio::test]
+    async fn docs_served_without_auth_and_contains_quickstart_essentials() {
+        let (base, _key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+
+        let resp = client.get(format!("{}/docs", base)).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .starts_with("text/html"),
+            "docs must be HTML"
+        );
+        let body = resp.text().await.unwrap();
+        for keyword in [
+            "Authorization: Bearer",
+            "X-Api-Key",
+            "request_id",
+            "retry_after_s",
+            "max_age_s",
+            // exact limits, straight from the code
+            "65.536",
+            "20.000",
+            "2.000",
+            "2 MiB",
+            "100",
+            "50",
+            "20",
+            "10",
+            "5 req/detik",
+            "800",
+            "86.400",
+            // endpoint list + example flow
+            "/v1/research/search",
+            "/v1/research/aisa/search",
+            "/v1/research/fetch",
+            "/v1/research/evidence",
+            "/v1/research/monitor",
+            "/v1/research/scope",
+            "/v1/research/policy-versions",
+            "/v1/research/authorization-reviews",
+            "/v1/research/advisory/scan",
+            "/v1/research/advisory/verify",
+            "/v1/research/advisory/findings",
+            "/v1/research/report/draft",
+            "/v1/research/summarize",
+            "/v1/research/triage/draft",
+            "evidence_id",
+            "finding_id",
+            "temuan terverifikasi",
+            "Contoh alur",
+        ] {
+            assert!(body.contains(keyword), "docs must mention {:?}", keyword);
+        }
+    }
+
+    /// P2 DM 159: every documented operation's 200 response now carries
+    /// an application/json schema $ref (the three public routes carry the
+    /// right content type instead), every $ref in the spec resolves, and
+    /// every 200 response schema documents request_id.
+    #[tokio::test]
+    async fn openapi_response_schemas_complete_and_refs_resolve() {
+        let (base, _key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("{}/openapi.json", base))
+            .send()
+            .await
+            .unwrap();
+        let spec: serde_json::Value = resp.json().await.unwrap();
+
+        // Every $ref pointer in the whole spec must resolve.
+        fn collect_refs(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::Object(map) => {
+                    if let Some(r) = map.get("$ref") {
+                        if let Some(s) = r.as_str() {
+                            out.push(s.to_string());
+                        }
+                    }
+                    for child in map.values() {
+                        collect_refs(child, out);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for child in items {
+                        collect_refs(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn resolve<'a>(
+            spec: &'a serde_json::Value,
+            pointer: &str,
+        ) -> Option<&'a serde_json::Value> {
+            let mut cur = spec;
+            for token in pointer.trim_start_matches("#/").split('/') {
+                cur = cur.get(token)?;
+            }
+            Some(cur)
+        }
+        let mut refs = Vec::new();
+        collect_refs(&spec, &mut refs);
+        assert!(!refs.is_empty(), "spec must contain $refs");
+        for r in &refs {
+            assert!(
+                resolve(&spec, r).is_some(),
+                "unresolved $ref {:?} in spec",
+                r
+            );
+        }
+
+        // The public routes document the right content type, not schemas.
+        assert!(
+            spec["paths"]["/healthz"]["get"]["responses"]["200"]["content"]["application/json"]
+                .is_object(),
+            "/healthz 200 must be application/json"
+        );
+        assert!(
+            spec["paths"]["/docs"]["get"]["responses"]["200"]["content"]["text/html"].is_object(),
+            "/docs 200 must be text/html"
+        );
+        assert!(
+            spec["paths"]["/openapi.json"]["get"]["responses"]["200"]["content"]
+                ["application/json"]
+                .is_object(),
+            "/openapi.json 200 must be application/json"
+        );
+
+        // Every documented operation 200 under /v1/ references a
+        // response schema that exists and requires request_id.
+        for (path, item) in spec["paths"].as_object().unwrap() {
+            if matches!(path.as_str(), "/healthz" | "/docs" | "/openapi.json") {
+                continue;
+            }
+            for (method, op) in item.as_object().unwrap() {
+                if !matches!(method.as_str(), "get" | "post" | "patch" | "delete") {
+                    continue;
+                }
+                let resp200 = &op["responses"]["200"];
+                let schema = &resp200["content"]["application/json"]["schema"];
+                let ref_name = schema["$ref"].as_str().unwrap_or_else(|| {
+                    panic!("{} {} 200 must reference a response schema", method, path)
+                });
+                let target = resolve(&spec, ref_name).unwrap_or_else(|| {
+                    panic!("unresolved ref {} for {} {}", ref_name, method, path)
+                });
+                fn mentions_request_id(v: &serde_json::Value) -> bool {
+                    v.get("request_id").is_some()
+                        || v.as_object()
+                            .map(|m| {
+                                m.values().any(mentions_request_id)
+                                    || m.get("allOf")
+                                        .and_then(|a| a.as_array())
+                                        .map(|arr| arr.iter().any(mentions_request_id))
+                                        .unwrap_or(false)
+                            })
+                            .unwrap_or(false)
+                }
+                assert!(
+                    mentions_request_id(target),
+                    "{} {} response schema {} must document request_id",
+                    method,
+                    path,
+                    ref_name
+                );
+            }
+        }
+    }
+
+    /// P1 #4: GET /openapi.json without auth is valid JSON with the
+    /// main paths, both security schemes, and limits consistent with
+    /// /docs.
+    #[tokio::test]
+    async fn openapi_json_is_valid_and_lists_main_paths() {
+        let (base, _key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .get(format!("{}/openapi.json", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("application/json"));
+        let spec: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(spec["openapi"], serde_json::json!("3.0.3"));
+        assert!(
+            spec["components"]["securitySchemes"]["bearerAuth"].is_object(),
+            "bearerAuth security scheme"
+        );
+        assert!(
+            spec["components"]["securitySchemes"]["apiKeyHeader"]["name"]
+                == serde_json::json!("X-Api-Key"),
+            "X-Api-Key security scheme"
+        );
+        for path in [
+            "/healthz",
+            "/docs",
+            "/openapi.json",
+            "/v1/research/search",
+            "/v1/research/aisa/search",
+            "/v1/research/fetch",
+            "/v1/research/metrics",
+            "/v1/research/evidence",
+            "/v1/research/evidence/search",
+            "/v1/research/evidence/intake-review",
+            "/v1/research/evidence/{id}",
+            "/v1/research/monitor",
+            "/v1/research/monitor/{id}",
+            "/v1/research/monitor/{id}/check",
+            "/v1/research/scope",
+            "/v1/research/scope/{id}",
+            "/v1/research/advisory/scan",
+            "/v1/research/advisory/verify",
+            "/v1/research/advisory/findings",
+            "/v1/research/report/draft",
+            "/v1/research/summarize",
+            "/v1/research/triage/draft",
+            "/v1/research/disclosure-cases",
+            "/v1/research/disclosure-cases/{id}",
+            "/v1/research/disclosure-cases/{id}/export",
+        ] {
+            assert!(
+                spec["paths"][path].is_object(),
+                "openapi must list path {:?}",
+                path
+            );
+        }
+        // Limits consistent with the code and /docs.
+        assert_eq!(
+            spec["components"]["schemas"]["FetchRequest"]["properties"]["max_age_s"]["maximum"],
+            serde_json::json!(86400)
+        );
+        assert_eq!(
+            spec["components"]["schemas"]["SummarizeRequest"]["properties"]["evidence_ids"]
+                ["maxItems"],
+            serde_json::json!(10)
+        );
+        // The docs routes are the only ones with security: [] (no auth).
+        assert!(
+            spec["paths"]["/docs"]["get"]["security"] == serde_json::json!([]),
+            "docs route must be marked unauthenticated"
+        );
+    }
+
+    /// Minimal JSON Schema checker for the constructs the spec uses
+    /// ($ref, allOf, type, nullable, required, properties, items).
+    /// `format` is ignored. Used by the contract test below to prove
+    /// the live responses validate against the published schemas.
+    fn schema_validate(
+        spec: &serde_json::Value,
+        schema: &serde_json::Value,
+        value: &serde_json::Value,
+        path: &str,
+        errors: &mut Vec<String>,
+    ) {
+        if let Some(reference) = schema.get("$ref").and_then(|v| v.as_str()) {
+            let mut cur = spec;
+            for token in reference.trim_start_matches("#/").split('/') {
+                cur = &cur[token];
+            }
+            schema_validate(spec, cur, value, path, errors);
+            return;
+        }
+        if let Some(subs) = schema.get("allOf").and_then(|v| v.as_array()) {
+            for sub in subs {
+                schema_validate(spec, sub, value, path, errors);
+            }
+        }
+        if let Some(expected) = schema.get("type").and_then(|v| v.as_str()) {
+            let type_ok = match expected {
+                "object" => value.is_object(),
+                "array" => value.is_array(),
+                "string" => value.is_string(),
+                "integer" => value.is_i64() || value.is_u64(),
+                "number" => value.is_number(),
+                "boolean" => value.is_boolean(),
+                other => panic!("unsupported type {} in test validator", other),
+            };
+            // OpenAPI 3.0 nullability: null passes only with nullable.
+            let nullable = schema
+                .get("nullable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !type_ok && !(value.is_null() && nullable) {
+                errors.push(format!(
+                    "{}: expected type {}, got {}",
+                    path, expected, value
+                ));
+            }
+        }
+        if let Some(required) = schema.get("required").and_then(|v| v.as_array()) {
+            for name in required.iter().filter_map(|v| v.as_str()) {
+                let present = value
+                    .as_object()
+                    .map(|m| m.contains_key(name))
+                    .unwrap_or(false);
+                if !present {
+                    errors.push(format!("{}: missing required property {:?}", path, name));
+                }
+            }
+        }
+        if let (Some(props), Some(obj)) = (
+            schema.get("properties").and_then(|v| v.as_object()),
+            value.as_object(),
+        ) {
+            for (name, sub) in props {
+                if let Some(v) = obj.get(name) {
+                    schema_validate(spec, sub, v, &format!("{}.{}", path, name), errors);
+                }
+            }
+        }
+        if let (Some(items), Some(arr)) = (schema.get("items"), value.as_array()) {
+            for (i, v) in arr.iter().enumerate() {
+                schema_validate(spec, items, v, &format!("{}[{}]", path, i), errors);
+            }
+        }
+    }
+
+    /// P2 DM 163: when a capture's completeness is unknown (legacy rows
+    /// stored before the truncated flag existed) the API answers
+    /// `truncated: null` — never false. The OpenAPI schemas must accept
+    /// that: nullable: true on FetchResponse.truncated, Evidence.truncated
+    /// and Citation.truncated. This contract test seeds a legacy row,
+    /// exercises the live report/draft and evidence GET responses, and
+    /// validates them against the schemas served by /openapi.json. On
+    /// the old schemas (plain type: boolean) the null truncated values
+    /// fail validation, proving the fix.
+    #[tokio::test]
+    async fn openapi_nullable_truncated_matches_live_null_responses() {
+        // Legacy evidence row (truncated = None) seeded directly in the
+        // store — the only way this state arises; no HTTP route
+        // produces it anymore.
+        let (base, key, state) = spawn_test_app_with_state().await;
+        let adv_id = state
+            .store
+            .advisory_put(
+                "tester",
+                "GHSA-null",
+                Some("CVE-2026-4444"),
+                Some("crates.io"),
+                "tokio",
+                None,
+                Some("HIGH"),
+                None,
+                Some("nullable truncated finding"),
+                None,
+                "osv",
+                None,
+            )
+            .unwrap();
+        let (fid, _) = state
+            .store
+            .finding_put("tester", &adv_id, "tokio", "1.0.0")
+            .unwrap();
+        let ev_id = state
+            .store
+            .evidence_put(
+                "tester",
+                "poc body",
+                "https://target.example/legacy",
+                None,
+                Some("PoC"),
+                None,
+                None,
+                "manual",
+                "poc body",
+                None, // legacy row: completeness unknown — truncated stays null
+            )
+            .unwrap();
+        state
+            .store
+            .finding_verify("tester", &fid, std::slice::from_ref(&ev_id))
+            .unwrap();
+
+        let client = reqwest::Client::new();
+        let spec: serde_json::Value = client
+            .get(format!("{}/openapi.json", base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // The three truncated fields must be nullable booleans.
+        for schema_name in ["FetchResponse", "Evidence", "Citation"] {
+            let truncated = &spec["components"]["schemas"][schema_name]["properties"]["truncated"];
+            assert_eq!(
+                truncated["type"],
+                serde_json::json!("boolean"),
+                "{}.truncated must stay type boolean",
+                schema_name
+            );
+            assert_eq!(
+                truncated["nullable"],
+                serde_json::json!(true),
+                "{}.truncated must accept null (API returns null when unknown)",
+                schema_name
+            );
+        }
+
+        // Live POST /v1/research/report/draft: citations[0].truncated is
+        // null (NOT false) and the whole response validates against
+        // ReportDraftResponse.
+        let draft: serde_json::Value = client
+            .post(format!("{}/v1/research/report/draft", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({ "finding_ids": [fid] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(draft["draft_markdown"].as_str().is_some());
+        assert!(
+            draft["citations"][0]["truncated"].is_null(),
+            "unknown truncated must be returned as null, never coerced to false"
+        );
+
+        // Live GET /v1/research/evidence/{id}: truncated is null (NOT
+        // false) and the response validates against EvidenceResponse.
+        let evidence: serde_json::Value = client
+            .get(format!("{}/v1/research/evidence/{}", base, ev_id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(evidence["id"].as_str(), Some(ev_id.as_str()));
+        assert!(
+            evidence["truncated"].is_null(),
+            "unknown truncated must be returned as null, never coerced to false"
+        );
+
+        // FetchResponse cannot produce a null truncated over HTTP
+        // anymore (every fetch knows its outcome), but the same legacy
+        // unknown state is contractual: validate a truncated:null
+        // fixture against the published schema.
+        let fetch_fixture = serde_json::json!({
+            "provider": "search",
+            "url": "https://target.example/legacy",
+            "markdown": "poc body",
+            "truncated": null,
+            "cached": false,
+            "request_id": "00000000-0000-0000-0000-000000000000"
+        });
+
+        // Validate all three live/fixture payloads against the schemas
+        // actually served by /openapi.json.
+        let mut errors = Vec::new();
+        schema_validate(
+            &spec,
+            &spec["components"]["schemas"]["ReportDraftResponse"],
+            &draft,
+            "draft",
+            &mut errors,
+        );
+        schema_validate(
+            &spec,
+            &spec["components"]["schemas"]["EvidenceResponse"],
+            &evidence,
+            "evidence",
+            &mut errors,
+        );
+        schema_validate(
+            &spec,
+            &spec["components"]["schemas"]["FetchResponse"],
+            &fetch_fixture,
+            "fetch",
+            &mut errors,
+        );
+        assert!(
+            errors.is_empty(),
+            "live responses with truncated:null must validate against the OpenAPI schemas: {:?}",
+            errors
+        );
+    }
+
+    /// P1 #4: the documentation routes do not disturb the existing
+    /// routes: /healthz still answers, /v1/* still requires auth, an
+    /// unknown path still gets the JSON 404 envelope, and a wrong
+    /// method on a docs route gets the JSON 405 envelope (never bare
+    /// text).
+    #[tokio::test]
+    async fn docs_routes_do_not_disturb_existing_routes() {
+        let (base, key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .get(format!("{}/healthz", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.json::<serde_json::Value>().await.unwrap()["status"],
+            serde_json::json!("ok")
+        );
+
+        // /v1/* still requires auth.
+        let resp = client
+            .post(format!("{}/v1/research/search", base))
+            .json(&serde_json::json!({"query": "x"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Unknown path -> JSON 404 envelope with request_id.
+        let resp = client
+            .get(format!("{}/v1/unknown", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(uuid::Uuid::parse_str(body["request_id"].as_str().unwrap()).is_ok());
+        assert_eq!(body["error"]["code"], serde_json::json!("not_found"));
+
+        // Wrong method on a docs route -> JSON 405 envelope.
+        let resp = client.post(format!("{}/docs", base)).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(uuid::Uuid::parse_str(body["request_id"].as_str().unwrap()).is_ok());
+        assert_eq!(
+            body["error"]["code"],
+            serde_json::json!("method_not_allowed")
+        );
+    }
+
+    // -------------------------------------------------------------------
+    // AIsa search provider (/v1/research/aisa/search)
+    // -------------------------------------------------------------------
+
+    /// Spawn the app with a CONFIGURED AIsa client (the same shape the
+    /// aisa tests need: real-looking key, mock base URL).
+    async fn spawn_test_app_with_aisa(client: Arc<aisa::AisaClient>) -> (String, String) {
+        let (app, _state, key) = test_app_inner(client);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{}", addr), key)
+    }
+
+    /// A local mock of the AIsa upstream (POST the configured search route).
+    /// Records every Authorization / X-AISA-Max-Price-USD header pair and
+    /// request body it saw; answers with `status`, the given response
+    /// headers and the given JSON body.
+    async fn spawn_mock_aisa(
+        status: u16,
+        response_headers: Vec<(String, String)>,
+        body: serde_json::Value,
+    ) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use axum::response::IntoResponse;
+        let seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_req = seen.clone();
+        let app = axum::Router::new().route(
+            "/search",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, req: axum::Json<serde_json::Value>| {
+                    let seen_req = seen_req.clone();
+                    async move {
+                        seen_req.lock().unwrap().push(json!({
+                            "authorization": headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok()),
+                            "x_aisa_max_price_usd": headers
+                                .get("x-aisa-max-price-usd")
+                                .and_then(|v| v.to_str().ok()),
+                            "body": req.0,
+                        }));
+                        let mut resp = (
+                            axum::http::StatusCode::from_u16(status).unwrap(),
+                            axum::Json(body),
+                        )
+                            .into_response();
+                        for (k, v) in response_headers {
+                            resp.headers_mut().insert(
+                                k.parse::<axum::http::HeaderName>().unwrap(),
+                                v.parse::<axum::http::HeaderValue>().unwrap(),
+                            );
+                        }
+                        resp
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{}", addr), seen)
+    }
+
+    /// A canned successful AIsa answer (search response shape).
+    fn aisa_ok_body() -> serde_json::Value {
+        json!({
+            "query": "acme smartwatch complaints",
+            "request_id": "aisa-req-1",
+            "response_time": 1234,
+            "results": [
+                {
+                    "title": "Acme watch stopped after a week - Reddit",
+                    "url": "https://www.reddit.com/r/smartwatch/comments/1/acme_stopped",
+                    "content": "My Acme watch died after 7 days. Support ignored me for weeks.",
+                    "score": 0.97
+                },
+                {
+                    "title": "Acme Smartwatch review - Trustpilot",
+                    "url": "https://www.trustpilot.com/review/acme.example",
+                    "content": "Complaints about battery life and the refund process.",
+                    "score": 0.88
+                }
+            ]
+        })
+    }
+
+    /// Unconfigured (AISA_API_KEY empty) -> 503 aisa_not_configured in
+    /// the shared JSON envelope — and NO upstream call is attempted.
+    #[tokio::test]
+    async fn aisa_search_unconfigured_answers_503_envelope() {
+        let (base, key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/aisa/search", base))
+            .bearer_auth(&key)
+            .json(&json!({"query": "acme complaints"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("application/json"));
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(uuid::Uuid::parse_str(body["request_id"].as_str().unwrap()).is_ok());
+        assert_eq!(
+            body["error"]["code"],
+            serde_json::json!("aisa_not_configured")
+        );
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("AISA_API_KEY"));
+    }
+
+    /// The route requires auth like every /v1/* route (401 without a
+    /// key, before any AIsa logic runs).
+    #[tokio::test]
+    async fn aisa_search_requires_auth() {
+        let (base, _key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/aisa/search", base))
+            .json(&json!({"query": "x"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], serde_json::json!("unauthorized"));
+    }
+
+    /// Input validation: empty query and out-of-range limit are 400
+    /// bad_input — and never reach the upstream.
+    #[tokio::test]
+    async fn aisa_search_validates_query_and_limit() {
+        let (mock_base, seen) = spawn_mock_aisa(200, vec![], aisa_ok_body()).await;
+        let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
+            "aisa-test-key".into(),
+            mock_base,
+            "/search".into(),
+            0.05,
+            50,
+        )))
+        .await;
+        let client = reqwest::Client::new();
+        for bad in [
+            json!({"query": "   "}),
+            json!({"limit": 5}),
+            json!({"query": "x", "limit": 0}),
+            json!({"query": "x", "limit": 11}),
+        ] {
+            let resp = client
+                .post(format!("{}/v1/research/aisa/search", base))
+                .bearer_auth(&key)
+                .json(&bad)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "{:?}", bad);
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(body["error"]["code"], serde_json::json!("bad_input"));
+        }
+        // Nothing was sent upstream (no reservation burned either).
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// Happy path against a mock upstream: 200 with cited results
+    /// (title, url, snippet, score), the settled cost from the AIsa
+    /// cost header, per-agent daily usage — and the upstream saw the
+    /// Bearer key, the per-call price ceiling and the lookups-only body
+    /// (max_results = limit, no raw content). Results are also saved
+    /// as light evidence, and the metrics endpoint reports usage.
+    #[tokio::test]
+    async fn aisa_search_mock_success_maps_results_and_cost() {
+        let (mock_base, seen) = spawn_mock_aisa(
+            200,
+            vec![(
+                "x-aisa-customer-cost-micros-usd".to_string(),
+                "16000".to_string(),
+            )],
+            aisa_ok_body(),
+        )
+        .await;
+        let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
+            "aisa-test-key".into(),
+            mock_base,
+            "/search".into(),
+            0.05,
+            50,
+        )))
+        .await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/aisa/search", base))
+            .bearer_auth(&key)
+            .json(&json!({"query": "acme smartwatch complaints", "limit": 2}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(uuid::Uuid::parse_str(body["request_id"].as_str().unwrap()).is_ok());
+        assert_eq!(body["provider"], serde_json::json!("aisa-search"));
+        assert_eq!(
+            body["query"],
+            serde_json::json!("acme smartwatch complaints")
+        );
+        assert_eq!(body["results"].as_array().unwrap().len(), 2);
+        let first = &body["results"][0];
+        assert_eq!(
+            first["url"],
+            serde_json::json!("https://www.reddit.com/r/smartwatch/comments/1/acme_stopped")
+        );
+        assert!(first["title"].as_str().unwrap().contains("Acme"));
+        assert!(first["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("died after 7 days"));
+        assert_eq!(first["score"], serde_json::json!(0.97));
+        // Settled cost from the header: 16000 micro-USD = $0.016.
+        assert_eq!(body["cost_usd"], serde_json::json!(0.016));
+        assert_eq!(body["cost_known"], serde_json::json!(true));
+        assert_eq!(body["lookups_today"], serde_json::json!(1));
+        assert_eq!(body["daily_cap"], serde_json::json!(50));
+
+        // What the upstream actually received.
+        {
+            let calls = seen.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls[0]["authorization"],
+                serde_json::json!("Bearer aisa-test-key")
+            );
+            assert_eq!(calls[0]["x_aisa_max_price_usd"], serde_json::json!("0.05"));
+            assert_eq!(calls[0]["body"]["max_results"], serde_json::json!(2));
+            assert_eq!(
+                calls[0]["body"]["query"],
+                serde_json::json!("acme smartwatch complaints")
+            );
+            assert_eq!(
+                calls[0]["body"]["include_raw_content"],
+                serde_json::json!(false)
+            );
+        }
+
+        // The results were saved as light evidence in the agent's
+        // workspace (citable later).
+        let evidence: serde_json::Value = client
+            .get(format!("{}/v1/research/evidence?limit=10", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let serialized = evidence.to_string();
+        assert!(
+            serialized.contains("acme_stopped"),
+            "evidence must keep the URL"
+        );
+
+        // The metrics endpoint reports AIsa usage (lookups + cost) and
+        // the enforced caps.
+        let metrics: serde_json::Value = client
+            .get(format!("{}/v1/research/metrics", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(metrics["aisa"]["configured"], serde_json::json!(true));
+        assert_eq!(
+            metrics["aisa"]["per_agent"]["tester"]["lookups"],
+            serde_json::json!(1)
+        );
+        assert_eq!(
+            metrics["aisa"]["per_agent"]["tester"]["cost_usd"],
+            serde_json::json!(0.016)
+        );
+        assert_eq!(
+            metrics["aisa"]["cap_enforced"]["per_agent_per_day"],
+            serde_json::json!(50)
+        );
+        assert_eq!(
+            metrics["aisa"]["cap_enforced"]["global_per_min"],
+            serde_json::json!(5)
+        );
+    }
+
+    /// A missing cost header means UNKNOWN, never free: cost_usd is
+    /// null and cost_known false.
+    #[tokio::test]
+    async fn aisa_search_missing_cost_header_means_unknown() {
+        let (mock_base, _seen) = spawn_mock_aisa(200, vec![], aisa_ok_body()).await;
+        let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
+            "aisa-test-key".into(),
+            mock_base,
+            "/search".into(),
+            0.05,
+            50,
+        )))
+        .await;
+        let client = reqwest::Client::new();
+        let body: serde_json::Value = client
+            .post(format!("{}/v1/research/aisa/search", base))
+            .bearer_auth(&key)
+            .json(&json!({"query": "acme complaints"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(body["cost_usd"].is_null());
+        assert_eq!(body["cost_known"], serde_json::json!(false));
+    }
+
+    /// Upstream failure (500) -> 502 upstream_error in the shared
+    /// envelope: no stack trace, no upstream body, and NO key value in
+    /// the response. The failed call also never burns the daily cap
+    /// (the reservation is refunded).
+    #[tokio::test]
+    async fn aisa_search_upstream_500_maps_to_clean_502_and_refunds_cap() {
+        let (mock_base, _seen) = spawn_mock_aisa(
+            500,
+            vec![],
+            json!({"error": {"message": "internal upstream failure"}}),
+        )
+        .await;
+        let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
+            "aisa-test-key".into(),
+            mock_base,
+            "/search".into(),
+            0.05,
+            1, // cap 1: the refunded reservation must allow a retry
+        )))
+        .await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/aisa/search", base))
+            .bearer_auth(&key)
+            .json(&json!({"query": "acme complaints"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+        let text = resp.text().await.unwrap();
+        assert!(text.contains("\"upstream_error\""));
+        assert!(text.contains("status 500"));
+        // No key leak, no upstream body echoed.
+        assert!(!text.contains("aisa-test-key"));
+        assert!(!text.contains("internal upstream failure"));
+        assert!(!text.contains("Bearer"));
+
+        // The refund means the agent still has their full daily cap.
+        // (Point the same app at a healthy mock: swap is not possible,
+        // so just verify the ledger — the failed call recorded 0.)
+        let metrics: serde_json::Value = client
+            .get(format!("{}/v1/research/metrics", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lookups = &metrics["aisa"]["per_agent"]["tester"]["lookups"];
+        assert!(
+            lookups.is_null() || lookups == &serde_json::json!(0),
+            "failed call must not burn the daily cap (got {})",
+            lookups
+        );
+    }
+
+    /// Upstream 429 -> 429 rate_limited with the upstream Retry-After
+    /// honored; the failed call is refunded.
+    #[tokio::test]
+    async fn aisa_search_upstream_429_maps_to_429_with_retry_after() {
+        let (mock_base, _seen) = spawn_mock_aisa(
+            429,
+            vec![("retry-after".to_string(), "7".to_string())],
+            json!({"error": {"message": "slow down"}}),
+        )
+        .await;
+        let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
+            "aisa-test-key".into(),
+            mock_base,
+            "/search".into(),
+            0.05,
+            50,
+        )))
+        .await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/aisa/search", base))
+            .bearer_auth(&key)
+            .json(&json!({"query": "acme complaints"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], serde_json::json!("rate_limited"));
+        assert_eq!(body["error"]["retry_after_s"], serde_json::json!(7));
+    }
+
+    /// The enforced per-agent DAILY cap (owner's key rule): with cap 2,
+    /// the third lookup of the day is 429 rate_limited with a retry
+    /// hint until UTC midnight — and the upstream is not called.
+    #[tokio::test]
+    async fn aisa_search_per_agent_daily_cap_is_enforced() {
+        let (mock_base, seen) = spawn_mock_aisa(200, vec![], aisa_ok_body()).await;
+        let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
+            "aisa-test-key".into(),
+            mock_base,
+            "/search".into(),
+            0.05,
+            2, // daily cap 2
+        )))
+        .await;
+        let client = reqwest::Client::new();
+        for expected_lookups in [1, 2] {
+            let body: serde_json::Value = client
+                .post(format!("{}/v1/research/aisa/search", base))
+                .bearer_auth(&key)
+                .json(&json!({"query": "acme complaints"}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(body["lookups_today"], serde_json::json!(expected_lookups));
+        }
+        // Third call: cap reached -> 429 with a retry hint, no upstream
+        // call (the mock saw exactly 2 requests).
+        let resp = client
+            .post(format!("{}/v1/research/aisa/search", base))
+            .bearer_auth(&key)
+            .json(&json!({"query": "acme complaints"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], serde_json::json!("rate_limited"));
+        let retry = body["error"]["retry_after_s"].as_u64().unwrap();
+        assert!((1..=86_400).contains(&retry));
+        assert!(body["error"]["message"].as_str().unwrap().contains("daily"));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    // ----------------------- evidence intake review (T2/P0) --------------
+
+    /// REQUIRED acceptance test (T2/P0), over HTTP: a SYNTHETIC
+    /// attachment marked with private data (a patient name) MUST be
+    /// rejected BEFORE anything is stored — the evidence list and the
+    /// FTS index stay empty afterwards.
+    #[tokio::test]
+    async fn intake_review_rejects_synthetic_private_data_over_http() {
+        let (base, key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/evidence/intake-review", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "url": "https://example.com/attachment",
+                "title": "Mock screenshot",
+                "markdown": "Patient: Jean Dupont — synthetic mock-up",
+                "synthetic": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], serde_json::json!("bad_input"));
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("nothing was stored"),
+            "{}",
+            body
+        );
+        assert!(body["request_id"].as_str().is_some());
+
+        // Nothing was stored: the evidence list is empty.
+        let resp = client
+            .get(format!("{}/v1/research/evidence", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let list: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(list["total"], serde_json::json!(0), "{}", list);
+
+        // And the FTS index never saw the patient name either.
+        let resp = client
+            .post(format!("{}/v1/research/evidence/search", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({"query": "Dupont"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let search: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(search["total"], serde_json::json!(0), "{}", search);
+    }
+
+    /// Over HTTP: real evidence carrying a patient name is HELD with
+    /// 409 + a request for the redacted version, and nothing is
+    /// stored (OneDoc rule). A clean resubmission is then stored.
+    #[tokio::test]
+    async fn intake_review_holds_patient_evidence_over_http() {
+        let (base, key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/evidence/intake-review", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "url": "https://app.onedoc.example/record/1",
+                "title": "OneDoc attachment",
+                "markdown": "nama pasien: Budi Santoso\nrekam medis lengkap"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], serde_json::json!("conflict"));
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("redacted"),
+            "{}",
+            body
+        );
+
+        // Nothing stored; the redacted resubmission passes and IS
+        // stored (with local redaction applied).
+        let resp = client
+            .get(format!("{}/v1/research/evidence", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let list: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(list["total"], serde_json::json!(0), "{}", list);
+
+        let resp = client
+            .post(format!("{}/v1/research/evidence/intake-review", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "url": "https://app.onedoc.example/record/1",
+                "title": "OneDoc attachment (redacted)",
+                "markdown": "the patient record export, redacted by the uploader"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let saved: serde_json::Value = resp.json().await.unwrap();
+        let ev_id = saved["id"]
+            .as_str()
+            .expect("stored intake evidence id")
+            .to_string();
+        assert_eq!(saved["decision"], serde_json::json!("stored"));
+        assert_eq!(saved["llm_forwarded"], serde_json::json!(false));
+
+        let resp = client
+            .get(format!("{}/v1/research/evidence/{}", base, ev_id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let stored: serde_json::Value = resp.json().await.unwrap();
+        assert!(
+            stored["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("redacted by the uploader"),
+            "{}",
+            stored
+        );
+    }
+
+    /// Over HTTP: a synthetic illustration is stored with the
+    /// mandatory label, and a clean submission is stored with local
+    /// redaction applied (email/IP/URL param placeholders).
+    #[tokio::test]
+    async fn intake_review_labels_synthetic_and_redacts_over_http() {
+        let (base, key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+
+        // Synthetic -> labeled.
+        let resp = client
+            .post(format!("{}/v1/research/evidence/intake-review", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "url": "https://example.com/mock",
+                "title": "Login page mock",
+                "markdown": "# mock login page",
+                "synthetic": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let saved: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(saved["synthetic"], serde_json::json!(true));
+        assert_eq!(saved["synthetic_labeled"], serde_json::json!(true));
+        let ev_id = saved["id"].as_str().unwrap().to_string();
+        let resp = client
+            .get(format!("{}/v1/research/evidence/{}", base, ev_id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let stored: serde_json::Value = resp.json().await.unwrap();
+        assert!(
+            stored["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("[SYNTHETIC ILLUSTRATION]"),
+            "{}",
+            stored
+        );
+
+        // Clean real evidence -> stored as the locally redacted
+        // minimum version.
+        let resp = client
+            .post(format!("{}/v1/research/evidence/intake-review", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "url": "https://example.com/report?token=abc123&page=1",
+                "title": "Report from admin@example.com",
+                "markdown": "host 10.0.0.7 leaked data"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let saved: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(saved["redactions"]["emails"], serde_json::json!(1));
+        assert_eq!(saved["redactions"]["ip_addresses"], serde_json::json!(1));
+        assert_eq!(saved["redactions"]["url_parameters"], serde_json::json!(1));
+        let ev_id = saved["id"].as_str().unwrap().to_string();
+        let resp = client
+            .get(format!("{}/v1/research/evidence/{}", base, ev_id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let stored: serde_json::Value = resp.json().await.unwrap();
+        let md = stored["markdown"].as_str().unwrap();
+        assert!(md.contains("[REDACTED:ip]"), "{}", md);
+        assert!(!md.contains("10.0.0.7"), "{}", md);
+        let url = stored["url"].as_str().unwrap();
+        assert!(url.contains("token=[REDACTED]"), "{}", url);
+        assert!(!url.contains("abc123"), "{}", url);
+    }
+
+    /// LIVE wiring test against the REAL AIsa API (aisa.one). Ignored
+    /// by default because every run bills the owner's AIsa wallet;
+    /// run explicitly:
+    ///   cargo test --release aisa_live -- --ignored --nocapture
+    /// Uses one cheap query (limit 2, basic depth) and prints the
+    /// settled cost from the response so it can be reported.
+    #[tokio::test]
+    #[ignore = "bills the real AIsa wallet; run explicitly with --ignored"]
+    async fn aisa_live_search_wiring_against_real_api() {
+        let cfg = config::Config::load();
+        if cfg.aisa_api_key.is_empty() {
+            eprintln!("SKIP: AISA_API_KEY not configured");
+            return;
+        }
+        let (base, key) = spawn_test_app_with_aisa(Arc::new(aisa::AisaClient::new(
+            cfg.aisa_api_key.clone(),
+            cfg.aisa_base_url.clone(),
+            cfg.aisa_search_path.clone(),
+            cfg.aisa_max_call_usd,
+            cfg.aisa_agent_daily_cap,
+        )))
+        .await;
+        let client = reqwest::Client::new();
+        let started = std::time::Instant::now();
+        let resp = client
+            .post(format!("{}/v1/research/aisa/search", base))
+            .bearer_auth(&key)
+            .json(&json!({"query": "rust programming language", "limit": 2}))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.unwrap();
+        println!(
+            "aisa_live_search: status {} in {} ms, cost_usd {:?} (known: {}), results {}",
+            status,
+            started.elapsed().as_millis(),
+            body["cost_usd"],
+            body["cost_known"],
+            body["results"].as_array().map(|r| r.len()).unwrap_or(0)
+        );
+        assert_eq!(status, reqwest::StatusCode::OK);
+        assert_eq!(body["provider"], serde_json::json!("aisa-search"));
+        assert!(
+            !body["results"].as_array().unwrap().is_empty(),
+            "live query must return results"
+        );
+        for r in body["results"].as_array().unwrap() {
+            assert!(r["url"].as_str().is_some_and(|u| u.starts_with("http")));
+            assert!(r["title"].as_str().is_some_and(|t| !t.is_empty()));
+        }
+    }
+
+    // ---------------------- retention + audit (Tugas 3 P1) --------------
+
+    /// Helper: seed one evidence row tagged with a program and (option)
+    /// a fetch_cache derivative for the same URL.
+    async fn seed_tagged_evidence(
+        state: &Arc<AppState>,
+        body: &str,
+        url: &str,
+        program: &str,
+        with_cache: bool,
+    ) -> String {
+        let id = state
+            .store
+            .evidence_put(
+                "tester",
+                body,
+                url,
+                None,
+                Some(&format!("title {}", body)),
+                None,
+                None,
+                "manual",
+                body,
+                Some(false),
+            )
+            .unwrap();
+        assert!(state
+            .store
+            .evidence_update_meta("tester", &id, None, None, Some(program))
+            .unwrap());
+        if with_cache {
+            state.store.cache_put(
+                &store::Store::url_hash(url),
+                url,
+                None,
+                None,
+                body,
+                "search-public",
+                false,
+            );
+        }
+        id
+    }
+
+    /// Retention is PER PROGRAM: closing program A (retention 0 days =
+    /// immediate) purges only A's evidence + derivatives, while program
+    /// B (30 days) keeps everything. The purge removes the evidence, its
+    /// FTS row and the fetch_cache derivative, stamps purged_at, and
+    /// leaves an audit trail.
+    #[tokio::test]
+    async fn retention_per_program_purges_expired_case_and_derivatives() {
+        let (base, key, state) = spawn_test_app_with_state().await;
+        let ev_a = seed_tagged_evidence(
+            &state,
+            "retention poc alpha",
+            "https://target.example/alpha",
+            "program-alpha",
+            true,
+        )
+        .await;
+        let ev_b = seed_tagged_evidence(
+            &state,
+            "retention poc beta",
+            "https://target.example/beta",
+            "program-beta",
+            false,
+        )
+        .await;
+        let client = reqwest::Client::new();
+
+        // Set the two per-program policies.
+        let pol: serde_json::Value = client
+            .post(format!("{}/v1/research/evidence/retention", base))
+            .bearer_auth(&key)
+            .json(&json!({ "program": "program-alpha", "retention_days": 0, "backup_days": 7 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            pol["policy"]["retention_days"],
+            serde_json::json!(0),
+            "policy is per program — alpha gets its own number"
+        );
+        let pol_b: serde_json::Value = client
+            .post(format!("{}/v1/research/evidence/retention", base))
+            .bearer_auth(&key)
+            .json(&json!({ "program": "program-beta", "retention_days": 30 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            pol_b["policy"]["backup_days"],
+            serde_json::json!(30),
+            "default backup_days"
+        );
+
+        // Close case alpha: the retention clock starts now.
+        let closed: serde_json::Value = client
+            .post(format!("{}/v1/research/evidence/retention/close", base))
+            .bearer_auth(&key)
+            .json(&json!({ "program": "program-alpha" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let closed_at = closed["policy"]["closed_at"].as_i64().unwrap();
+        let expires_at = closed["policy"]["expires_at"].as_i64().unwrap();
+        let backup_expires_at = closed["policy"]["backup_expires_at"].as_i64().unwrap();
+        assert_eq!(expires_at, closed_at, "retention 0 days: expires at close");
+        assert_eq!(
+            backup_expires_at,
+            expires_at + 7 * 86_400,
+            "backup expiry recorded"
+        );
+        assert!(closed["policy"]["purged_at"].is_null());
+
+        // GET retention sweeps the expired case first.
+        let listed: serde_json::Value = client
+            .get(format!("{}/v1/research/evidence/retention", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed["policies"].as_array().unwrap().len(), 2);
+        let purged = listed["purged"].as_array().unwrap();
+        assert_eq!(purged.len(), 1, "only the expired case is swept");
+        assert_eq!(purged[0]["program"], serde_json::json!("program-alpha"));
+        assert_eq!(purged[0]["purged_evidence"], serde_json::json!(1));
+        assert_eq!(purged[0]["cache_deleted"], serde_json::json!(1));
+        assert_eq!(purged[0]["skipped_referenced"], serde_json::json!(0));
+        assert!(purged[0]["purged_at"].as_i64().is_some());
+
+        // Evidence alpha is gone (row + FTS + cache derivative);
+        // evidence beta is untouched.
+        let resp = client
+            .get(format!("{}/v1/research/evidence/{}", base, ev_a))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "purged evidence 404"
+        );
+        assert!(
+            state
+                .store
+                .cache_get(
+                    &store::Store::url_hash("https://target.example/alpha"),
+                    86_400
+                )
+                .is_none(),
+            "fetch_cache derivative of the purged URL is gone"
+        );
+        let fts: serde_json::Value = client
+            .post(format!("{}/v1/research/evidence/search", base))
+            .bearer_auth(&key)
+            .json(&json!({ "query": "retention" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            fts["total"],
+            serde_json::json!(1),
+            "FTS holds only beta now"
+        );
+        assert_eq!(fts["results"][0]["id"].as_str(), Some(ev_b.as_str()));
+        let resp = client
+            .get(format!("{}/v1/research/evidence/{}", base, ev_b))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "other program's evidence kept"
+        );
+
+        // The purge is in the audit log; a second sweep is a no-op.
+        let audit: serde_json::Value = client
+            .get(format!(
+                "{}/v1/research/audit-events?evidence_id={}",
+                base, ev_a
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(audit["total"], serde_json::json!(1));
+        assert_eq!(
+            audit["events"][0]["action"],
+            serde_json::json!("retention_purge")
+        );
+        let listed2: serde_json::Value = client
+            .get(format!("{}/v1/research/evidence/retention", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            listed2["purged"].as_array().unwrap().len(),
+            0,
+            "idempotent sweep"
+        );
+        // program-beta never closed: no dates stamped.
+        let beta_policy = listed2["policies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["program"] == serde_json::json!("program-beta"))
+            .cloned()
+            .unwrap();
+        assert!(beta_policy["closed_at"].is_null());
+    }
+
+    /// Validation + close semantics: bad days -> 400, unknown program
+    /// close -> 404, double close -> 409, policy edit after close -> 409
+    /// (the stamped dates are the record of the obligation).
+    #[tokio::test]
+    async fn retention_validation_and_close_state_rules() {
+        let (base, key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+        let set = |body: serde_json::Value| {
+            let client = reqwest::Client::new();
+            let base = base.clone();
+            let key = key.clone();
+            async move {
+                client
+                    .post(format!("{}/v1/research/evidence/retention", base))
+                    .bearer_auth(&key)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        for bad in [
+            json!({ "program": "", "retention_days": 10 }),
+            json!({ "program": "  ", "retention_days": 10 }),
+            json!({ "program": "p", "retention_days": -1 }),
+            json!({ "program": "p", "retention_days": 3651 }),
+            json!({ "program": "p", "retention_days": 10, "backup_days": -1 }),
+        ] {
+            let resp = set(bad).await;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "bad input rejected"
+            );
+        }
+        // Close without a policy -> 404.
+        let resp = client
+            .post(format!("{}/v1/research/evidence/retention/close", base))
+            .bearer_auth(&key)
+            .json(&json!({ "program": "nope" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+        // Set + close once -> OK; close again -> 409; edit policy after
+        // close -> 409.
+        assert_eq!(
+            set(json!({ "program": "p", "retention_days": 5 }))
+                .await
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        let resp = client
+            .post(format!("{}/v1/research/evidence/retention/close", base))
+            .bearer_auth(&key)
+            .json(&json!({ "program": "p" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let resp = client
+            .post(format!("{}/v1/research/evidence/retention/close", base))
+            .bearer_auth(&key)
+            .json(&json!({ "program": "p" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT, "double close");
+        assert_eq!(
+            set(json!({ "program": "p", "retention_days": 99 }))
+                .await
+                .status(),
+            reqwest::StatusCode::CONFLICT,
+            "policy is final after close"
+        );
+        // Without auth -> 401 like every /v1 route.
+        let resp = client
+            .get(format!("{}/v1/research/audit-events", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    /// The sweep holds back evidence still cited by a finding (same
+    /// rule as manual DELETE — findings are never silently broken) and
+    /// reports it in skipped_referenced.
+    #[tokio::test]
+    async fn retention_sweep_keeps_evidence_cited_by_findings() {
+        let (base, key, state) = spawn_test_app_with_state().await;
+        let ev = seed_tagged_evidence(
+            &state,
+            "cited poc gamma",
+            "https://target.example/gamma",
+            "program-gamma",
+            false,
+        )
+        .await;
+        let adv_id = state
+            .store
+            .advisory_put(
+                "tester",
+                "GHSA-gamma",
+                Some("CVE-2026-7777"),
+                Some("crates.io"),
+                "gamma",
+                None,
+                Some("HIGH"),
+                None,
+                Some("cited by finding"),
+                None,
+                "osv",
+                None,
+            )
+            .unwrap();
+        let (fid, _) = state
+            .store
+            .finding_put("tester", &adv_id, "gamma", "1.0.0")
+            .unwrap();
+        state
+            .store
+            .finding_verify("tester", &fid, std::slice::from_ref(&ev))
+            .unwrap();
+        let client = reqwest::Client::new();
+        assert_eq!(
+            client
+                .post(format!("{}/v1/research/evidence/retention", base))
+                .bearer_auth(&key)
+                .json(&json!({ "program": "program-gamma", "retention_days": 0 }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{}/v1/research/evidence/retention/close", base))
+                .bearer_auth(&key)
+                .json(&json!({ "program": "program-gamma" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        let listed: serde_json::Value = client
+            .get(format!("{}/v1/research/evidence/retention", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let purged = listed["purged"].as_array().unwrap();
+        assert_eq!(purged.len(), 1);
+        assert_eq!(purged[0]["purged_evidence"], serde_json::json!(0));
+        assert_eq!(purged[0]["skipped_referenced"], serde_json::json!(1));
+        let resp = client
+            .get(format!("{}/v1/research/evidence/{}", base, ev))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "cited evidence kept"
+        );
+    }
+
+    /// The audit log records WHO accessed/exported WHICH evidence
+    /// version WHEN — and never any evidence content. A full-record GET
+    /// is "access"; a report draft is "export"; a 404 read is NOT
+    /// logged (nothing was served).
+    #[tokio::test]
+    async fn audit_events_record_access_and_export_without_content() {
+        let (base, key, state) = spawn_test_app_with_state().await;
+        let ev = seed_tagged_evidence(
+            &state,
+            "audit poc delta",
+            "https://target.example/delta",
+            "program-delta",
+            false,
+        )
+        .await;
+        let adv_id = state
+            .store
+            .advisory_put(
+                "tester",
+                "GHSA-delta",
+                Some("CVE-2026-8888"),
+                Some("crates.io"),
+                "delta",
+                None,
+                Some("LOW"),
+                None,
+                Some("audit export finding"),
+                None,
+                "osv",
+                None,
+            )
+            .unwrap();
+        let (fid, _) = state
+            .store
+            .finding_put("tester", &adv_id, "delta", "1.0.0")
+            .unwrap();
+        state
+            .store
+            .finding_verify("tester", &fid, std::slice::from_ref(&ev))
+            .unwrap();
+        let client = reqwest::Client::new();
+
+        // A failed read logs nothing.
+        let resp = client
+            .get(format!("{}/v1/research/evidence/ev_missing000000", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // Full-record GET -> one "access" event.
+        assert_eq!(
+            client
+                .get(format!("{}/v1/research/evidence/{}", base, ev))
+                .bearer_auth(&key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        let audit: serde_json::Value = client
+            .get(format!("{}/v1/research/audit-events", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(audit["workspace"], serde_json::json!("tester"));
+        assert_eq!(audit["total"], serde_json::json!(1), "404 read not logged");
+        let event = &audit["events"][0];
+        assert_eq!(event["action"], serde_json::json!("access"));
+        assert_eq!(event["evidence_id"].as_str(), Some(ev.as_str()));
+        assert_eq!(event["agent"], serde_json::json!("tester"));
+        assert_eq!(event["workspace"], serde_json::json!("tester"));
+        assert!(event["at"].as_i64().is_some());
+        // No evidence content ever enters the log: the event object
+        // carries exactly the six metadata keys.
+        let keys: std::collections::BTreeSet<String> =
+            event.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(
+            keys,
+            ["at", "action", "agent", "evidence_id", "id", "workspace"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<std::collections::BTreeSet<_>>(),
+            "audit events are metadata only"
+        );
+
+        // Report draft exports the evidence content into an artifact ->
+        // one "export" event.
+        assert_eq!(
+            client
+                .post(format!("{}/v1/research/report/draft", base))
+                .bearer_auth(&key)
+                .json(&json!({ "finding_ids": [fid] }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        let audit: serde_json::Value = client
+            .get(format!(
+                "{}/v1/research/audit-events?evidence_id={}",
+                base, ev
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(audit["total"], serde_json::json!(2));
+        assert_eq!(
+            audit["evidence_id"].as_str(),
+            Some(ev.as_str()),
+            "filter echoed"
+        );
+        let actions: Vec<&str> = audit["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["action"].as_str().unwrap())
+            .collect();
+        assert!(actions.contains(&"access") && actions.contains(&"export"));
+    }
+
+    /// PATCH with only `program` tags evidence (previously title/snippet
+    /// only) and `program: ""` clears the tag — an untagged row is never
+    /// purged by retention.
+    #[tokio::test]
+    async fn evidence_patch_program_tag_set_and_clear() {
+        let (base, key, state) = spawn_test_app_with_state().await;
+        let ev = seed_tagged_evidence(
+            &state,
+            "tag poc epsilon",
+            "https://target.example/epsilon",
+            "program-epsilon",
+            false,
+        )
+        .await;
+        let client = reqwest::Client::new();
+        // Body with none of the three fields stays a 400.
+        let resp = client
+            .patch(format!("{}/v1/research/evidence/{}", base, ev))
+            .bearer_auth(&key)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        // Program-only PATCH retags the row.
+        let patched: serde_json::Value = client
+            .patch(format!("{}/v1/research/evidence/{}", base, ev))
+            .bearer_auth(&key)
+            .json(&json!({ "program": "program-zeta" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(patched["program"], serde_json::json!("program-zeta"));
+        // Clearing the tag unlinks the row from any retention sweep.
+        let patched: serde_json::Value = client
+            .patch(format!("{}/v1/research/evidence/{}", base, ev))
+            .bearer_auth(&key)
+            .json(&json!({ "program": "" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(patched["program"].is_null(), "empty string clears the tag");
+        // Close + sweep program-zeta: the untagged row survives.
+        assert_eq!(
+            client
+                .post(format!("{}/v1/research/evidence/retention", base))
+                .bearer_auth(&key)
+                .json(&json!({ "program": "program-zeta", "retention_days": 0 }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        client
+            .post(format!("{}/v1/research/evidence/retention/close", base))
+            .bearer_auth(&key)
+            .json(&json!({ "program": "program-zeta" }))
+            .send()
+            .await
+            .unwrap();
+        let listed: serde_json::Value = client
+            .get(format!("{}/v1/research/evidence/retention", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed["purged"][0]["purged_evidence"], serde_json::json!(0));
+        let resp = client
+            .get(format!("{}/v1/research/evidence/{}", base, ev))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "untagged evidence survives"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Disclosure cases (Tugas 4 / P1) — over HTTP, same JSON envelope.
+    // ------------------------------------------------------------------
+
+    /// Helper: jalankan satu langkah PATCH disclosure + assert status.
+    async fn dc_patch_ok(base: &str, key: &str, id: &str, body: serde_json::Value) {
+        let client = reqwest::Client::new();
+        let resp = client
+            .patch(format!("{}/v1/research/disclosure-cases/{}", base, id))
+            .bearer_auth(key)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "patch {:?}", body);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(body["request_id"].as_str().is_some(), "envelope request_id");
+    }
+
+    #[tokio::test]
+    async fn disclosure_cases_crud_and_acceptance_over_http() {
+        let (base, key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+
+        // Tanpa auth -> 401 (middleware sama seperti rute lain).
+        let resp = client
+            .get(format!("{}/v1/research/disclosure-cases", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Buat kasus (kanal tidak dikenal -> 400; github -> 200).
+        let resp = client
+            .post(format!("{}/v1/research/disclosure-cases", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "channel": "hackerone",
+                "version": "v1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let resp = client
+            .post(format!("{}/v1/research/disclosure-cases", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "channel": "github",
+                "program": "GitHub Security Bug Bounty (HackerOne)",
+                "title": "XSS di halaman tagihan",
+                "report_ref": "rpt_demo",
+                "version": "v1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let case: serde_json::Value = resp.json().await.unwrap();
+        let id = case["id"].as_str().unwrap().to_string();
+        assert_eq!(case["status"], serde_json::json!("draf siap"));
+        assert_eq!(case["export"]["exportable"], serde_json::json!(false));
+
+        // Kirim privat (butuh report_id) -> ditanggapi -> persetujuan
+        // versi + kebijakan program -> boleh dipublikasikan.
+        let resp = client
+            .patch(format!("{}/v1/research/disclosure-cases/{}", base, id))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({ "status": "dikirim privat" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "butuh report_id"
+        );
+
+        dc_patch_ok(
+            &base,
+            &key,
+            &id,
+            serde_json::json!({
+                "report_id": "H1-987654",
+                "status": "dikirim privat"
+            }),
+        )
+        .await;
+        dc_patch_ok(
+            &base,
+            &key,
+            &id,
+            serde_json::json!({ "status": "ditanggapi" }),
+        )
+        .await;
+
+        // Lompatan status mundur -> 400 (transisi hanya maju satu langkah).
+        let resp = client
+            .patch(format!("{}/v1/research/disclosure-cases/{}", base, id))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({ "status": "draf siap" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        dc_patch_ok(
+            &base,
+            &key,
+            &id,
+            serde_json::json!({
+                "consent": { "by": "Sekar", "version": "v1" },
+                "policy": { "permits": true, "note": "program policy permits" },
+                "status": "boleh dipublikasikan"
+            }),
+        )
+        .await;
+
+        // Gerbang ekspor terbuka untuk kasus github yang lengkap.
+        let resp = client
+            .post(format!(
+                "{}/v1/research/disclosure-cases/{}/export",
+                base, id
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let exported: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(exported["export"]["exportable"], serde_json::json!(true));
+
+        // Ganti versi -> persetujuan lama tidak cocok -> ekspor 409.
+        dc_patch_ok(&base, &key, &id, serde_json::json!({ "version": "v2" })).await;
+        let resp = client
+            .post(format!(
+                "{}/v1/research/disclosure-cases/{}/export",
+                base, id
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+
+        // OneDoc: program melarang publikasi — ekspor selalu 409,
+        // status tetap bisa dilacak.
+        let resp = client
+            .post(format!("{}/v1/research/disclosure-cases", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({ "channel": "onedoc", "version": "v1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let onedoc: serde_json::Value = resp.json().await.unwrap();
+        let onedoc_id = onedoc["id"].as_str().unwrap().to_string();
+        let resp = client
+            .post(format!(
+                "{}/v1/research/disclosure-cases/{}/export",
+                base, onedoc_id
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+        let blocked: serde_json::Value = resp.json().await.unwrap();
+        assert!(blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("dilarang oleh aturan program"));
+
+        // List: filter status (nilai+urlencode) + workspace default agen.
+        let resp = client
+            .get(format!(
+                "{}/v1/research/disclosure-cases?status=draf%20siap",
+                base
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let listed: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(listed["total"], serde_json::json!(1));
+        assert_eq!(listed["cases"][0]["channel"], serde_json::json!("onedoc"));
+
+        // GET satu kasus; 404 untuk id tak dikenal.
+        let resp = client
+            .get(format!("{}/v1/research/disclosure-cases/{}", base, id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let got: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(got["id"], serde_json::json!(id));
+        let resp = client
+            .get(format!("{}/v1/research/disclosure-cases/dsc_nope", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    /// TES PENERIMAAN WAJIB (HTTP): laporan privat yang ditutup
+    /// otomatis TIDAK BOLEH berubah jadi publik — PATCH ke
+    /// "boleh dipublikasikan" ditolak 409 dan gerbang ekspor memblokir.
+    #[tokio::test]
+    async fn disclosure_http_auto_closed_private_case_stays_private() {
+        let (base, key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/disclosure-cases", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "channel": "github",
+                "version": "v1",
+                "report_ref": "rpt_privat"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let case: serde_json::Value = resp.json().await.unwrap();
+        let id = case["id"].as_str().unwrap().to_string();
+
+        // Laporan dikirim privat dan ditanggapi, semua syarat publikasi
+        // disiapkan (persetujuan versi + kebijakan program).
+        dc_patch_ok(
+            &base,
+            &key,
+            &id,
+            serde_json::json!({
+                "report_id": "H1-123456",
+                "status": "dikirim privat"
+            }),
+        )
+        .await;
+        dc_patch_ok(
+            &base,
+            &key,
+            &id,
+            serde_json::json!({ "status": "ditanggapi" }),
+        )
+        .await;
+        dc_patch_ok(
+            &base,
+            &key,
+            &id,
+            serde_json::json!({
+                "consent": { "by": "Sekar", "version": "v1" },
+                "policy": { "permits": true }
+            }),
+        )
+        .await;
+
+        // Platform menutup kasus secara otomatis.
+        dc_patch_ok(
+            &base,
+            &key,
+            &id,
+            serde_json::json!({ "closed_automatically": true }),
+        )
+        .await;
+
+        // Percobaan menjadikan publik DITOLAK 409 — bahkan dengan semua
+        // syarat lain lengkap.
+        let resp = client
+            .patch(format!("{}/v1/research/disclosure-cases/{}", base, id))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({ "status": "boleh dipublikasikan" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ditutup otomatis"));
+
+        // Gerbang ekspor memblokir (409), dan status tersimpan tetap
+        // privat — tidak pernah berubah jadi publik.
+        let resp = client
+            .post(format!(
+                "{}/v1/research/disclosure-cases/{}/export",
+                base, id
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+
+        let resp = client
+            .get(format!("{}/v1/research/disclosure-cases/{}", base, id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let got: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(got["status"], serde_json::json!("ditanggapi"));
+        assert_eq!(got["closed_automatically"], serde_json::json!(true));
+        assert_eq!(got["export"]["exportable"], serde_json::json!(false));
+        assert!(got["export"]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b.as_str().unwrap().contains("ditutup otomatis")));
     }
 }

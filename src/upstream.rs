@@ -409,6 +409,7 @@ struct FirecrawlKeyState {
 ///   - proxy: "auto" — basic first, automatic enhanced-proxy retry on
 ///     anti-bot sites; the docs state enhanced carries NO credit
 ///     surcharge (regular cost billed either way).
+///
 /// None of these add credits on any plan. NO `actions` field: scraping
 /// is strictly read-only.
 #[derive(Debug, Serialize)]

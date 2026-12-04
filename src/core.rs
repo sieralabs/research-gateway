@@ -1025,6 +1025,9 @@ fn evidence_source_from_provider(provider: &str) -> &str {
 /// is the cached entry's ORIGINAL fetch time; the row keeps its
 /// original fetched_at (never advanced by a hit), and served_at records
 /// that the response was served now.
+// The wide signature is intentional: mirrors the evidence_put column
+// list one parameter per field.
+#[allow(clippy::too_many_arguments)]
 fn save_fetch_evidence(
     deps: &Deps<'_>,
     url: &str,
@@ -3161,7 +3164,7 @@ mod tests {
             .finding_put("tester", "advrow1", "pkg-a", "1.2.3")
             .unwrap();
         h.store
-            .finding_verify("tester", &fid, &[out.id.clone()])
+            .finding_verify("tester", &fid, std::slice::from_ref(&out.id))
             .unwrap();
 
         let deps = h.deps();
