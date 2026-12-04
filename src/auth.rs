@@ -328,6 +328,32 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
             "/v1/research/aisa/search",
             axum::routing::post(crate::handle_aisa_search),
         )
+        // Coverage/intel lane (Item 5): X posts with engagement counts,
+        // same AIsa caps (global per-minute + per-agent daily) and the
+        // same error shape. Degrades to provider search when AISA_X_PATH
+        // is unset; the response says so.
+        .route(
+            "/v1/research/social/x",
+            axum::routing::post(crate::handle_social_x),
+        )
+        // Coverage/intel lane (Item 7): Wayback CDX snapshots + Firecrawl
+        // site map with counts. Read-only; no evidence is written.
+        .route(
+            "/v1/research/history",
+            axum::routing::get(crate::handle_history).post(crate::handle_history),
+        )
+        .route("/v1/research/map", axum::routing::post(crate::handle_map))
+        // Coverage/intel lane (Item 6): entity rollup (alias-resolved) and
+        // the one-transaction entity merge. Both stay inside the caller's
+        // workspace for writes; reads honour the team scope.
+        .route(
+            "/v1/research/entity/{name}",
+            axum::routing::get(crate::handle_entity_get),
+        )
+        .route(
+            "/v1/research/entities/merge",
+            axum::routing::post(crate::handle_entity_merge),
+        )
         .route(
             "/v1/research/metrics",
             axum::routing::get(crate::handle_metrics),

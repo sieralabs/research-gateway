@@ -40,6 +40,9 @@ const MIN_ADEQUATE_CHARS: usize = 200;
 // Request / result types (plain serde; no HTTP types)
 // ---------------------------------------------------------------------------
 
+/// Provider search limit: default and hard cap.
+pub const SEARCH_MAX_LIMIT: u32 = 50;
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SearchRequest {
     /// Required, non-empty.
@@ -450,7 +453,7 @@ pub struct ParsedUrl {
     pub url: String,
 }
 
-fn parse_http_url(raw: &str) -> Option<ParsedUrl> {
+pub(crate) fn parse_http_url(raw: &str) -> Option<ParsedUrl> {
     // Minimal absolute-URL parser: scheme://host[:port]/path...
     let raw = raw.trim();
     let (scheme, rest) = raw.split_once("://")?;
@@ -458,8 +461,11 @@ fn parse_http_url(raw: &str) -> Option<ParsedUrl> {
     if scheme != "http" && scheme != "https" {
         return None;
     }
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], rest[i..].to_string()),
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(i) if rest.as_bytes()[i] == b'/' => (&rest[..i], rest[i..].to_string()),
+        // A query or fragment with no path is still the site root; keeping
+        // "example.com?x=1" as the host would make the DNS lookup fail.
+        Some(i) => (&rest[..i], "/".to_string()),
         None => (rest, "/".to_string()),
     };
     // Strip userinfo if present (host is what matters for SSRF).
@@ -530,6 +536,15 @@ async fn ssrf_check(parsed: &ParsedUrl) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Public-address guard for a caller-supplied URL that is about to be handed
+/// to an upstream crawler from the shared key pool (map): the same target
+/// boundary the fetch path applies before it scrapes.
+pub(crate) async fn guard_public_target(raw: &str) -> Result<(), CoreError> {
+    let parsed = parse_http_url(raw)
+        .ok_or_else(|| CoreError::BadInput("url must be an absolute http(s) URL".to_string()))?;
+    ssrf_check(&parsed).await
+}
+
 /// Firecrawl fallback allowlist: fallback ONLY for HTML pages. Skip for
 /// .pdf paths, x.com / twitter.com / linkedin.com / *.linkedin.com hosts.
 /// (The URL is already known to be http/https by this point.)
@@ -568,8 +583,13 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
     }
     let limit = match req.limit {
         None => 10,
-        Some(l) if (1..=50).contains(&l) => l,
-        Some(_) => return Err(CoreError::BadInput("limit must be between 1 and 50".into())),
+        Some(l) if (1..=SEARCH_MAX_LIMIT).contains(&l) => l,
+        Some(_) => {
+            return Err(CoreError::BadInput(format!(
+                "limit must be between 1 and {}",
+                SEARCH_MAX_LIMIT
+            )))
+        }
     };
     if let Some(site) = &req.site {
         if !valid_site_or_path(site) {
@@ -1827,9 +1847,17 @@ fn store_error(message: String) -> CoreError {
 /// POST /v1/research/evidence — manual evidence. The content hashed for
 /// dedup is the markdown when provided, otherwise url+title+snippet
 /// (the light form). Markdown is capped at MAX_MARKDOWN_CHARS.
-pub fn evidence_save_manual(
+///
+/// `visibility`/`entity` are written in the SAME transaction as the row.
+/// A save that dedups onto an existing team-shared row therefore never
+/// publishes the replacement title or snippet before the row is narrowed
+/// to private: readers in another workspace see the old text or the new
+/// text under the new share level, never a mix.
+pub fn evidence_save_manual_scoped(
     deps: &Deps<'_>,
     req: &EvidenceManualRequest,
+    visibility: Option<&str>,
+    entity: Option<&str>,
 ) -> Result<EvidenceSavedOutcome, CoreError> {
     if parse_http_url(&req.url).is_none() {
         return Err(CoreError::BadInput(
@@ -1863,7 +1891,7 @@ pub fn evidence_save_manual(
     };
     let id = deps
         .store
-        .evidence_put(
+        .evidence_put_with_intel(
             deps.agent,
             &hashed_input,
             &req.url,
@@ -1874,9 +1902,22 @@ pub fn evidence_save_manual(
             source,
             &markdown,
             Some(markdown_truncated),
+            visibility,
+            entity,
         )
         .map_err(store_error)?;
     Ok(EvidenceSavedOutcome { id })
+}
+
+/// Convenience wrapper with no intel fields; the endpoint calls
+/// `evidence_save_manual_scoped` directly so share/entity land in the same
+/// transaction.
+#[cfg(test)]
+pub fn evidence_save_manual(
+    deps: &Deps<'_>,
+    req: &EvidenceManualRequest,
+) -> Result<EvidenceSavedOutcome, CoreError> {
+    evidence_save_manual_scoped(deps, req, None, None)
 }
 
 /// GET /v1/research/evidence/{id} — the full evidence record,
@@ -1890,7 +1931,7 @@ pub fn evidence_save_manual(
 pub fn evidence_get(deps: &Deps<'_>, id: &str) -> Result<crate::store::Evidence, CoreError> {
     let evidence = deps
         .store
-        .evidence_get_scoped(deps.agent, id)
+        .evidence_get_visible(deps.agent, id)
         .ok_or_else(|| CoreError::NotFound(format!("evidence {} not found", id)))?;
     deps.store
         .audit_event_put(
@@ -1963,6 +2004,11 @@ pub fn evidence_search(
 /// identical message (no cross-workspace existence leak). program ""
 /// clears the tag (untagged -> never purged by retention). Returns
 /// the updated record, same shape as GET.
+///
+/// The endpoint now goes through `intel::patch_with_intel`, which writes
+/// metadata, share and entity in one transaction; this metadata-only path
+/// stays as the unit-tested baseline for the PATCH semantics.
+#[cfg(test)]
 pub fn evidence_patch(
     deps: &Deps<'_>,
     id: &str,
