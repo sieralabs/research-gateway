@@ -22,6 +22,7 @@
 
 mod aisa;
 mod auth;
+mod compare;
 mod config;
 mod core;
 mod docs;
@@ -2102,6 +2103,144 @@ pub(crate) async fn handle_disclosure_export(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Compare/track lane (Agent 2): competitor profiles + rival watches
+// ---------------------------------------------------------------------------
+
+fn request_deps<'a>(state: &'a AppState, agent: &'a str) -> core::Deps<'a> {
+    core::Deps {
+        search: &state.search,
+        firecrawl: &state.firecrawl,
+        store: &state.store,
+        limits: &state.limits,
+        metrics: &state.metrics,
+        singleflight: &state.singleflight,
+        agent,
+    }
+}
+
+/// POST /v1/research/extract — typed competitor-profile extraction for
+/// up to 10 URLs. One failed URL never fails the call: it comes back as
+/// a row with every field empty and an error code.
+pub(crate) async fn handle_extract(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let wire = match parse_json_body::<compare::ExtractRequest>(&ctx.request_id, req).await {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
+    let deps = request_deps(&state, &ctx.agent);
+    match compare::extract(&deps, &wire).await {
+        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Err(e) => core_error_response(&ctx.request_id, e),
+    }
+}
+
+/// GET /v1/research/profiles/compare?ids=prof_a,prof_b — one row per
+/// field, one cell per profile, every cell carrying its evidence id.
+pub(crate) async fn handle_profiles_compare(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let raw = match query_param_decoded(req.uri(), "ids") {
+        Some(v) => v,
+        None => return bad_query(&ctx.request_id, "ids must list two or more profile ids"),
+    };
+    let ids: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let deps = request_deps(&state, &ctx.agent);
+    match compare::compare(&deps, &compare::CompareRequest { ids }) {
+        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Err(e) => core_error_response(&ctx.request_id, e),
+    }
+}
+
+/// POST /v1/research/watch — create a page or topic watch.
+pub(crate) async fn handle_watch_create(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let wire = match parse_json_body::<compare::WatchCreateRequest>(&ctx.request_id, req).await {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
+    let deps = request_deps(&state, &ctx.agent);
+    match compare::watch_create(&deps, &wire).await {
+        Ok(view) => ok_with_request_id(&ctx.request_id, &json!({ "watch": view })),
+        Err(e) => core_error_response(&ctx.request_id, e),
+    }
+}
+
+/// GET /v1/research/watch — the caller's own watches only.
+pub(crate) async fn handle_watch_list(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let deps = request_deps(&state, &ctx.agent);
+    let outcome = compare::watch_list(&deps);
+    ok_with_request_id(&ctx.request_id, &outcome)
+}
+
+/// DELETE /v1/research/watch/{id} — removes the provider monitor too.
+pub(crate) async fn handle_watch_delete(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let deps = request_deps(&state, &ctx.agent);
+    match compare::watch_delete(&deps, &id).await {
+        Ok(()) => ok_with_request_id(&ctx.request_id, &json!({ "watch_id": id, "deleted": true })),
+        Err(e) => core_error_response(&ctx.request_id, e),
+    }
+}
+
+/// GET /v1/research/watch/{id}/changes — page versions or new topic
+/// results, each saved as evidence once.
+pub(crate) async fn handle_watch_changes(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let limit = match query_param_decoded(req.uri(), "limit") {
+        None => compare::DEFAULT_CHANGES_LIMIT,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) => n,
+            Err(_) => return bad_query(&ctx.request_id, "limit must be a positive integer"),
+        },
+    };
+    let cursor = query_param_decoded(req.uri(), "cursor");
+    let deps = request_deps(&state, &ctx.agent);
+    match compare::watch_changes(&deps, &id, limit, cursor.as_deref()).await {
+        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Err(e) => core_error_response(&ctx.request_id, e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2147,6 +2286,22 @@ mod tests {
     }
 
     fn test_app_inner(aisa: Arc<aisa::AisaClient>) -> (Router, Arc<AppState>, String) {
+        test_app_with_search(
+            aisa,
+            Arc::new(upstream::SearchProviderClient::new(
+                String::new(),
+                String::new(),
+                String::new(),
+            )),
+        )
+    }
+
+    /// Same app, with an injected search-provider client (mock base URL
+    /// and/or API key), for the compare/track lane.
+    fn test_app_with_search(
+        aisa: Arc<aisa::AisaClient>,
+        search: Arc<upstream::SearchProviderClient>,
+    ) -> (Router, Arc<AppState>, String) {
         let unique = uuid::Uuid::new_v4();
         let metrics = Arc::new(metrics::Metrics::new());
         let keys_path = std::env::temp_dir().join(format!(
@@ -2166,11 +2321,7 @@ mod tests {
         let app_state = Arc::new(AppState {
             limits: Arc::new(auth::UpstreamLimits::new()),
             store: Arc::new(store::Store::open(db_path.to_str().unwrap()).unwrap()),
-            search: Arc::new(upstream::SearchProviderClient::new(
-                String::new(),
-                String::new(),
-                String::new(),
-            )),
+            search,
             firecrawl: Arc::new(upstream::FirecrawlClient::new(Vec::new())),
             metrics,
             singleflight: Arc::new(core::FetchFlight::new()),
@@ -4731,5 +4882,662 @@ mod tests {
             .unwrap()
             .iter()
             .any(|b| b.as_str().unwrap().contains("ditutup otomatis")));
+    }
+
+    // -----------------------------------------------------------------
+    // Compare/track lane: mock provider + end-to-end handler tests
+    // -----------------------------------------------------------------
+
+    /// Mock search provider for the compare/track lane: typed extraction
+    /// (/v1/fetch), monitor create/delete, versions and results.
+    async fn spawn_mock_compare_provider() -> String {
+        spawn_mock_compare_provider_counting_deletes().await.0
+    }
+
+    /// The same mock, plus a counter of `DELETE /v1/monitors/{id}` calls so a
+    /// test can prove an orphaned monitor is cleaned up.
+    async fn spawn_mock_compare_provider_counting_deletes(
+    ) -> (String, Arc<std::sync::atomic::AtomicU64>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let counter = Arc::new(AtomicU64::new(0));
+        let deletes = Arc::new(AtomicU64::new(0));
+        let delete_counter = deletes.clone();
+
+        async fn mock_fetch(
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            let urls = body["urls"].as_array().cloned().unwrap_or_default();
+            let mut results = Vec::new();
+            for entry in urls {
+                let url = entry.as_str().unwrap_or("").to_string();
+                if url.contains("dead.example") {
+                    results.push(serde_json::json!({
+                        "url": url,
+                        "error": {"code": "fetch_failed", "message": "upstream answered 404"}
+                    }));
+                } else if url.contains("alt.example") {
+                    results.push(serde_json::json!({
+                        "url": "https://alt.example/",
+                        "title": "Alt",
+                        "content": "# Alt\n\nAlt sells LLM eval tooling from Berlin.",
+                        "structured": {
+                            "name": "Alt", "website": "https://alt.example",
+                            "industry": "Eval tooling", "headquarters": "Berlin, Germany",
+                            "founded": "2020", "employee_count": "120",
+                            "funding_total": "$40M", "description": "LLM eval tooling",
+                            "price": "$499"
+                        }
+                    }));
+                } else {
+                    results.push(serde_json::json!({
+                        "url": url,
+                        "title": "Rival pricing",
+                        "content": "# Rival pricing\n\nEnterprise: $999 per month.",
+                        "structured": {
+                            "name": "Rival", "website": "https://rival.example",
+                            "industry": "AI agent platform", "headquarters": null,
+                            "founded": "2023", "employee_count": "40",
+                            "funding_total": "$12M",
+                            "description": "Agent platform for research teams",
+                            "price": "$999"
+                        }
+                    }));
+                }
+            }
+            axum::Json(serde_json::json!({"results": results}))
+        }
+
+        let create_counter = counter.clone();
+        async fn mock_versions() -> axum::Json<serde_json::Value> {
+            axum::Json(serde_json::json!({
+                "data": [
+                    {
+                        "id": "ver_2", "version": 2,
+                        "fetched_at": "2026-12-04T03:00:00Z",
+                        "title": "Rival pricing",
+                        "summary": "Enterprise price raised to $999",
+                        "items": ["Enterprise: $999 per month"],
+                        "diff": {"changed": ["Enterprise: $799 -> $999"]},
+                        "notified": true
+                    },
+                    {
+                        "id": "ver_1", "version": 1,
+                        "fetched_at": "2026-12-03T03:00:00Z",
+                        "title": "Rival pricing",
+                        "summary": "Initial capture",
+                        "items": [],
+                        "notified": false
+                    }
+                ],
+                "has_more": false
+            }))
+        }
+
+        async fn mock_results(
+            axum::extract::Query(params): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >,
+        ) -> axum::Json<serde_json::Value> {
+            let floor = params
+                .get("min_importance")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(1);
+            let rows = [
+                serde_json::json!({
+                    "url": "https://rival.example/blog/agents",
+                    "title": "Rival ships multi-agent research",
+                    "summary": "Rival launched a multi-agent research mode.",
+                    "importance": 5,
+                    "matched_at": "2026-12-04T02:00:00Z"
+                }),
+                serde_json::json!({
+                    "url": "https://rival.example/changelog",
+                    "title": "Changelog: button colour",
+                    "summary": "Cosmetic change.",
+                    "importance": 2,
+                    "matched_at": "2026-12-04T01:00:00Z"
+                }),
+            ]
+            .into_iter()
+            .filter(|r| r["importance"].as_i64().unwrap_or(0) >= floor)
+            .collect::<Vec<_>>();
+            axum::Json(serde_json::json!({"data": rows, "has_more": false}))
+        }
+
+        let app = axum::Router::new()
+            .route("/v1/fetch", axum::routing::post(mock_fetch))
+            .route("/v1/fetch/public", axum::routing::post(mock_fetch))
+            .route(
+                "/v1/monitors",
+                axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let n = create_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    async move {
+                        // Enforce the contract the live provider enforces
+                        // (probed 2026-12-04): the schedule is `{type,
+                        // value}` and the domain filter is
+                        // `search.include_domains`.
+                        let mut unsupported: Vec<&str> = Vec::new();
+                        if body["schedule"]["type"] != serde_json::json!("interval") {
+                            unsupported.push("schedule.type");
+                        }
+                        if body["schedule"]["value"].is_null() {
+                            unsupported.push("schedule.value");
+                        }
+                        if body["schedule"].get("interval").is_some() {
+                            unsupported.push("schedule.interval");
+                        }
+                        if body["search"].get("domains").is_some() {
+                            unsupported.push("search.domains");
+                        }
+                        if !unsupported.is_empty() {
+                            return (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                axum::Json(serde_json::json!({
+                                    "message": format!(
+                                        "monitor_option_not_supported: {} not a supported field",
+                                        unsupported.join("; ")
+                                    )
+                                })),
+                            );
+                        }
+                        (
+                            axum::http::StatusCode::CREATED,
+                            axum::Json(serde_json::json!({
+                                "id": format!("mon_mock_{}", n),
+                                "name": body["name"],
+                                "type": body["type"],
+                                "status": "active"
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/monitors/{id}",
+                axum::routing::delete(move || {
+                    let deletes = delete_counter.clone();
+                    async move {
+                        deletes.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/v1/monitors/{id}/versions",
+                axum::routing::get(mock_versions),
+            )
+            .route(
+                "/v1/monitors/{id}/results",
+                axum::routing::get(mock_results),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{}", addr), deletes)
+    }
+
+    async fn spawn_test_app_with_provider(
+        provider_base: String,
+    ) -> (String, String, Arc<AppState>) {
+        let (app, state, key) = test_app_with_search(
+            Arc::new(aisa::AisaClient::new(
+                String::new(),
+                "https://api.aisa.one".to_string(),
+                "/search".to_string(),
+                aisa::AISA_DEFAULT_MAX_CALL_USD,
+                aisa::AISA_DEFAULT_AGENT_DAILY_CAP,
+            )),
+            Arc::new(upstream::SearchProviderClient::new(
+                provider_base,
+                String::new(),
+                "test-provider-key".to_string(),
+            )),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{}", addr), key, state)
+    }
+
+    #[tokio::test]
+    async fn extract_company_preset_fills_fields_with_evidence_and_marks_a_failed_url() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/extract", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "profile": "company",
+                "urls": ["https://rival.example/pricing", "https://dead.example/x"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(uuid::Uuid::parse_str(body["request_id"].as_str().unwrap()).is_ok());
+        assert_eq!(body["profile"], serde_json::json!("company"));
+        assert_eq!(body["ok"], serde_json::json!(1));
+        assert_eq!(body["failed"], serde_json::json!(1));
+        assert_eq!(body["profiles"].as_array().unwrap().len(), 2);
+
+        let good = &body["profiles"][0];
+        assert_eq!(good["status"], serde_json::json!("ok"));
+        let evidence_id = good["evidence_id"].as_str().unwrap();
+        assert!(evidence_id.starts_with("ev_"));
+        let fields = good["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 8);
+        for field in fields {
+            assert_eq!(
+                field["evidence_id"], good["evidence_id"],
+                "every field cites its capture"
+            );
+        }
+        let name = fields
+            .iter()
+            .find(|f| f["name"] == serde_json::json!("name"))
+            .unwrap();
+        assert_eq!(name["value"], serde_json::json!("Rival"));
+        assert_eq!(name["empty"], serde_json::json!(false));
+        let hq = fields
+            .iter()
+            .find(|f| f["name"] == serde_json::json!("headquarters"))
+            .unwrap();
+        assert_eq!(hq["empty"], serde_json::json!(true));
+        assert!(hq["value"].is_null());
+
+        let bad = &body["profiles"][1];
+        assert_eq!(bad["status"], serde_json::json!("failed"));
+        assert_eq!(bad["error"]["code"], serde_json::json!("fetch_failed"));
+        assert!(bad["evidence_id"].is_null());
+        assert!(bad["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["empty"] == serde_json::json!(true)));
+
+        // The capture is readable evidence, scoped to the caller.
+        assert!(state
+            .store
+            .evidence_get_scoped("tester", evidence_id)
+            .is_some());
+        let stored = state
+            .store
+            .profile_get("tester", good["profile_id"].as_str().unwrap())
+            .expect("profile stored");
+        assert_eq!(stored.url, "https://rival.example/pricing");
+        assert_eq!(stored.profile_kind, "company");
+    }
+
+    #[tokio::test]
+    async fn extract_custom_schema_returns_only_the_requested_field() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/extract", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "urls": ["https://alt.example/"],
+                "schema": {
+                    "type": "object",
+                    "properties": {"price": {"type": ["string", "null"], "description": "monthly price"}}
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["profile"], serde_json::json!("custom"));
+        let fields = body["profiles"][0]["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0]["name"], serde_json::json!("price"));
+        assert_eq!(fields[0]["value"], serde_json::json!("$499"));
+
+        // A preset plus a schema is ambiguous and refused before any call.
+        let resp = client
+            .post(format!("{}/v1/research/extract", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "profile": "company",
+                "urls": ["https://alt.example/"],
+                "schema": {"type": "object", "properties": {"a": {"type": "string"}}}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], serde_json::json!("bad_input"));
+    }
+
+    #[tokio::test]
+    async fn profiles_compare_lines_two_profiles_with_per_cell_evidence() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/extract", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "profile": "company",
+                "urls": ["https://rival.example/pricing", "https://alt.example/"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let extracted: serde_json::Value = resp.json().await.unwrap();
+        let a = extracted["profiles"][0]["profile_id"].as_str().unwrap();
+        let b = extracted["profiles"][1]["profile_id"].as_str().unwrap();
+
+        let resp = client
+            .get(format!(
+                "{}/v1/research/profiles/compare?ids={},{}",
+                base, a, b
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let matrix: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(matrix["profiles"].as_array().unwrap().len(), 2);
+        assert_eq!(matrix["rows"].as_array().unwrap().len(), 8);
+        let hq = matrix["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["field"] == serde_json::json!("headquarters"))
+            .unwrap();
+        assert_eq!(hq["cells"][0]["empty"], serde_json::json!(true));
+        assert_eq!(
+            hq["cells"][1]["value"],
+            serde_json::json!("Berlin, Germany")
+        );
+        for cell in hq["cells"].as_array().unwrap() {
+            assert!(cell["evidence_id"].as_str().unwrap().starts_with("ev_"));
+        }
+        assert!(matrix["empty_cells"].as_u64().unwrap() >= 1);
+
+        // One id is not a comparison.
+        let resp = client
+            .get(format!("{}/v1/research/profiles/compare?ids={}", base, a))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // An unknown id is a 404, not a silent empty column.
+        let resp = client
+            .get(format!(
+                "{}/v1/research/profiles/compare?ids={},prof_missing",
+                base, a
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    /// A watch the local store refuses (cap reached) must not leave the
+    /// upstream monitor behind: the create call deletes it before returning.
+    #[tokio::test]
+    async fn watch_create_cleans_up_the_monitor_when_the_store_refuses() {
+        let (provider, deletes) = spawn_mock_compare_provider_counting_deletes().await;
+        let (base, key, state) = spawn_test_app_with_provider(provider).await;
+        for i in 0..store::WATCH_CAP_PER_WORKSPACE {
+            state
+                .store
+                .watch_put(
+                    "tester",
+                    "page",
+                    &format!("https://fill{}.example/pricing", i),
+                    None,
+                    None,
+                    None,
+                    "6h",
+                    3,
+                    &format!("mon_fill_{}", i),
+                )
+                .expect("fill watch");
+        }
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://rival.example/pricing"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], serde_json::json!("conflict"));
+        assert_eq!(
+            deletes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the orphaned upstream monitor must be deleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_page_round_trip_lists_changes_once_and_deletes() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://rival.example/pricing",
+                "interval": "1h",
+                "sensitivity": "any"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let watch = &body["watch"];
+        let watch_id = watch["watch_id"].as_str().unwrap();
+        assert!(watch_id.starts_with("watch_"));
+        assert_eq!(watch["kind"], serde_json::json!("page"));
+        assert_eq!(watch["interval"], serde_json::json!("1h"));
+        assert_eq!(watch["sensitivity"], serde_json::json!("any"));
+        assert_eq!(watch["status"], serde_json::json!("active"));
+        assert!(watch["monitor_id"].as_str().unwrap().starts_with("mon_"));
+
+        let resp = client
+            .get(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let listed: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(listed["count"], serde_json::json!(1));
+        assert_eq!(
+            listed["watches"][0]["watch_id"],
+            serde_json::json!(watch_id)
+        );
+
+        let resp = client
+            .get(format!(
+                "{}/v1/research/watch/{}/changes?limit=2",
+                base, watch_id
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let first: serde_json::Value = resp.json().await.unwrap();
+        let changes = first["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0]["version"], serde_json::json!(2));
+        let first_evidence = changes[0]["evidence_id"].as_str().unwrap().to_string();
+        assert!(first_evidence.starts_with("ev_"));
+        assert!(changes[0]["diff"].is_object());
+
+        // A second call re-serves the same evidence ids (no duplicates).
+        let resp = client
+            .get(format!(
+                "{}/v1/research/watch/{}/changes?limit=2",
+                base, watch_id
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let second: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            second["changes"][0]["evidence_id"].as_str().unwrap(),
+            first_evidence
+        );
+
+        let resp = client
+            .delete(format!("{}/v1/research/watch/{}", base, watch_id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["deleted"], serde_json::json!(true));
+
+        let resp = client
+            .get(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let listed: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(listed["count"], serde_json::json!(0));
+
+        // Deleting twice is a 404.
+        let resp = client
+            .delete(format!("{}/v1/research/watch/{}", base, watch_id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn watch_topic_honours_the_importance_floor() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "topic",
+                "query": "ai agent platform",
+                "domains": ["rival.example"],
+                "min_importance": 4
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let watch_id = body["watch"]["watch_id"].as_str().unwrap();
+        assert_eq!(body["watch"]["min_importance"], serde_json::json!(4));
+        assert_eq!(body["watch"]["interval"], serde_json::json!("12h"));
+
+        let resp = client
+            .get(format!("{}/v1/research/watch/{}/changes", base, watch_id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let changes: serde_json::Value = resp.json().await.unwrap();
+        let rows = changes["changes"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "importance floor 4 keeps only the launch");
+        assert_eq!(
+            rows[0]["url"],
+            serde_json::json!("https://rival.example/blog/agents")
+        );
+        assert_eq!(rows[0]["importance"], serde_json::json!(5));
+        assert!(rows[0]["evidence_id"].as_str().unwrap().starts_with("ev_"));
+    }
+
+    #[tokio::test]
+    async fn watch_rejects_short_intervals_and_unknown_kinds() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        for payload in [
+            serde_json::json!({"kind": "page", "url": "https://rival.example", "interval": "5m"}),
+            serde_json::json!({"kind": "repo", "url": "https://rival.example"}),
+            serde_json::json!({"kind": "page"}),
+            serde_json::json!({"kind": "topic", "query": ""}),
+        ] {
+            let resp = client
+                .post(format!("{}/v1/research/watch", base))
+                .bearer_auth(&key)
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "payload {} must be refused",
+                payload
+            );
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(body["error"]["code"], serde_json::json!("bad_input"));
+        }
+    }
+
+    #[tokio::test]
+    async fn extract_needs_a_profile_and_rejects_unknown_presets() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        for payload in [
+            serde_json::json!({"urls": ["https://rival.example"]}),
+            serde_json::json!({"profile": "startup", "urls": ["https://rival.example"]}),
+            serde_json::json!({"profile": "custom", "urls": ["https://rival.example"]}),
+            serde_json::json!({"profile": "company", "urls": []}),
+        ] {
+            let resp = client
+                .post(format!("{}/v1/research/extract", base))
+                .bearer_auth(&key)
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "payload {} must be refused",
+                payload
+            );
+        }
     }
 }

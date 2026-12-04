@@ -4943,6 +4943,282 @@ impl Store {
             .unwrap_or(0);
         Ok(EntityCounts { monitors, findings })
     }
+// ---------------------------------------------------------------------------
+// Competitor profiles + rival watches (compare/track lane)
+// ---------------------------------------------------------------------------
+
+/// Per-agent cap on watches. Matches the provider's per-organization
+/// monitor room while leaving headroom for the other lanes.
+pub const WATCH_CAP_PER_WORKSPACE: usize = 100;
+
+/// One stored competitor profile: the extracted fields of one URL, all
+/// citing the evidence capture of that URL.
+#[derive(Debug, Clone)]
+pub struct ProfileRow {
+    pub id: String,
+    pub url: String,
+    pub profile_kind: String,
+    pub fields_json: String,
+    pub evidence_id: Option<String>,
+    pub status: String,
+}
+
+/// One local watch, mapped 1:1 to a provider monitor id.
+#[derive(Debug, Clone)]
+pub struct WatchRow {
+    pub id: String,
+    pub kind: String,
+    pub target: String,
+    pub name: Option<String>,
+    pub watch_for: Option<String>,
+    pub sensitivity: Option<String>,
+    pub interval: String,
+    pub min_importance: i64,
+    pub monitor_id: String,
+    pub status: String,
+    pub created_at: i64,
+}
+
+fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProfileRow> {
+    Ok(ProfileRow {
+        id: row.get("id")?,
+        url: row.get("url")?,
+        profile_kind: row.get("profile_kind")?,
+        fields_json: row.get("fields_json")?,
+        evidence_id: row.get("evidence_id")?,
+        status: row.get("status")?,
+    })
+}
+
+fn watch_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchRow> {
+    Ok(WatchRow {
+        id: row.get("id")?,
+        kind: row.get("kind")?,
+        target: row.get("target")?,
+        name: row.get("name")?,
+        watch_for: row.get("watch_for")?,
+        sensitivity: row.get("sensitivity")?,
+        interval: row.get("interval")?,
+        min_importance: row.get("min_importance")?,
+        monitor_id: row.get("monitor_id")?,
+        status: row.get("status")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn new_row_id(prefix: &str, workspace: &str, seed: &str) -> String {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}_{}",
+        prefix,
+        &Store::sha256_hex(format!("{}|{}|{}", workspace, seed, nonce).as_bytes())[..12]
+    )
+}
+
+impl Store {
+    /// Store one extracted competitor profile. Returns the stored row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn profile_put(
+        &self,
+        workspace: &str,
+        url: &str,
+        profile_kind: &str,
+        schema_json: &str,
+        fields_json: &str,
+        evidence_id: Option<&str>,
+        status: &str,
+    ) -> Result<ProfileRow, String> {
+        let id = new_row_id("prof", workspace, url);
+        let created_at = now_secs() as i64;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO profiles
+                 (id, workspace, url, profile_kind, schema_json, fields_json,
+                  evidence_id, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                workspace,
+                url,
+                profile_kind,
+                schema_json,
+                fields_json,
+                evidence_id,
+                status,
+                created_at
+            ],
+        )
+        .map_err(|e| format!("profile insert failed: {}", e))?;
+        Ok(ProfileRow {
+            id,
+            url: url.to_string(),
+            profile_kind: profile_kind.to_string(),
+            fields_json: fields_json.to_string(),
+            evidence_id: evidence_id.map(|s| s.to_string()),
+            status: status.to_string(),
+        })
+    }
+
+    /// One profile, scoped to its workspace (another agent's profile is
+    /// indistinguishable from a missing one).
+    pub fn profile_get(&self, workspace: &str, id: &str) -> Option<ProfileRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT * FROM profiles WHERE id = ?1 AND workspace = ?2",
+            params![id, workspace],
+            profile_from_row,
+        )
+        .ok()
+    }
+
+    /// Register a watch. Fails when the per-workspace cap is reached.
+    #[allow(clippy::too_many_arguments)]
+    pub fn watch_put(
+        &self,
+        workspace: &str,
+        kind: &str,
+        target: &str,
+        name: Option<&str>,
+        watch_for: Option<&str>,
+        sensitivity: Option<&str>,
+        interval: &str,
+        min_importance: i64,
+        monitor_id: &str,
+    ) -> Result<WatchRow, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM watches WHERE workspace = ?1",
+                params![workspace],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("watch count failed: {}", e))?;
+        if count as usize >= WATCH_CAP_PER_WORKSPACE {
+            return Err(format!(
+                "watch cap reached (max {} per workspace)",
+                WATCH_CAP_PER_WORKSPACE
+            ));
+        }
+        let id = new_row_id("watch", workspace, target);
+        let created_at = now_secs() as i64;
+        conn.execute(
+            "INSERT INTO watches
+                 (id, workspace, kind, target, name, watch_for, sensitivity,
+                  interval, min_importance, monitor_id, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                id,
+                workspace,
+                kind,
+                target,
+                name,
+                watch_for,
+                sensitivity,
+                interval,
+                min_importance,
+                monitor_id,
+                "active",
+                created_at
+            ],
+        )
+        .map_err(|e| format!("watch insert failed: {}", e))?;
+        Ok(WatchRow {
+            id,
+            kind: kind.to_string(),
+            target: target.to_string(),
+            name: name.map(|s| s.to_string()),
+            watch_for: watch_for.map(|s| s.to_string()),
+            sensitivity: sensitivity.map(|s| s.to_string()),
+            interval: interval.to_string(),
+            min_importance,
+            monitor_id: monitor_id.to_string(),
+            status: "active".to_string(),
+            created_at,
+        })
+    }
+
+    /// Newest watches of one workspace.
+    pub fn watch_list(&self, workspace: &str) -> Vec<WatchRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = match conn.prepare(
+            "SELECT * FROM watches WHERE workspace = ?1
+             ORDER BY created_at DESC, id DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows: Vec<WatchRow> = match stmt.query_map(params![workspace], watch_from_row) {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        };
+        rows
+    }
+
+    pub fn watch_get(&self, workspace: &str, id: &str) -> Option<WatchRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT * FROM watches WHERE id = ?1 AND workspace = ?2",
+            params![id, workspace],
+            watch_from_row,
+        )
+        .ok()
+    }
+
+    /// Delete one watch and its saved-item index. Returns false when the
+    /// row did not exist in this workspace.
+    pub fn watch_delete(&self, workspace: &str, id: &str) -> Result<bool, String> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("watch delete transaction failed: {}", e))?;
+        let removed = tx
+            .execute(
+                "DELETE FROM watches WHERE id = ?1 AND workspace = ?2",
+                params![id, workspace],
+            )
+            .map_err(|e| format!("watch delete failed: {}", e))?;
+        tx.execute("DELETE FROM watch_items WHERE watch_id = ?1", params![id])
+            .map_err(|e| format!("watch items delete failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("watch delete commit failed: {}", e))?;
+        Ok(removed > 0)
+    }
+
+    /// Evidence id already saved for one provider change (dedup: a
+    /// second /changes call returns the same evidence ids).
+    pub fn watch_item_get(&self, watch_id: &str, item_key: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT evidence_id FROM watch_items WHERE watch_id = ?1 AND item_key = ?2",
+            params![watch_id, item_key],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+    }
+
+    pub fn watch_item_put(
+        &self,
+        watch_id: &str,
+        item_key: &str,
+        evidence_id: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO watch_items (watch_id, item_key, evidence_id, saved_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(watch_id, item_key) DO UPDATE SET
+                 evidence_id = excluded.evidence_id,
+                 saved_at = excluded.saved_at",
+            params![watch_id, item_key, evidence_id, now_secs() as i64],
+        )
+        .map_err(|e| format!("watch item insert failed: {}", e))?;
+        Ok(())
+    }
+
 }
 
 #[cfg(test)]

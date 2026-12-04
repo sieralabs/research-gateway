@@ -42,6 +42,7 @@ use std::time::Duration;
 pub const SEARCH_PUBLIC_SEARCH_PATH: &str = "/v1/search/public";
 pub const SEARCH_KEYED_SEARCH_PATH: &str = "/v1/search";
 pub const SEARCH_PUBLIC_FETCH_PATH: &str = "/v1/fetch/public";
+pub const MONITORS_PATH: &str = "/v1/monitors";
 pub const SEARCH_KEYED_FETCH_PATH: &str = "/v1/fetch";
 /// Value sent as the attribution header on public endpoints (the header
 /// NAME comes from SEARCH_API_TITLE_HEADER).
@@ -230,6 +231,14 @@ struct ProviderFetchContent {
     max_chars: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     links: Option<u32>,
+    /// Typed-extraction JSON schema. Absent on a plain fetch, so the wire
+    /// body there is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema: Option<serde_json::Value>,
+    /// Natural-language extraction instruction. Absent unless the caller
+    /// supplied one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
 }
 
 /// `max_age_hours` 0 reads the page live from its source; the field is
@@ -312,6 +321,23 @@ pub struct ProviderFetchItem {
     /// still returns 200 when a single page fails.
     #[serde(default)]
     pub error: Option<serde_json::Value>,
+    /// Typed extraction result when the request carried a schema. Planned
+    /// failure modes (input too long, no content, schema mismatch) arrive in
+    /// `answer_error`, not in `error`, because the page itself was fetched
+    /// fine.
+    #[serde(default)]
+    pub structured: Option<serde_json::Value>,
+    #[serde(default)]
+    pub answer_error: Option<ProviderAnswerError>,
+}
+
+/// The extraction failure object: {"code", "message"}.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ProviderAnswerError {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub message: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -418,6 +444,8 @@ impl SearchProviderClient {
             content: ProviderFetchContent {
                 max_chars: opts.max_chars,
                 links: opts.links,
+                schema: None,
+                prompt: None,
             },
             retrieval: opts
                 .max_age_hours
@@ -443,6 +471,8 @@ impl SearchProviderClient {
             content: ProviderFetchContent {
                 max_chars: opts.max_chars,
                 links: opts.links,
+                schema: None,
+                prompt: None,
             },
             retrieval: opts
                 .max_age_hours
@@ -457,6 +487,408 @@ impl SearchProviderClient {
         .await;
         out.map(|r| r.results)
     }
+
+    pub async fn extract_public(
+        &self,
+        urls: &[String],
+        schema: &serde_json::Value,
+        max_chars: u32,
+    ) -> UpstreamOutcome<Vec<ProviderFetchItem>> {
+        let body = ProviderFetchBody {
+            urls: urls.to_vec(),
+            content: ProviderFetchContent {
+                max_chars,
+                links: None,
+                schema: Some(schema.clone()),
+                prompt: None,
+            },
+            retrieval: None,
+        };
+        let out: UpstreamOutcome<ProviderFetchResponse> = send_json(
+            &self.http,
+            &self.url(SEARCH_PUBLIC_FETCH_PATH),
+            self.public_headers(),
+            &body,
+        )
+        .await;
+        out.map(|r| r.results)
+    }
+
+    /// Typed extraction on the keyed endpoint (same schema contract).
+    pub async fn extract_keyed(
+        &self,
+        urls: &[String],
+        schema: &serde_json::Value,
+        max_chars: u32,
+    ) -> UpstreamOutcome<Vec<ProviderFetchItem>> {
+        let body = ProviderFetchBody {
+            urls: urls.to_vec(),
+            content: ProviderFetchContent {
+                max_chars,
+                links: None,
+                schema: Some(schema.clone()),
+                prompt: None,
+            },
+            retrieval: None,
+        };
+        let out: UpstreamOutcome<ProviderFetchResponse> = send_json(
+            &self.http,
+            &self.url(SEARCH_KEYED_FETCH_PATH),
+            self.keyed_headers(),
+            &body,
+        )
+        .await;
+        out.map(|r| r.results)
+    }
+
+    /// Create a provider monitor (watch). Keyed only: monitors live in the
+    /// organization behind the key.
+    pub async fn monitor_create(&self, body: &MonitorCreateBody) -> MonitorCall<MonitorWire> {
+        if !self.has_key() {
+            return MonitorCall::Unavailable {
+                message: WATCH_NEEDS_KEY.to_string(),
+            };
+        }
+        let req = self
+            .http
+            .post(self.monitor_url(""))
+            .headers(self.keyed_headers())
+            .json(body);
+        monitor_json(req).await
+    }
+
+    pub async fn monitor_delete(&self, id: &str) -> MonitorCall<()> {
+        if !self.has_key() {
+            return MonitorCall::Unavailable {
+                message: WATCH_NEEDS_KEY.to_string(),
+            };
+        }
+        let req = self
+            .http
+            .delete(self.monitor_url(&format!("/{}", encode_seg(id))))
+            .headers(self.keyed_headers());
+        monitor_unit(req).await
+    }
+
+    /// Page watches: one entry per detected change version, newest first.
+    pub async fn monitor_versions(
+        &self,
+        id: &str,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> MonitorCall<MonitorVersionList> {
+        if !self.has_key() {
+            return MonitorCall::Unavailable {
+                message: WATCH_NEEDS_KEY.to_string(),
+            };
+        }
+        let mut url = format!(
+            "{}?limit={}",
+            self.monitor_url(&format!("/{}/versions", encode_seg(id))),
+            limit
+        );
+        if let Some(c) = cursor {
+            url.push_str("&cursor=");
+            url.push_str(&encode_seg(c));
+        }
+        let req = self.http.get(url).headers(self.keyed_headers());
+        monitor_json(req).await
+    }
+
+    /// Topic watches: one entry per new page the monitor found.
+    pub async fn monitor_results(
+        &self,
+        id: &str,
+        min_importance: Option<u8>,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> MonitorCall<MonitorResultList> {
+        if !self.has_key() {
+            return MonitorCall::Unavailable {
+                message: WATCH_NEEDS_KEY.to_string(),
+            };
+        }
+        let mut url = format!(
+            "{}?limit={}",
+            self.monitor_url(&format!("/{}/results", encode_seg(id))),
+            limit
+        );
+        if let Some(m) = min_importance {
+            url.push_str("&min_importance=");
+            url.push_str(&m.to_string());
+        }
+        if let Some(c) = cursor {
+            url.push_str("&cursor=");
+            url.push_str(&encode_seg(c));
+        }
+        let req = self.http.get(url).headers(self.keyed_headers());
+        monitor_json(req).await
+    }
+
+    fn monitor_url(&self, path: &str) -> String {
+        self.url(&format!("{}{}", MONITORS_PATH, path))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Provider monitors (rival tracking) — wire types and call plumbing
+// ---------------------------------------------------------------------------
+
+/// Monitors are organization-scoped: without an API key there is nothing
+/// to attach them to, and the gateway never creates them anonymously.
+pub const WATCH_NEEDS_KEY: &str =
+    "watches need the keyed search provider (SEARCH_API_KEY is empty)";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MonitorPageTarget {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch_for: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MonitorSearchTarget {
+    pub query: String,
+    /// The provider calls it `include_domains`; a bare `domains` field is
+    /// rejected as an unsupported option.
+    #[serde(rename = "include_domains", skip_serializing_if = "Option::is_none")]
+    pub domains: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MonitorSchedule {
+    /// The provider takes `cron`, `interval` or `once`; the gateway only
+    /// ever asks for an interval.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// How often a run happens, e.g. `6h`. The unit lives inside the value
+    /// (`10m`..`90d`); a separate `interval` field is rejected upstream.
+    pub value: String,
+}
+
+impl MonitorSchedule {
+    pub fn interval(value: impl Into<String>) -> Self {
+        Self {
+            kind: "interval".to_string(),
+            value: value.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MonitorCreateBody {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<MonitorPageTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<MonitorSearchTarget>,
+    pub schedule: MonitorSchedule,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MonitorWire {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MonitorVersion {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub version: i64,
+    #[serde(default)]
+    pub fetched_at: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub items: Vec<String>,
+    #[serde(default)]
+    pub diff: Option<serde_json::Value>,
+    #[serde(default)]
+    pub notified: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MonitorResult {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub importance: Option<i64>,
+    #[serde(default)]
+    pub matched_at: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MonitorVersionList {
+    #[serde(default)]
+    pub data: Vec<MonitorVersion>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MonitorResultList {
+    #[serde(default)]
+    pub data: Vec<MonitorResult>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// One provider monitor call. Deliberately separate from UpstreamOutcome:
+/// the provider's rejection text says WHICH rule failed (interval too
+/// short, monitor room full, bad query), and flattening it into "400"
+/// would hide that from the agent.
+#[derive(Debug)]
+pub enum MonitorCall<T> {
+    Ok(T),
+    Rejected {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    RateLimited {
+        retry_after_s: Option<u64>,
+    },
+    Unavailable {
+        message: String,
+    },
+}
+
+fn provider_error_of(body: &str) -> (String, String) {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        let err = v.get("error");
+        let code = err
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_str())
+            .or_else(|| v.get("code").and_then(|c| c.as_str()))
+            .unwrap_or("upstream_rejected");
+        let message = err
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .or_else(|| v.get("message").and_then(|m| m.as_str()))
+            .or_else(|| v.get("detail").and_then(|d| d.as_str()))
+            .unwrap_or("provider rejected the request");
+        return (code.to_string(), message.to_string());
+    }
+    let trimmed: String = body.trim().chars().take(200).collect();
+    if trimmed.is_empty() {
+        (
+            "upstream_rejected".to_string(),
+            "provider rejected the request".to_string(),
+        )
+    } else {
+        ("upstream_rejected".to_string(), trimmed)
+    }
+}
+
+async fn monitor_json<T: serde::de::DeserializeOwned>(
+    req: reqwest::RequestBuilder,
+) -> MonitorCall<T> {
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) if e.is_timeout() => {
+            return MonitorCall::Unavailable {
+                message: "provider monitor call timed out".to_string(),
+            }
+        }
+        Err(e) => {
+            return MonitorCall::Unavailable {
+                message: format!("provider monitor call failed: {}", e),
+            }
+        }
+    };
+    let status = resp.status().as_u16();
+    if status == 429 {
+        return MonitorCall::RateLimited {
+            retry_after_s: retry_after_secs(&resp),
+        };
+    }
+    let body = resp.text().await.unwrap_or_default();
+    if status == 402 {
+        return MonitorCall::Rejected {
+            status,
+            code: "provider_quota".to_string(),
+            message: "provider credits are exhausted for this organization".to_string(),
+        };
+    }
+    if !(200..300).contains(&status) {
+        let (code, message) = provider_error_of(&body);
+        return MonitorCall::Rejected {
+            status,
+            code,
+            message,
+        };
+    }
+    match serde_json::from_str::<T>(&body) {
+        Ok(v) => MonitorCall::Ok(v),
+        Err(e) => MonitorCall::Unavailable {
+            message: format!("provider monitor body is not the documented JSON: {}", e),
+        },
+    }
+}
+
+async fn monitor_unit(req: reqwest::RequestBuilder) -> MonitorCall<()> {
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) if e.is_timeout() => {
+            return MonitorCall::Unavailable {
+                message: "provider monitor call timed out".to_string(),
+            }
+        }
+        Err(e) => {
+            return MonitorCall::Unavailable {
+                message: format!("provider monitor call failed: {}", e),
+            }
+        }
+    };
+    let status = resp.status().as_u16();
+    if status == 429 {
+        return MonitorCall::RateLimited {
+            retry_after_s: retry_after_secs(&resp),
+        };
+    }
+    let body = resp.text().await.unwrap_or_default();
+    if (200..300).contains(&status) {
+        return MonitorCall::Ok(());
+    }
+    let (code, message) = provider_error_of(&body);
+    MonitorCall::Rejected {
+        status,
+        code,
+        message,
+    }
+}
+
+/// Percent-encode one path segment / query value (RFC 3986 unreserved
+/// set kept verbatim). No dependency: ids and cursors are short ASCII.
+fn encode_seg(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
