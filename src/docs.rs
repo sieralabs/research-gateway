@@ -20,7 +20,7 @@ pub fn openapi_json() -> serde_json::Value {
         "info": {
             "title": "Research Gateway",
             "version": "0.2.0",
-            "description": "Gateway riset untuk agen: web search, fetch halaman + penyimpanan evidence, triase advisori (OSV + CISA KEV), dan ringkasan LLM (read-only, sitasi divalidasi di kode). Quickstart manusiawi: GET /docs (tanpa auth). Batas utama: body 64 KiB (advisory/scan 2 MiB), markdown 20.000 karakter, search limit maks 10, evidence list maks 50, summarize maks 10 evidence (2.000 karakter/item), triage/draft maks 10 finding, monitor 20/workspace, scan maks 100 paket, cache fetch TTL 24 jam, rate global Keenable 5/dtk + 800/jam per endpoint. AIsa search (/v1/research/aisa/search): lookup saja (tanpa ekstraksi penuh), cap per-agen 50 lookup/hari (UTC) DITERAPKAN, rate global 5/menit, biaya settled per panggilan dilaporkan di respons."
+            "description": "Gateway riset untuk agen: web search, fetch halaman + penyimpanan evidence, triase advisori (OSV + CISA KEV), dan ringkasan LLM (read-only, sitasi divalidasi di kode). Quickstart manusiawi: GET /docs (tanpa auth). Batas utama: body 64 KiB (advisory/scan 2 MiB), markdown 20.000 karakter, search limit maks 10, evidence list maks 50, summarize maks 10 evidence (2.000 karakter/item), triage/draft maks 10 finding, monitor 20/workspace, scan maks 100 paket, cache fetch TTL 24 jam, rate global search provider 5/dtk + 800/jam per endpoint. AIsa search (/v1/research/aisa/search): lookup saja (tanpa ekstraksi penuh), cap per-agen 50 lookup/hari (UTC) DITERAPKAN, rate global 5/menit, biaya settled per panggilan dilaporkan di respons."
         },
         "servers": [
             { "url": "https://tool.sieralabs.com", "description": "live" },
@@ -78,7 +78,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/search": {
                 "post": {
                     "tags": ["research"],
-                    "summary": "Web search (Keenable; hasil otomatis tersimpan sebagai evidence ringan)",
+                    "summary": "Web search (search provider; hasil otomatis tersimpan sebagai evidence ringan)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SearchRequest" } } }
@@ -107,7 +107,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/aisa/search": {
                 "post": {
                     "tags": ["research"],
-                    "summary": "Pencarian web ber-sitasi via AIsa (Tavily passthrough) — untuk menemukan review/keluhan pengguna; hasil otomatis tersimpan sebagai evidence ringan; cap per-agen per-hari DITERAPKAN",
+                    "summary": "Pencarian web ber-sitasi via AIsa (search passthrough) — untuk menemukan review/keluhan pengguna; hasil otomatis tersimpan sebagai evidence ringan; cap per-agen per-hari DITERAPKAN",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AisaSearchRequest" } } }
@@ -512,7 +512,7 @@ fn request_schemas() -> serde_json::Value {
                 "title": { "type": "string" },
                 "snippet": { "type": "string" },
                 "markdown": { "type": "string", "description": "dipotong di 20.000 karakter" },
-                "source": { "type": "string", "enum": ["manual", "keenable", "firecrawl"] }
+                "source": { "type": "string", "enum": ["manual", "search", "firecrawl"] }
             }
         },
         "EvidenceSearchRequest": {
@@ -532,7 +532,7 @@ fn request_schemas() -> serde_json::Value {
                 "title": { "type": "string" },
                 "snippet": { "type": "string" },
                 "markdown": { "type": "string", "description": "dipotong di 20.000 karakter (SETELAH redaksi lokal)" },
-                "source": { "type": "string", "enum": ["manual", "keenable", "firecrawl"] },
+                "source": { "type": "string", "enum": ["manual", "search", "firecrawl"] },
                 "synthetic": { "type": "boolean", "description": "ilustrasi sintetis (bukan bukti asli) — WAJIB diberi label saat disimpan" },
                 "contains_private_data": { "type": "boolean", "description": "deklarasi ada data pribadi (mis. nama pasien): evidence asli ditahan (409, minta versi disunting), sintetis ditolak (400); tidak ada yang disimpan" }
             }
@@ -765,7 +765,7 @@ fn response_schemas_research() -> serde_json::Value {
             "type": "object",
             "required": ["provider", "query", "results", "cost_usd", "cost_known", "lookups_today", "daily_cap", "request_id"],
             "properties": {
-                "provider": { "type": "string", "description": "selalu \"aisa-tavily\"" },
+                "provider": { "type": "string", "description": "selalu \"aisa-search\"" },
                 "query": { "type": "string" },
                 "results": { "type": "array", "items": { "$ref": "#/components/schemas/AisaResultItem" } },
                 "cost_usd": { "type": "number", "nullable": true, "description": "biaya panggilan ini yang DISETELKAN (header X-AISA-Customer-Cost-Micros-USD); null = tidak dilaporkan (TIDAK berarti gratis)" },
@@ -965,7 +965,7 @@ fn response_schemas_research() -> serde_json::Value {
                 "content_hash": { "type": "string" },
                 "fetched_at": { "type": "integer", "description": "unix timestamp (detik)" },
                 "published_at": { "type": "string" },
-                "source": { "type": "string", "description": "manual | keenable | firecrawl" },
+                "source": { "type": "string", "description": "manual | search | firecrawl" },
                 "truncated": { "type": "boolean", "nullable": true, "description": "apakah markdown capture ini terpotong di cap; null = tidak diketahui (capture era lama sebelum flag ada)" },
                 "program": { "type": "string", "description": "tag program (retensi per program); absen = untagged" },
                 "markdown": { "type": "string" }

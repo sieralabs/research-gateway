@@ -277,10 +277,9 @@ impl MuseBackend for MetaMuseClient {
         Box::pin(async move {
             let mut headers = reqwest::header::HeaderMap::new();
             // Key value never logged; HeaderValue::from_str cannot leak it.
-            if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!(
-                "Bearer {}",
-                self.api_key
-            )) {
+            if let Ok(v) =
+                reqwest::header::HeaderValue::from_str(&format!("Bearer {}", self.api_key))
+            {
                 headers.insert("authorization", v);
             }
             let body = ChatBody {
@@ -302,10 +301,20 @@ impl MuseBackend for MetaMuseClient {
                 // "length") or a refusal lands here as EMPTY content —
                 // categorized by the caller, never a decode crash.
                 if let Some(c) = choice {
-                    if c.message.as_ref().map(|m| m.content.as_deref()).unwrap_or(None).map_or(true, |s| s.is_empty()) {
+                    if c.message
+                        .as_ref()
+                        .map(|m| m.content.as_deref())
+                        .unwrap_or(None)
+                        .is_none_or(|s| s.is_empty())
+                    {
                         tracing::warn!(
                             finish_reason = c.finish_reason.as_deref().unwrap_or(""),
-                            refused = c.message.as_ref().and_then(|m| m.refusal.as_deref()).map(|x| !x.is_empty()).unwrap_or(false),
+                            refused = c
+                                .message
+                                .as_ref()
+                                .and_then(|m| m.refusal.as_deref())
+                                .map(|x| !x.is_empty())
+                                .unwrap_or(false),
                             "llm muse empty content"
                         );
                     }
@@ -314,13 +323,15 @@ impl MuseBackend for MetaMuseClient {
                     .and_then(|c| c.message.as_ref())
                     .and_then(|m| m.content.clone())
                     .unwrap_or_default();
-                let usage = r.usage.and_then(|u| match (u.prompt_tokens, u.completion_tokens) {
-                    (Some(input), Some(output)) => Some(LlmUsage {
-                        input_tokens: input,
-                        output_tokens: output,
-                    }),
-                    _ => None,
-                });
+                let usage = r
+                    .usage
+                    .and_then(|u| match (u.prompt_tokens, u.completion_tokens) {
+                        (Some(input), Some(output)) => Some(LlmUsage {
+                            input_tokens: input,
+                            output_tokens: output,
+                        }),
+                        _ => None,
+                    });
                 MuseReply { content, usage }
             })
         })
@@ -367,7 +378,9 @@ pub fn build_prompt(task: &str, finding_lines: &[String], evidence: &[Evidence])
     p.push_str("Kamu adalah asisten periset keamanan. Tugas: ");
     p.push_str(task_instruction(task));
     p.push_str(".\n\nAturan wajib (tidak ada pengecualian):\n");
-    p.push_str("1. Jawab HANYA satu objek JSON valid, tanpa teks lain, tanpa markdown di sekitarnya:\n");
+    p.push_str(
+        "1. Jawab HANYA satu objek JSON valid, tanpa teks lain, tanpa markdown di sekitarnya:\n",
+    );
     p.push_str("   {\"ringkasan\": \"...\", \"evidence_ids\": [\"ev_...\"], \"belum_diketahui\": [\"...\"], \"claims\": [{\"text\": \"...\", \"evidence_id\": \"ev_...\", \"quote\": \"...\"}]}\n");
     p.push_str("2. ringkasan: HANYA dari evidence yang diberikan di bawah. Jangan mengarang, jangan menambahkan pengetahuan luar.\n");
     p.push_str("3. evidence_ids: HANYA id dari daftar evidence yang diberikan di bawah. Jangan membuat id baru.\n");
@@ -392,7 +405,11 @@ pub fn build_prompt(task: &str, finding_lines: &[String], evidence: &[Evidence])
         EVIDENCE_MARKDOWN_CHARS
     ));
     for ev in evidence {
-        p.push_str(&format!("\n### [{}] {}\n", ev.id, ev.title.clone().unwrap_or_default()));
+        p.push_str(&format!(
+            "\n### [{}] {}\n",
+            ev.id,
+            ev.title.clone().unwrap_or_default()
+        ));
         p.push_str(&format!("url: {}\n", ev.url));
         if let Some(snippet) = &ev.snippet {
             if !snippet.is_empty() {
@@ -601,10 +618,10 @@ fn normalize_task(task: Option<&str>) -> Result<&'static str, LlmError> {
 /// exist under the requesting agent's workspace is SKIPPED with a
 /// reason (unknown and foreign-workspace ids are indistinguishable —
 /// no existence leak); a call in which NO id resolves is a 400.
-fn load_evidence(
-    deps: &Deps<'_>,
-    ids: &[String],
-) -> Result<(Vec<Evidence>, Vec<String>, Vec<SkippedSource>), LlmError> {
+/// The loaded evidence, the processed ids, and the per-id skip reasons.
+type LoadedEvidence = (Vec<Evidence>, Vec<String>, Vec<SkippedSource>);
+
+fn load_evidence(deps: &Deps<'_>, ids: &[String]) -> Result<LoadedEvidence, LlmError> {
     let mut evidence = Vec::with_capacity(ids.len());
     let mut processed: Vec<String> = Vec::with_capacity(ids.len());
     let mut skipped: Vec<SkippedSource> = Vec::new();
@@ -620,9 +637,7 @@ fn load_evidence(
                         crate::store::AUDIT_ACTION_EXPORT,
                         deps.agent,
                     )
-                    .map_err(|e| {
-                        LlmError::Upstream(format!("audit store failure: {}", e))
-                    })?;
+                    .map_err(|e| LlmError::Upstream(format!("audit store failure: {}", e)))?;
                 evidence.push(e);
                 processed.push(id.clone());
             }
@@ -655,10 +670,7 @@ fn normalize_ids(ids: &[String], cap: usize, what: &str) -> Result<Vec<String>, 
     for id in ids {
         let id = id.trim();
         if id.is_empty() {
-            return Err(LlmError::BadInput(format!(
-                "{} berisi id kosong",
-                what
-            )));
+            return Err(LlmError::BadInput(format!("{} berisi id kosong", what)));
         }
         if !out.iter().any(|x| x == id) {
             out.push(id.to_string());
@@ -811,9 +823,7 @@ fn outcome_error(outcome: UpstreamOutcome<MuseReply>) -> LlmError {
         UpstreamOutcome::Ok(_) => unreachable!("called only on a failed attempt"),
         UpstreamOutcome::RateLimited { retry_after_s } => LlmError::RateLimited { retry_after_s },
         UpstreamOutcome::Timeout => LlmError::Timeout,
-        UpstreamOutcome::QuotaExhausted => {
-            LlmError::Upstream("muse quota exhausted".into())
-        }
+        UpstreamOutcome::QuotaExhausted => LlmError::Upstream("muse quota exhausted".into()),
         UpstreamOutcome::Status { status } => {
             LlmError::Upstream(format!("muse upstream status {}", status))
         }
@@ -885,9 +895,8 @@ pub async fn triage_draft(
     let finding_ids = normalize_ids(&req.finding_ids, MAX_FINDINGS_PER_CALL, "finding_ids")?;
     let mut views = Vec::with_capacity(finding_ids.len());
     for fid in &finding_ids {
-        let view = crate::triage::finding_view(deps, fid).ok_or_else(|| {
-            LlmError::NotFound(format!("finding {} not found", fid))
-        })?;
+        let view = crate::triage::finding_view(deps, fid)
+            .ok_or_else(|| LlmError::NotFound(format!("finding {} not found", fid)))?;
         views.push(view);
     }
     let evidence_ids = linked_evidence_ids(&views);
@@ -949,8 +958,14 @@ pub async fn triage_draft(
             )
         })
         .collect();
-    let (validated, usage) =
-        run_backend(backend, TASK_DRAF_TRIASE, &finding_lines, &evidence, &allowed).await?;
+    let (validated, usage) = run_backend(
+        backend,
+        TASK_DRAF_TRIASE,
+        &finding_lines,
+        &evidence,
+        &allowed,
+    )
+    .await?;
     Ok(TriageDraftOutcome {
         ringkasan: validated.ringkasan,
         finding_ids,
@@ -967,13 +982,13 @@ mod tests {
     use crate::core::{Deps, FetchFlight};
     use crate::metrics::Metrics;
     use crate::store::Store;
-    use crate::upstream::{FirecrawlClient, KeenableClient};
+    use crate::upstream::{FirecrawlClient, SearchProviderClient};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Same shape as the other harnesses: unconfigured providers + a
     /// temp DB — NOTHING here touches the network.
     struct TestHarness {
-        keenable: KeenableClient,
+        search: SearchProviderClient,
         firecrawl: FirecrawlClient,
         store: Store,
         limits: crate::auth::UpstreamLimits,
@@ -987,7 +1002,7 @@ mod tests {
                 std::env::temp_dir().join(format!("rgw-llm-{}-{}.db", tag, std::process::id()));
             let _ = std::fs::remove_file(&path);
             TestHarness {
-                keenable: KeenableClient::new(String::new()),
+                search: SearchProviderClient::new(String::new(), String::new(), String::new()),
                 firecrawl: FirecrawlClient::new(Vec::new()),
                 store: Store::open(path.to_str().unwrap()).unwrap(),
                 limits: crate::auth::UpstreamLimits::new(),
@@ -998,7 +1013,7 @@ mod tests {
 
         fn deps(&self) -> Deps<'_> {
             Deps {
-                keenable: &self.keenable,
+                search: &self.search,
                 firecrawl: &self.firecrawl,
                 store: &self.store,
                 limits: &self.limits,
@@ -1085,9 +1100,6 @@ mod tests {
                 calls: AtomicUsize::new(0),
             }
         }
-        fn ok(content: &str) -> Step {
-            Step::Ok(content.to_string())
-        }
     }
 
     impl MuseBackend for ScriptedMuse {
@@ -1140,7 +1152,7 @@ mod tests {
                 Some("Judul Evidence"),
                 Some("potongan snippet"),
                 None,
-                "keenable",
+                "search",
                 markdown,
                 None, // truncated: not under test here
             )
@@ -1170,12 +1182,13 @@ mod tests {
                 None,
                 None,
                 None,
-                "keenable",
+                "search",
                 "isi evidence lain",
                 None, // truncated: not under test here
             )
             .unwrap();
-        let muse = MockMuse::ok("{\"ringkasan\":\"ok\",\"evidence_ids\":[],\"belum_diketahui\":[]}");
+        let muse =
+            MockMuse::ok("{\"ringkasan\":\"ok\",\"evidence_ids\":[],\"belum_diketahui\":[]}");
 
         // A request in which NO id resolves -> 400, LLM never called.
         for ids in [
@@ -1186,9 +1199,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![],
         ] {
-            let err = summarize(&muse, &h.deps(), &SummarizeRequest { evidence_ids: ids, task: None })
-                .await
-                .unwrap_err();
+            let err = summarize(
+                &muse,
+                &h.deps(),
+                &SummarizeRequest {
+                    evidence_ids: ids,
+                    task: None,
+                },
+            )
+            .await
+            .unwrap_err();
             assert!(matches!(err, LlmError::BadInput(_)), "got {:?}", err);
         }
         assert_eq!(muse.calls.load(Ordering::SeqCst), 0, "LLM never called");
@@ -1203,11 +1223,7 @@ mod tests {
             &muse,
             &h.deps(),
             &SummarizeRequest {
-                evidence_ids: vec![
-                    id.clone(),
-                    "ev_000000000000".to_string(),
-                    other_ws.clone(),
-                ],
+                evidence_ids: vec![id.clone(), "ev_000000000000".to_string(), other_ws.clone()],
                 task: None,
             },
         )
@@ -1222,11 +1238,7 @@ mod tests {
                     reason: SKIP_REASON_NOT_FOUND.into(),
                 },
                 SkippedSource {
-                    evidence_id: h
-                        .store
-                        .evidence_list("agent-lain", 10, None)
-                        .unwrap()
-                        .0[0]
+                    evidence_id: h.store.evidence_list("agent-lain", 10, None).unwrap().0[0]
                         .id
                         .clone(),
                     reason: SKIP_REASON_NOT_FOUND.into(),
@@ -1302,7 +1314,10 @@ mod tests {
                     \"belum_diketahui\":[\"versi pasti paket\"]}";
         let out = parse_llm_output(raw, &allowed).expect("valid JSON");
         assert_eq!(out.ringkasan, "dua evidence saling melengkapi");
-        assert_eq!(out.evidence_ids, vec!["ev_aaaa11111111".to_string(), "ev_bbbb22222222".to_string()]);
+        assert_eq!(
+            out.evidence_ids,
+            vec!["ev_aaaa11111111".to_string(), "ev_bbbb22222222".to_string()]
+        );
         assert_eq!(out.belum_diketahui, vec!["versi pasti paket".to_string()]);
 
         // A fenced JSON block still parses (common model habit).
@@ -1317,7 +1332,11 @@ mod tests {
             "{\"ringkasan\": \"tidak ditutup\"",
             "",
         ] {
-            assert!(parse_llm_output(bad, &allowed).is_none(), "should fail: {}", bad);
+            assert!(
+                parse_llm_output(bad, &allowed).is_none(),
+                "should fail: {}",
+                bad
+            );
         }
 
         // Full endpoint flow with a mock: broken reply -> BadOutput (502),
@@ -1335,9 +1354,16 @@ mod tests {
         assert_eq!(ids.len(), 1);
 
         let bad = MockMuse::ok("ini bukan JSON sama sekali");
-        let err = summarize(&bad, &h.deps(), &SummarizeRequest { evidence_ids: ids.clone(), task: None })
-            .await
-            .unwrap_err();
+        let err = summarize(
+            &bad,
+            &h.deps(),
+            &SummarizeRequest {
+                evidence_ids: ids.clone(),
+                task: None,
+            },
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, LlmError::BadOutput), "got {:?}", err);
         // Initial attempt + one strict re-ask; both bad -> 502 envelope.
         assert_eq!(bad.calls.load(Ordering::SeqCst), 2, "LLM called twice");
@@ -1347,9 +1373,16 @@ mod tests {
             ids[0]
         ));
         let first_id = ids[0].clone();
-        let out = summarize(&good, &h.deps(), &SummarizeRequest { evidence_ids: ids, task: None })
-            .await
-            .unwrap();
+        let out = summarize(
+            &good,
+            &h.deps(),
+            &SummarizeRequest {
+                evidence_ids: ids,
+                task: None,
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(out.ringkasan, "ringkasan uji");
         assert_eq!(
             out.evidence_ids,
@@ -1386,7 +1419,7 @@ mod tests {
             program: None,
             markdown,
         };
-        let prompt = build_prompt(TASK_RINGKAS, &[], &[ev.clone()]);
+        let prompt = build_prompt(TASK_RINGKAS, &[], std::slice::from_ref(&ev));
         assert!(prompt.contains("ev_test12345678"), "id present");
         assert!(prompt.contains("https://example.com/a"), "url present");
         assert!(prompt.contains("AWAL-DOC"), "head kept");
@@ -1401,14 +1434,20 @@ mod tests {
         );
 
         // Short markdown is not padded or cut.
-        let short = Evidence { markdown: "pendek".into(), ..ev };
+        let short = Evidence {
+            markdown: "pendek".into(),
+            ..ev
+        };
         let prompt = build_prompt(
             TASK_KELOMPOKKAN,
             &["finding f1 (advisory, pkg 1.0)".to_string()],
             &[short],
         );
         assert!(prompt.contains("pendek"));
-        assert!(prompt.contains("finding f1"), "finding context only in triage prompt");
+        assert!(
+            prompt.contains("finding f1"),
+            "finding context only in triage prompt"
+        );
         // Task instructions: group vs draft differ from ringkas.
         assert!(prompt.contains("kelompokkan evidence"));
         let draft = build_prompt(TASK_DRAF_TRIASE, &[], &[]);
@@ -1470,7 +1509,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, LlmError::RateLimited { retry_after_s: Some(30) }),
+            matches!(
+                err,
+                LlmError::RateLimited {
+                    retry_after_s: Some(30)
+                }
+            ),
             "got {:?}",
             err
         );
@@ -1480,14 +1524,22 @@ mod tests {
         let err = summarize(&muse, &h.deps(), &req(vec![id.clone()]))
             .await
             .unwrap_err();
-        assert!(matches!(err, LlmError::Upstream(ref m) if m.contains("quota")), "got {:?}", err);
+        assert!(
+            matches!(err, LlmError::Upstream(ref m) if m.contains("quota")),
+            "got {:?}",
+            err
+        );
         assert_eq!(muse.calls.load(Ordering::SeqCst), 1, "no retry");
 
         let muse = ScriptedMuse::new(vec![Step::Status(401)]);
         let err = summarize(&muse, &h.deps(), &req(vec![id]))
             .await
             .unwrap_err();
-        assert!(matches!(err, LlmError::Upstream(ref m) if m.contains("401")), "got {:?}", err);
+        assert!(
+            matches!(err, LlmError::Upstream(ref m) if m.contains("401")),
+            "got {:?}",
+            err
+        );
         assert_eq!(muse.calls.load(Ordering::SeqCst), 1, "no retry");
     }
 
@@ -1507,7 +1559,11 @@ mod tests {
             .await
             .expect("embedded JSON repaired");
         assert_eq!(out.ringkasan, "dalam prosa");
-        assert_eq!(muse.calls.load(Ordering::SeqCst), 1, "repair needs no re-ask");
+        assert_eq!(
+            muse.calls.load(Ordering::SeqCst),
+            1,
+            "repair needs no re-ask"
+        );
 
         // (b) Garbage, then a good strict re-ask -> 200 on the 2nd call.
         let muse = ScriptedMuse::new(vec![
@@ -1561,7 +1617,10 @@ mod tests {
         let c = parsed.choices.first().unwrap();
         assert_eq!(c.finish_reason.as_deref(), Some("length"));
         assert!(
-            c.message.as_ref().and_then(|m| m.content.as_deref()).is_none(),
+            c.message
+                .as_ref()
+                .and_then(|m| m.content.as_deref())
+                .is_none(),
             "null content decodes as None"
         );
 
@@ -1574,7 +1633,10 @@ mod tests {
         });
         let parsed: ChatResponse = serde_json::from_value(raw).expect("must decode");
         assert_eq!(
-            parsed.choices[0].message.as_ref().and_then(|m| m.refusal.as_deref()),
+            parsed.choices[0]
+                .message
+                .as_ref()
+                .and_then(|m| m.refusal.as_deref()),
             Some("cannot help")
         );
 
@@ -1588,14 +1650,17 @@ mod tests {
         });
         let parsed: ChatResponse = serde_json::from_value(raw).expect("must decode");
         assert_eq!(
-            parsed.choices[0].message.as_ref().and_then(|m| m.content.as_deref()),
+            parsed.choices[0]
+                .message
+                .as_ref()
+                .and_then(|m| m.content.as_deref()),
             Some("hello")
         );
 
         // The completion budget must exceed the observed reasoning burn
         // (1,998 tokens on the 2-evidence Fable prompt) with room for
         // the JSON reply.
-        assert!(MUSE_MAX_TOKENS > 4000, "reasoning needs headroom");
+        const { assert!(MUSE_MAX_TOKENS > 4000, "reasoning needs headroom") };
     }
 
     // ---------------------------------------------------------------------
@@ -1677,7 +1742,20 @@ mod tests {
         // Real finding, but unverified (no evidence) -> 400.
         let adv = h
             .store
-            .advisory_put("tester", "GHSA-test-1111", Some("CVE-2026-1111"), Some("crates-io"), "krate", Some(">=2.0"), Some("high"), None, Some("ringkasan advisory"), None, "osv", None)
+            .advisory_put(
+                "tester",
+                "GHSA-test-1111",
+                Some("CVE-2026-1111"),
+                Some("crates-io"),
+                "krate",
+                Some(">=2.0"),
+                Some("high"),
+                None,
+                Some("ringkasan advisory"),
+                None,
+                "osv",
+                None,
+            )
             .unwrap();
         let (fid, _) = h
             .store
@@ -1697,7 +1775,7 @@ mod tests {
 
         // Verify it with evidence, then draft: citations validated.
         h.store
-            .finding_verify("tester", &fid, &[ev_id.clone()])
+            .finding_verify("tester", &fid, std::slice::from_ref(&ev_id))
             .unwrap();
         let muse = MockMuse::ok(&format!(
             "{{\"ringkasan\":\"draf triase\",\"evidence_ids\":[\"{}\"],\"belum_diketahui\":[\"perlu cek aset\"]}}",
@@ -1732,7 +1810,10 @@ mod tests {
             normalize_task(Some("kelompokkan_duplikat")).unwrap(),
             TASK_KELOMPOKKAN
         );
-        assert_eq!(normalize_task(Some("draf_triase")).unwrap(), TASK_DRAF_TRIASE);
+        assert_eq!(
+            normalize_task(Some("draf_triase")).unwrap(),
+            TASK_DRAF_TRIASE
+        );
         assert!(normalize_task(Some("hafal")).is_err());
 
         // Duplicate ids count once toward the cap; empties are rejected.

@@ -1,10 +1,9 @@
 //! AIsa search provider — cited web results for review/complaint
-//! discovery, powered by AIsa's Tavily search passthrough.
+//! discovery, powered by AIsa's web search passthrough.
 //!
-//! VERIFIED upstream facts (aisa.one/api/tavily-search + API reference
-//! + the working caller in github.com/0xcuy/adexto PR #6,
-//! src/lib/diligence-gate.ts):
-//!   POST https://api.aisa.one/apis/v1/tavily/search
+//! VERIFIED upstream facts (AIsa API reference + the working caller in
+//! github.com/0xcuy/adexto PR #6, src/lib/diligence-gate.ts):
+//!   POST {AISA_BASE_URL}{AISA_SEARCH_PATH}
 //!     Authorization: Bearer <AISA_API_KEY>
 //!     X-AISA-Max-Price-USD: <per-call spending cap>
 //!     JSON {"query" (required), "max_results"?, "search_depth"?,
@@ -15,11 +14,16 @@
 //!   X-AISA-Customer-Cost-Micros-USD (integer micro-USD; absent does
 //!   NOT mean free). Catalog estimate: ~$0.016 per call.
 //!
-//! The Adexto Diligence Gate calls DIFFERENT AIsa routes (twitter/*
-//! GET routes and POST tavily/extract) because it verifies tokens;
-//! review/complaint search needs ranked open-web results, which is
-//! tavily/search — the same auth, base URL and cost headers, a
+//! The Adexto Diligence Gate calls DIFFERENT AIsa routes (its token
+//! verification GET routes and the extract route) because it verifies
+//! tokens; review/complaint search needs ranked open-web results, which
+//! is the search route — the same auth, base URL and cost headers, a
 //! different path and body.
+//!
+//! The exact search route path is operator configuration and is NOT
+//! hardcoded in this repo: AISA_SEARCH_PATH must be set (there is no
+//! default). With an empty path the route answers 503
+//! aisa_not_configured.
 //!
 //! OWNER'S KEY RULE — caps on, lookups only:
 //!   - Per-call price ceiling (X-AISA-Max-Price-USD) on every request.
@@ -38,10 +42,6 @@ use crate::metrics::ROUTE_AISA_SEARCH;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// AIsa search path (fixed; the base URL is configurable for tests and
-/// local runs via AISA_BASE_URL).
-pub const AISA_SEARCH_PATH: &str = "/apis/v1/tavily/search";
-
 /// Response header carrying the settled debit (integer micro-USD).
 pub const AISA_COST_HEADER: &str = "x-aisa-customer-cost-micros-usd";
 
@@ -58,7 +58,7 @@ pub const AISA_DEFAULT_AGENT_DAILY_CAP: i64 = 50;
 /// not an extraction).
 pub const AISA_SNIPPET_MAX_CHARS: usize = 2_000;
 
-/// Local client timeout. Tavily basic depth is measured at ~6s for 2
+/// Local client timeout. Basic search depth is measured at ~6s for 2
 /// results; 30s covers slow queries with margin.
 const AISA_CLIENT_TIMEOUT_SECS: u64 = 30;
 
@@ -82,7 +82,7 @@ pub struct AisaResult {
     pub url: String,
     pub title: String,
     pub snippet: String,
-    /// Tavily relevance score (0..1), when the upstream reported one.
+    /// Upstream relevance score (0..1), when the upstream reported one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
 }
@@ -201,6 +201,10 @@ pub struct AisaClient {
     /// Default https://api.aisa.one (AISA_BASE_URL overrides; tests
     /// point this at a local mock).
     base_url: String,
+    /// Search route path (AISA_SEARCH_PATH; operator set, no default in
+    /// this repo). Empty = the route answers 503 aisa_not_configured.
+    /// Not a secret.
+    search_path: String,
     /// Per-call price ceiling sent as X-AISA-Max-Price-USD.
     max_call_usd: f64,
     /// Enforced per-agent daily lookup cap.
@@ -211,6 +215,7 @@ impl AisaClient {
     pub fn new(
         api_key: String,
         base_url: String,
+        search_path: String,
         max_call_usd: f64,
         agent_daily_cap: i64,
     ) -> Self {
@@ -221,6 +226,14 @@ impl AisaClient {
                 .expect("reqwest client"),
             api_key,
             base_url: base_url.trim_end_matches('/').to_string(),
+            search_path: {
+                let p = search_path.trim().to_string();
+                if !p.starts_with('/') {
+                    format!("/{}", p)
+                } else {
+                    p
+                }
+            },
             max_call_usd: if max_call_usd.is_finite() && max_call_usd > 0.0 {
                 max_call_usd
             } else {
@@ -234,10 +247,10 @@ impl AisaClient {
         }
     }
 
-    /// True when AISA_API_KEY is configured; the endpoint answers 503
-    /// aisa_not_configured otherwise.
+    /// True when AISA_API_KEY and AISA_SEARCH_PATH are configured; the
+    /// endpoint answers 503 aisa_not_configured otherwise.
     pub fn is_configured(&self) -> bool {
-        !self.api_key.is_empty()
+        !self.api_key.is_empty() && !self.search_path.is_empty()
     }
 
     /// The enforced per-agent daily lookup cap in force.
@@ -245,10 +258,10 @@ impl AisaClient {
         self.agent_daily_cap
     }
 
-    /// One POST to /apis/v1/tavily/search. Exactly one call per request
+    /// One POST to the AIsa search route. Exactly one call per request
     /// (no retries — a retry would bill twice).
     async fn call_search(&self, body: &AisaSearchBody) -> AisaCall {
-        let url = format!("{}{}", self.base_url, AISA_SEARCH_PATH);
+        let url = format!("{}{}", self.base_url, self.search_path);
         // The key value never appears in a log line; reqwest headers are
         // not logged.
         let resp = match self
@@ -300,7 +313,7 @@ impl AisaClient {
 /// POST /v1/research/aisa/search:
 ///   validate -> configured? -> global per-min cap -> per-agent daily
 ///   cap (durable, reserved before the call, refunded on failure) ->
-///   ONE AIsa tavily/search call (price ceiling header) -> map cited
+///   ONE AIsa search call (price ceiling header) -> map cited
 ///   results -> record settled cost -> save light evidence.
 pub async fn search(
     client: &AisaClient,
@@ -319,11 +332,7 @@ pub async fn search(
     let limit = match req.limit {
         None => 5,
         Some(l) if (1..=10).contains(&l) => l,
-        Some(_) => {
-            return Err(AisaError::BadInput(
-                "limit must be between 1 and 10".into(),
-            ))
-        }
+        Some(_) => return Err(AisaError::BadInput("limit must be between 1 and 10".into())),
     };
 
     // Global gateway cap BEFORE any upstream call (owner's rule).
@@ -337,7 +346,10 @@ pub async fn search(
     // Per-agent daily cap: reserve one lookup durably BEFORE the call so
     // concurrent requests cannot overrun it; refunded on failure.
     let day = crate::auth::utc_today();
-    let used_today = match deps.store.aisa_reserve_lookup(deps.agent, &day, client.daily_cap()) {
+    let used_today = match deps
+        .store
+        .aisa_reserve_lookup(deps.agent, &day, client.daily_cap())
+    {
         Ok(Some(used)) => used,
         Ok(None) => {
             deps.metrics.record_agent_429(ROUTE_AISA_SEARCH);
@@ -364,7 +376,8 @@ pub async fn search(
                     tracing::warn!(event = "aisa_cost_record_failed", error = %e, "aisa");
                 }
             }
-            deps.metrics.record_provider(ROUTE_AISA_SEARCH, "aisa-tavily");
+            deps.metrics
+                .record_provider(ROUTE_AISA_SEARCH, "aisa-search");
             let results: Vec<AisaResult> = parsed
                 .results
                 .into_iter()
@@ -376,11 +389,11 @@ pub async fn search(
                 })
                 .collect();
             // Light evidence for every result (url, title, snippet — no
-            // full fetch), same as the Keenable search route.
+            // full fetch), same as the search route.
             save_aisa_evidence(deps, &results);
             let cost_usd = cost_micros.map(|m| (m as f64) / 1_000_000.0);
             Ok(AisaSearchOutcome {
-                provider: "aisa-tavily",
+                provider: "aisa-search",
                 query: query.to_string(),
                 results,
                 cost_usd,
@@ -504,10 +517,22 @@ mod tests {
     /// endpoint must answer 503, never attempt an upstream call.
     #[test]
     fn unconfigured_client_is_not_configured() {
-        let c = AisaClient::new(String::new(), "https://api.aisa.one".into(), 0.05, 50);
+        let c = AisaClient::new(
+            String::new(),
+            "https://api.aisa.one".into(),
+            "/search".into(),
+            0.05,
+            50,
+        );
         assert!(!c.is_configured());
         assert_eq!(c.daily_cap(), 50);
-        let c2 = AisaClient::new("k".into(), "https://api.aisa.one".into(), 0.05, 50);
+        let c2 = AisaClient::new(
+            "k".into(),
+            "https://api.aisa.one".into(),
+            "/search".into(),
+            0.05,
+            50,
+        );
         assert!(c2.is_configured());
     }
 
@@ -515,9 +540,21 @@ mod tests {
     /// base URL keeps a single trailing-slash-free form.
     #[test]
     fn client_defaults_are_sane() {
-        let c = AisaClient::new("k".into(), "https://api.aisa.one/".into(), -1.0, 0);
+        let c = AisaClient::new(
+            "k".into(),
+            "https://api.aisa.one/".into(),
+            "/search".into(),
+            -1.0,
+            0,
+        );
         assert_eq!(c.daily_cap(), AISA_DEFAULT_AGENT_DAILY_CAP);
-        let c2 = AisaClient::new("k".into(), "http://127.0.0.1:1/".into(), 0.05, 7);
+        let c2 = AisaClient::new(
+            "k".into(),
+            "http://127.0.0.1:1/".into(),
+            "/search".into(),
+            0.05,
+            7,
+        );
         assert_eq!(c2.daily_cap(), 7);
     }
 

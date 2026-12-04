@@ -7,31 +7,31 @@
 //! webhook front-end (v2).
 //!
 //! Flows:
-//!   search: validate -> Keenable global cap -> Keenable public search ->
+//!   search: validate -> search provider global cap -> public search ->
 //!          on 429/error, retry once with the keyed endpoint (if a key
 //!          is configured) -> map results.
 //!   fetch:  validate URL -> SQLite cache (24h TTL) -> SSRF check ->
-//!          Keenable global cap -> Keenable public fetch -> keyed retry
-//!          on 429/error -> Firecrawl ONLY if the Keenable content is
+//!          search provider global cap -> public fetch -> keyed retry
+//!          on 429/error -> Firecrawl ONLY if the search provider content is
 //!          inadequate (empty, or under 200 chars after trim, or error)
 //!          AND Firecrawl is configured AND the fallback allowlist
 //!          passes (credit usage is recorded in SQLite — accounting
 //!          only, never a block; revised #2). Firecrawl keys ROTATE on
 //!          402/429 so agents never stop while a key remains.
-//!          When Firecrawl is unconfigured, the Keenable result is
+//!          When Firecrawl is unconfigured, the search provider result is
 //!          returned as-is (never an error just because Firecrawl is
 //!          unconfigured).
 
-use crate::auth::{utc_year_month, KeenableEndpoint, UpstreamLimits};
+use crate::auth::{utc_year_month, SearchEndpoint, UpstreamLimits};
 use crate::metrics::{Metrics, ROUTE_FETCH, ROUTE_SEARCH};
 use crate::singleflight::Singleflight;
 use crate::store::{Store, CACHE_TTL_SECS};
 use crate::upstream::{
-    FirecrawlClient, KeenableClient, KeenableSearchBody, UpstreamOutcome, MAX_MARKDOWN_CHARS,
+    FirecrawlClient, ProviderSearchBody, SearchProviderClient, UpstreamOutcome, MAX_MARKDOWN_CHARS,
 };
 use serde::{Deserialize, Serialize};
 
-/// Keenable content below this many chars (after trim) is "inadequate"
+/// Search provider content below this many chars (after trim) is "inadequate"
 /// and triggers the Firecrawl fallback decision.
 const MIN_ADEQUATE_CHARS: usize = 200;
 
@@ -187,7 +187,7 @@ fn upstream_error(outcome_retry: Option<u64>, timeout: bool, message: String) ->
 pub type FetchFlight = Singleflight<Result<FetchOutcome, CoreError>>;
 
 pub struct Deps<'a> {
-    pub keenable: &'a KeenableClient,
+    pub search: &'a SearchProviderClient,
     pub firecrawl: &'a FirecrawlClient,
     pub store: &'a Store,
     pub limits: &'a UpstreamLimits,
@@ -240,7 +240,9 @@ fn valid_date_ymd(y: i64, m: i64, d: i64) -> bool {
 fn valid_published_after(s: &str) -> bool {
     let s = s.trim();
     let bytes = s.as_bytes();
-    if bytes.len() < 10 || !bytes[..4].iter().all(|b| b.is_ascii_digit()) || bytes[4] != b'-'
+    if bytes.len() < 10
+        || !bytes[..4].iter().all(|b| b.is_ascii_digit())
+        || bytes[4] != b'-'
         || !bytes[5..7].iter().all(|b| b.is_ascii_digit())
         || bytes[7] != b'-'
         || !bytes[8..10].iter().all(|b| b.is_ascii_digit())
@@ -376,9 +378,7 @@ fn firecrawl_fallback_allowed(parsed_scheme: &str, host: &str, path: &str) -> bo
     }
     let host = host.to_ascii_lowercase();
     let host = host.strip_prefix("www.").unwrap_or(&host);
-    if matches!(host, "x.com" | "twitter.com" | "linkedin.com")
-        || host.ends_with(".linkedin.com")
-    {
+    if matches!(host, "x.com" | "twitter.com" | "linkedin.com") || host.ends_with(".linkedin.com") {
         return false;
     }
     parsed_scheme == "http" || parsed_scheme == "https"
@@ -390,10 +390,7 @@ fn truncate_chars(s: &str) -> (String, bool) {
     if s.chars().count() <= MAX_MARKDOWN_CHARS {
         return (s.to_string(), false);
     }
-    (
-        s.chars().take(MAX_MARKDOWN_CHARS).collect(),
-        true,
-    )
+    (s.chars().take(MAX_MARKDOWN_CHARS).collect(), true)
 }
 
 // ---------------------------------------------------------------------------
@@ -403,7 +400,9 @@ fn truncate_chars(s: &str) -> (String, bool) {
 pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcome, CoreError> {
     let query = req.query.trim();
     if query.is_empty() {
-        return Err(CoreError::BadInput("query is required (non-empty string)".into()));
+        return Err(CoreError::BadInput(
+            "query is required (non-empty string)".into(),
+        ));
     }
     let limit = match req.limit {
         None => 5,
@@ -425,31 +424,31 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
         }
     }
 
-    let body = KeenableSearchBody {
+    let body = ProviderSearchBody {
         query: query.to_string(),
         site: req.site.as_deref().map(|s| s.trim().to_string()),
         published_after: req.published_after.as_deref().map(|s| s.trim().to_string()),
         max_results: limit,
     };
 
-    // Global Keenable cap BEFORE any upstream call.
-    if let Some(retry) = deps.limits.check_keenable(KeenableEndpoint::Search) {
+    // Global search provider cap BEFORE any upstream call.
+    if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Search) {
         return Err(CoreError::rate_limited(
-            "keenable global rate limit exceeded, try again shortly",
+            "search provider global rate limit exceeded, try again shortly",
             Some(retry),
         ));
     }
 
-    match deps.keenable.search_public(&body).await {
+    match deps.search.search_public(&body).await {
         UpstreamOutcome::Ok(items) => {
-            deps.metrics.record_provider(ROUTE_SEARCH, "keenable-public");
+            deps.metrics.record_provider(ROUTE_SEARCH, "search-public");
             let results = map_search_items(items);
             // Each search result is saved as LIGHT evidence (url, title,
             // snippet, published_at; no full fetch of the page — Fable's
             // auto-fetch ban).
             save_search_evidence(deps, &results);
             Ok(SearchOutcome {
-                provider: "keenable-public".into(),
+                provider: "search-public".into(),
                 results,
             })
         }
@@ -457,23 +456,23 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
             record_upstream_failure(deps.metrics, ROUTE_SEARCH, &public);
             // Public endpoint was rate-limited or failed: retry once with
             // the KEYED endpoint when a key is configured.
-            if !deps.keenable.has_key() {
+            if !deps.search.has_key() {
                 return Err(public_failure(public));
             }
-            if let Some(retry) = deps.limits.check_keenable(KeenableEndpoint::Search) {
+            if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Search) {
                 return Err(CoreError::rate_limited(
-                    "keenable global rate limit exceeded, try again shortly",
+                    "search provider global rate limit exceeded, try again shortly",
                     Some(retry),
                 ));
             }
-            match deps.keenable.search_keyed(&body).await {
+            match deps.search.search_keyed(&body).await {
                 UpstreamOutcome::Ok(items) => {
-                    deps.metrics.record_provider(ROUTE_SEARCH, "keenable-keyed");
+                    deps.metrics.record_provider(ROUTE_SEARCH, "search-keyed");
                     let results = map_search_items(items);
                     // Light evidence for keyed results too (no auto-fetch).
                     save_search_evidence(deps, &results);
                     Ok(SearchOutcome {
-                        provider: "keenable-keyed".into(),
+                        provider: "search-keyed".into(),
                         results,
                     })
                 }
@@ -486,7 +485,7 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
     }
 }
 
-fn map_search_items(items: Vec<crate::upstream::KeenableSearchItem>) -> Vec<SearchResult> {
+fn map_search_items(items: Vec<crate::upstream::ProviderSearchItem>) -> Vec<SearchResult> {
     items
         .into_iter()
         .map(|i| SearchResult {
@@ -499,20 +498,20 @@ fn map_search_items(items: Vec<crate::upstream::KeenableSearchItem>) -> Vec<Sear
 }
 
 /// Failure when only the public endpoint was tried (no key configured).
-fn public_failure(public: UpstreamOutcome<Vec<crate::upstream::KeenableSearchItem>>) -> CoreError {
+fn public_failure(public: UpstreamOutcome<Vec<crate::upstream::ProviderSearchItem>>) -> CoreError {
     match public {
         UpstreamOutcome::RateLimited { retry_after_s } => CoreError::rate_limited(
-            "keenable public endpoint rate limited and no keyed retry available",
+            "search provider public endpoint rate limited and no keyed retry available",
             retry_after_s,
         ),
-        UpstreamOutcome::Timeout => CoreError::timeout("keenable search timed out"),
-        UpstreamOutcome::QuotaExhausted => {
-            CoreError::upstream("keenable search quota exhausted")
-        }
+        UpstreamOutcome::Timeout => CoreError::timeout("search provider timed out"),
+        UpstreamOutcome::QuotaExhausted => CoreError::upstream("search provider quota exhausted"),
         UpstreamOutcome::Status { status } => {
-            CoreError::upstream(format!("keenable search returned status {}", status))
+            CoreError::upstream(format!("search provider returned status {}", status))
         }
-        UpstreamOutcome::Transport(e) => CoreError::upstream(format!("keenable search failed: {}", e)),
+        UpstreamOutcome::Transport(e) => {
+            CoreError::upstream(format!("search provider failed: {}", e))
+        }
         UpstreamOutcome::Ok(_) => unreachable!("called only on failure"),
     }
 }
@@ -520,26 +519,26 @@ fn public_failure(public: UpstreamOutcome<Vec<crate::upstream::KeenableSearchIte
 /// Both endpoints failed: surface the more informative failure, honoring
 /// any Retry-After.
 fn public_or_keyed_failure(
-    public: UpstreamOutcome<Vec<crate::upstream::KeenableSearchItem>>,
-    keyed: UpstreamOutcome<Vec<crate::upstream::KeenableSearchItem>>,
+    public: UpstreamOutcome<Vec<crate::upstream::ProviderSearchItem>>,
+    keyed: UpstreamOutcome<Vec<crate::upstream::ProviderSearchItem>>,
 ) -> CoreError {
     let retry = match (&public, &keyed) {
         (UpstreamOutcome::RateLimited { retry_after_s: a }, _)
         | (_, UpstreamOutcome::RateLimited { retry_after_s: a }) => *a,
         _ => None,
     };
-    let timeout = matches!(public, UpstreamOutcome::Timeout)
-        || matches!(keyed, UpstreamOutcome::Timeout);
+    let timeout =
+        matches!(public, UpstreamOutcome::Timeout) || matches!(keyed, UpstreamOutcome::Timeout);
     let message = match keyed {
         UpstreamOutcome::RateLimited { .. } => {
-            "keenable rate limited on both public and keyed endpoints".to_string()
+            "search provider rate limited on both public and keyed endpoints".to_string()
         }
-        UpstreamOutcome::QuotaExhausted => "keenable keyed quota exhausted".to_string(),
-        UpstreamOutcome::Timeout => "keenable search timed out".to_string(),
+        UpstreamOutcome::QuotaExhausted => "search provider keyed quota exhausted".to_string(),
+        UpstreamOutcome::Timeout => "search provider timed out".to_string(),
         UpstreamOutcome::Status { status } => {
-            format!("keenable search returned status {}", status)
+            format!("search provider returned status {}", status)
         }
-        UpstreamOutcome::Transport(e) => format!("keenable search failed: {}", e),
+        UpstreamOutcome::Transport(e) => format!("search provider failed: {}", e),
         UpstreamOutcome::Ok(_) => unreachable!("called only on keyed failure"),
     };
     upstream_error(retry, timeout, message)
@@ -549,7 +548,7 @@ fn public_or_keyed_failure(
 // fetch
 // ---------------------------------------------------------------------------
 
-/// A usable page pulled from Keenable.
+/// A usable page pulled from the search provider.
 struct Page {
     provider: String,
     /// Final URL after redirects, when the item reported one.
@@ -559,7 +558,7 @@ struct Page {
     truncated: bool,
 }
 
-/// What went wrong on the Keenable leg (used to build the final error
+/// What went wrong on the search provider leg (used to build the final error
 /// when no page data and no fallback are available).
 struct Failure {
     rate_limited: Option<u64>,
@@ -572,27 +571,27 @@ fn fetch_failure<T>(outcome: UpstreamOutcome<T>, what: &str) -> Failure {
         UpstreamOutcome::RateLimited { retry_after_s } => Failure {
             rate_limited: retry_after_s,
             timeout: false,
-            message: format!("keenable {} rate limited", what),
+            message: format!("search provider {} rate limited", what),
         },
         UpstreamOutcome::Timeout => Failure {
             rate_limited: None,
             timeout: true,
-            message: format!("keenable {} timed out", what),
+            message: format!("search provider {} timed out", what),
         },
         UpstreamOutcome::QuotaExhausted => Failure {
             rate_limited: None,
             timeout: false,
-            message: format!("keenable {} quota exhausted", what),
+            message: format!("search provider {} quota exhausted", what),
         },
         UpstreamOutcome::Status { status } => Failure {
             rate_limited: None,
             timeout: false,
-            message: format!("keenable {} returned status {}", what, status),
+            message: format!("search provider {} returned status {}", what, status),
         },
         UpstreamOutcome::Transport(e) => Failure {
             rate_limited: None,
             timeout: false,
-            message: format!("keenable {} failed: {}", what, e),
+            message: format!("search provider {} failed: {}", what, e),
         },
         UpstreamOutcome::Ok(_) => unreachable!("called only on failure"),
     }
@@ -606,12 +605,9 @@ fn failure_to_core_error(f: Failure) -> CoreError {
     }
 }
 
-/// Extract the first usable page from a Keenable fetch response.
+/// Extract the first usable page from a search provider fetch response.
 /// A result item carrying an "error" object counts as no page data.
-fn keenable_page(
-    items: Vec<crate::upstream::KeenableFetchItem>,
-    provider: &str,
-) -> Option<Page> {
+fn provider_page(items: Vec<crate::upstream::ProviderFetchItem>, provider: &str) -> Option<Page> {
     let item = items.into_iter().find(|i| i.error.is_none())?;
     Some(Page {
         provider: provider.to_string(),
@@ -655,10 +651,10 @@ fn page_as_outcome(page: Page, url: String) -> FetchOutcome {
     }
 }
 
-/// Cache a returned Keenable page (used when the result is final: adequate
+/// Cache a returned search provider page (used when the result is final: adequate
 /// content, or content returned as-is because the Firecrawl fallback is
 /// unavailable/disallowed). Caching the as-is result keeps repeated
-/// requests for the same URL from burning Keenable quota.
+/// requests for the same URL from burning search provider quota.
 fn cache_page(deps: &Deps<'_>, hash: &str, outcome: &FetchOutcome) {
     deps.store.cache_put(
         hash,
@@ -759,7 +755,7 @@ pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, 
     result
 }
 
-/// The uncached fetch pipeline: SSRF check, Keenable (public, keyed on
+/// The uncached fetch pipeline: SSRF check, search provider (public, keyed on
 /// keyless 429), Firecrawl fallback. Runs at most once per URL at a
 /// time — callers arrive through the singleflight in `fetch`.
 async fn fetch_uncached(
@@ -771,22 +767,22 @@ async fn fetch_uncached(
     // 2. SSRF protection before any upstream call.
     ssrf_check(&parsed).await?;
 
-    // 3. Keenable global cap.
-    if let Some(retry) = deps.limits.check_keenable(KeenableEndpoint::Fetch) {
+    // 3. Search provider global cap.
+    if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
         return Err(CoreError::rate_limited(
-            "keenable global rate limit exceeded, try again shortly",
+            "search provider global rate limit exceeded, try again shortly",
             Some(retry),
         ));
     }
 
-    // 4. Keenable public fetch; keyed retry on 429/error.
+    // 4. Search provider public fetch; keyed retry on 429/error.
     let public = deps
-        .keenable
+        .search
         .fetch_public(&url, MAX_MARKDOWN_CHARS as u32)
         .await;
     record_upstream_failure(deps.metrics, ROUTE_FETCH, &public);
     let (mut page, failure): (Option<Page>, Option<Failure>) = match public {
-        UpstreamOutcome::Ok(items) => match keenable_page(items, "keenable-public") {
+        UpstreamOutcome::Ok(items) => match provider_page(items, "search-public") {
             Some(p) => (Some(p), None),
             // 200 with only per-URL error items (e.g. a dead page):
             // no usable page data.
@@ -795,26 +791,26 @@ async fn fetch_uncached(
                 Some(Failure {
                     rate_limited: None,
                     timeout: false,
-                    message: "keenable fetch returned no usable page".to_string(),
+                    message: "search provider fetch returned no usable page".to_string(),
                 }),
             ),
         },
         other => (None, Some(fetch_failure(other, "fetch"))),
     };
-    if page.is_none() && deps.keenable.has_key() {
-        if let Some(retry) = deps.limits.check_keenable(KeenableEndpoint::Fetch) {
+    if page.is_none() && deps.search.has_key() {
+        if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
             return Err(CoreError::rate_limited(
-                "keenable global rate limit exceeded, try again shortly",
+                "search provider global rate limit exceeded, try again shortly",
                 Some(retry),
             ));
         }
         let keyed = deps
-            .keenable
+            .search
             .fetch_keyed(&url, MAX_MARKDOWN_CHARS as u32)
             .await;
         record_upstream_failure(deps.metrics, ROUTE_FETCH, &keyed);
         match keyed {
-            UpstreamOutcome::Ok(items) => page = keenable_page(items, "keenable-keyed"),
+            UpstreamOutcome::Ok(items) => page = provider_page(items, "search-keyed"),
             // Keep the original public failure for error reporting; the
             // public endpoint is the primary path.
             other => {
@@ -823,7 +819,7 @@ async fn fetch_uncached(
         }
     }
 
-    // 5. Is the Keenable content adequate?
+    // 5. Is the search provider content adequate?
     let adequate = page
         .as_ref()
         .map(|p| p.content.trim().chars().count() >= MIN_ADEQUATE_CHARS)
@@ -868,9 +864,10 @@ async fn fetch_uncached(
             "unconfigured"
         };
         deps.metrics.record_fallback_skipped(ROUTE_FETCH, reason);
-        // Return the Keenable result as-is (never error just because
-        // Firecrawl is unconfigured; disallowed URLs keep Keenable's
-        // result too). If Keenable produced nothing at all, surface its
+        // Return the search provider result as-is (never error just because
+        // Firecrawl is unconfigured; disallowed URLs keep the search
+        // provider result too). If the search provider produced nothing at
+        // all, surface its
         // failure.
         return match page {
             Some(page) => {
@@ -879,7 +876,9 @@ async fn fetch_uncached(
                 cache_page(deps, &hash, &outcome);
                 Ok(outcome)
             }
-            None => Err(failure_to_core_error(failure.expect("no page implies a failure"))),
+            None => Err(failure_to_core_error(
+                failure.expect("no page implies a failure"),
+            )),
         };
     }
 
@@ -888,7 +887,10 @@ async fn fetch_uncached(
     //    metrics endpoint reports usage against them.
     let cycle = utc_year_month();
     if let Err(e) = deps.store.record_firecrawl_credit(deps.agent, &cycle) {
-        return Err(CoreError::upstream(format!("credit accounting failed: {}", e)));
+        return Err(CoreError::upstream(format!(
+            "credit accounting failed: {}",
+            e
+        )));
     }
     if let Some(retry) = deps.limits.check_firecrawl_min() {
         return Err(CoreError::rate_limited(
@@ -899,13 +901,14 @@ async fn fetch_uncached(
 
     // 8. Call Firecrawl (max 2 parallel).
     let _slot = deps.limits.acquire_firecrawl_slot().await;
-    // Reason the fallback fired: thin Keenable content vs no page at all.
+    // Reason the fallback fired: thin search provider content vs no page at all.
     let fallback_reason = if page.is_some() {
-        "keenable_inadequate"
+        "search_inadequate"
     } else {
-        "keenable_failed"
+        "search_failed"
     };
-    deps.metrics.record_fallback_fired(ROUTE_FETCH, fallback_reason);
+    deps.metrics
+        .record_fallback_fired(ROUTE_FETCH, fallback_reason);
     match deps.firecrawl.scrape(&url).await {
         UpstreamOutcome::Ok(scraped) => {
             let (markdown, local_truncated) = truncate_chars(&scraped.markdown);
@@ -950,7 +953,7 @@ async fn fetch_uncached(
             ))
         }
         fc => {
-            // Firecrawl failed; degrade gracefully to whatever Keenable
+            // Firecrawl failed; degrade gracefully to whatever the search provider
             // produced (as-is, cached), or surface the combined failure.
             match page {
                 Some(page) => {
@@ -965,7 +968,7 @@ async fn fetch_uncached(
                     Err(upstream_error(
                         None,
                         timeout,
-                        "keenable fetch failed and firecrawl fallback failed".to_string(),
+                        "search provider fetch failed and firecrawl fallback failed".to_string(),
                     ))
                 }
             }
@@ -995,19 +998,19 @@ const MAX_DIFF_CHARS: usize = 4_000;
 /// check bounded even on pathological captures.
 const MAX_DIFF_LCS_CELLS: usize = 4_000_000;
 
-/// Map an internal provider label (keenable-public, keenable-keyed,
+/// Map an internal provider label (search-public, search-keyed,
 /// cache, firecrawl) onto the evidence source vocabulary
-/// (keenable / firecrawl / manual).
+/// (search / firecrawl / manual).
 fn evidence_source_from_provider(provider: &str) -> &str {
-    if provider.starts_with("keenable") {
-        "keenable"
+    if provider.starts_with("search") {
+        "search"
     } else if provider.starts_with("firecrawl") {
         "firecrawl"
     } else if provider == "manual" {
         "manual"
     } else {
         // "cache" and anything else came through the fetch pipeline.
-        "keenable"
+        "search"
     }
 }
 
@@ -1022,6 +1025,9 @@ fn evidence_source_from_provider(provider: &str) -> &str {
 /// is the cached entry's ORIGINAL fetch time; the row keeps its
 /// original fetched_at (never advanced by a hit), and served_at records
 /// that the response was served now.
+// The wide signature is intentional: mirrors the evidence_put column
+// list one parameter per field.
+#[allow(clippy::too_many_arguments)]
 fn save_fetch_evidence(
     deps: &Deps<'_>,
     url: &str,
@@ -1037,28 +1043,10 @@ fn save_fetch_evidence(
     }
     let result = match origin_fetched_at {
         None => deps.store.evidence_put(
-            deps.agent,
-            markdown,
-            url,
-            final_url,
-            title,
-            None,
-            None,
-            source,
-            markdown,
-            truncated,
+            deps.agent, markdown, url, final_url, title, None, None, source, markdown, truncated,
         ),
         Some(origin) => deps.store.evidence_put_preserving_fetch_time(
-            deps.agent,
-            markdown,
-            url,
-            final_url,
-            title,
-            None,
-            None,
-            source,
-            markdown,
-            truncated,
+            deps.agent, markdown, url, final_url, title, None, None, source, markdown, truncated,
             origin,
         ),
     };
@@ -1090,7 +1078,7 @@ fn save_search_evidence(deps: &Deps<'_>, results: &[SearchResult]) {
             Some(&r.title),
             Some(&r.snippet),
             r.published_at.as_deref(),
-            "keenable",
+            "search",
             "",
             None, // light rows carry no capture (nothing was fetched)
         ) {
@@ -1253,11 +1241,11 @@ pub fn evidence_save_manual(
     }
     let source = match req.source.as_deref().map(str::trim) {
         None | Some("") | Some("manual") => "manual",
-        Some("keenable") => "keenable",
+        Some("search") => "search",
         Some("firecrawl") => "firecrawl",
         Some(other) => {
             return Err(CoreError::BadInput(format!(
-                "source must be keenable, firecrawl, or manual (got {})",
+                "source must be search, firecrawl, or manual (got {})",
                 other
             )))
         }
@@ -1329,7 +1317,9 @@ pub fn evidence_list(
     let limit = evidence_limit(limit)?;
     if let Some(since) = since {
         if since < 0 {
-            return Err(CoreError::BadInput("since must be a unix timestamp (seconds)".into()));
+            return Err(CoreError::BadInput(
+                "since must be a unix timestamp (seconds)".into(),
+            ));
         }
     }
     let (evidence, total) = deps
@@ -1420,13 +1410,13 @@ pub fn evidence_delete(deps: &Deps<'_>, id: &str) -> Result<(), CoreError> {
         crate::store::EvidenceDeleteOutcome::NotFound => {
             Err(CoreError::NotFound(format!("evidence {} not found", id)))
         }
-        crate::store::EvidenceDeleteOutcome::ReferencedByFindings(n) => Err(CoreError::Conflict(
-            format!(
+        crate::store::EvidenceDeleteOutcome::ReferencedByFindings(n) => {
+            Err(CoreError::Conflict(format!(
                 "evidence {} is still referenced by {} finding(s); \
                  verify or remove the reference(s) first",
                 id, n
-            ),
-        )),
+            )))
+        }
     }
 }
 
@@ -1664,10 +1654,7 @@ fn redact_ipv4_addresses(text: &str) -> (String, usize) {
 /// are kept.
 fn looks_like_date(digits: usize, chars: &[char], start: usize, end: usize) -> bool {
     let run: String = chars[start..end].iter().collect();
-    let parts: Vec<&str> = run
-        .trim_start_matches('+')
-        .split(['-', '/', '.'])
-        .collect();
+    let parts: Vec<&str> = run.trim_start_matches('+').split(['-', '/', '.']).collect();
     if digits != 8 || parts.len() != 3 {
         return false;
     }
@@ -1896,11 +1883,11 @@ pub fn evidence_intake_review(
     }
     let source = match req.source.as_deref().map(str::trim) {
         None | Some("") | Some("manual") => "manual",
-        Some("keenable") => "keenable",
+        Some("search") => "search",
         Some("firecrawl") => "firecrawl",
         Some(other) => {
             return Err(CoreError::BadInput(format!(
-                "source must be keenable, firecrawl, or manual (got {})",
+                "source must be search, firecrawl, or manual (got {})",
                 other
             )))
         }
@@ -2015,11 +2002,7 @@ pub fn evidence_intake_review(
     // computed over the REDACTED content, so the raw version never
     // reaches the database or the FTS index.
     let hashed_input = if markdown.is_empty() {
-        light_content_input(
-            &url,
-            title.as_deref().unwrap_or(""),
-            &snippet,
-        )
+        light_content_input(&url, title.as_deref().unwrap_or(""), &snippet)
     } else {
         markdown.clone()
     };
@@ -2031,7 +2014,11 @@ pub fn evidence_intake_review(
             &url,
             None,
             title.as_deref(),
-            if snippet.is_empty() { None } else { Some(snippet.as_str()) },
+            if snippet.is_empty() {
+                None
+            } else {
+                Some(snippet.as_str())
+            },
             None,
             source,
             &markdown,
@@ -2112,7 +2099,9 @@ pub struct AuditEventsOutcome {
 fn retention_program(raw: &str) -> Result<String, CoreError> {
     let program = raw.trim();
     if program.is_empty() {
-        return Err(CoreError::BadInput("program is required (non-empty)".into()));
+        return Err(CoreError::BadInput(
+            "program is required (non-empty)".into(),
+        ));
     }
     if program.chars().count() > RETENTION_MAX_PROGRAM_CHARS {
         return Err(CoreError::BadInput(format!(
@@ -2224,7 +2213,9 @@ pub fn audit_events(
     let limit = evidence_limit(limit)?;
     if let Some(since) = since {
         if since < 0 {
-            return Err(CoreError::BadInput("since must be a unix timestamp (seconds)".into()));
+            return Err(CoreError::BadInput(
+                "since must be a unix timestamp (seconds)".into(),
+            ));
         }
     }
     let evidence_id = evidence_id.map(str::trim).filter(|s| !s.is_empty());
@@ -2374,9 +2365,7 @@ fn line_diff<'a>(old: &'a [&'a str], new: &'a [&'a str]) -> Vec<DiffOp<'a>> {
         if i > 0 && j > 0 && a[i - 1] == b[j - 1] {
             i -= 1;
             j -= 1;
-        } else if j > 0
-            && (i == 0 || lcs[i * (m + 1) + j - 1] >= lcs[(i - 1) * (m + 1) + j])
-        {
+        } else if j > 0 && (i == 0 || lcs[i * (m + 1) + j - 1] >= lcs[(i - 1) * (m + 1) + j]) {
             ops.push(DiffOp::Added(b[j - 1]));
             j -= 1;
         } else {
@@ -2486,10 +2475,7 @@ fn monitor_check_record(
 /// last_hash/last_checked_at only move on a SUCCESSFUL fetch. The
 /// response also carries the two capture ids (old/new) and a capped
 /// line diff between them (P2 #5).
-pub async fn monitor_check(
-    deps: &Deps<'_>,
-    id: &str,
-) -> Result<MonitorCheckOutcome, CoreError> {
+pub async fn monitor_check(deps: &Deps<'_>, id: &str) -> Result<MonitorCheckOutcome, CoreError> {
     let monitor = deps
         .store
         .monitor_get(deps.agent, id)
@@ -2512,7 +2498,7 @@ mod tests {
     /// -> no fallback, no keyed overflow) + a temp DB, so the cache and
     /// validation paths below exercise NO network.
     struct TestHarness {
-        keenable: KeenableClient,
+        search: SearchProviderClient,
         firecrawl: FirecrawlClient,
         store: Store,
         limits: UpstreamLimits,
@@ -2526,7 +2512,7 @@ mod tests {
                 std::env::temp_dir().join(format!("rgw-core-{}-{}.db", tag, std::process::id()));
             let _ = std::fs::remove_file(&path);
             TestHarness {
-                keenable: KeenableClient::new(String::new()),
+                search: SearchProviderClient::new(String::new(), String::new(), String::new()),
                 firecrawl: FirecrawlClient::new(Vec::new()),
                 store: Store::open(path.to_str().unwrap()).unwrap(),
                 limits: UpstreamLimits::new(),
@@ -2537,7 +2523,7 @@ mod tests {
 
         fn deps(&self) -> Deps<'_> {
             Deps {
-                keenable: &self.keenable,
+                search: &self.search,
                 firecrawl: &self.firecrawl,
                 store: &self.store,
                 limits: &self.limits,
@@ -2571,8 +2557,15 @@ mod tests {
         let deps = h.deps();
         let url = "https://example.com/cached";
         let hash = Store::url_hash(url);
-        h.store
-            .cache_put(&hash, url, None, Some("title"), "cached-md", "keenable-public", false);
+        h.store.cache_put(
+            &hash,
+            url,
+            None,
+            Some("title"),
+            "cached-md",
+            "search-public",
+            false,
+        );
         let req = FetchRequest {
             url: url.into(),
             max_age_s: None,
@@ -2593,15 +2586,25 @@ mod tests {
         let deps = h.deps();
         let url = "https://no-such-host.invalid/x";
         let hash = Store::url_hash(url);
-        h.store
-            .cache_put(&hash, url, None, None, "stale-anyway", "keenable-public", false);
+        h.store.cache_put(
+            &hash,
+            url,
+            None,
+            None,
+            "stale-anyway",
+            "search-public",
+            false,
+        );
         let req = FetchRequest {
             url: url.into(),
             max_age_s: Some(0),
         };
         match fetch(&deps, &req).await {
             Err(CoreError::BadInput(m)) => assert!(m.contains("resolve"), "{}", m),
-            other => panic!("live fetch should bypass cache, got {:?}", other.map(|o| o.provider)),
+            other => panic!(
+                "live fetch should bypass cache, got {:?}",
+                other.map(|o| o.provider)
+            ),
         }
     }
 
@@ -2613,8 +2616,15 @@ mod tests {
         let h = TestHarness::new("evidence");
         let url = "https://example.com/evidenced";
         let hash = Store::url_hash(url);
-        h.store
-            .cache_put(&hash, url, None, Some("title"), "evidence-md", "keenable-public", false);
+        h.store.cache_put(
+            &hash,
+            url,
+            None,
+            Some("title"),
+            "evidence-md",
+            "search-public",
+            false,
+        );
         let req = FetchRequest {
             url: url.into(),
             max_age_s: None,
@@ -2630,7 +2640,7 @@ mod tests {
         let full = h.store.evidence_get(&items[0].id).unwrap();
         assert_eq!(full.markdown, "evidence-md");
         assert_eq!(full.workspace, "tester");
-        assert_eq!(full.source.as_deref(), Some("keenable"));
+        assert_eq!(full.source.as_deref(), Some("search"));
         assert_eq!(full.title.as_deref(), Some("title"));
         assert_eq!(full.url, url);
 
@@ -2658,20 +2668,35 @@ mod tests {
             Some("https://final.example.com/moved"),
             Some("title"),
             "long-md",
-            "keenable-public",
+            "search-public",
             true,
         );
         let deps = h.deps();
-        let out = fetch(&deps, &FetchRequest { url: url.into(), max_age_s: None })
-            .await
-            .expect("cache hit");
+        let out = fetch(
+            &deps,
+            &FetchRequest {
+                url: url.into(),
+                max_age_s: None,
+            },
+        )
+        .await
+        .expect("cache hit");
         assert!(out.cached);
         assert_eq!(out.truncated, Some(true), "cached truncation flag surfaces");
-        assert_eq!(out.final_url.as_deref(), Some("https://final.example.com/moved"));
-        let ev = h.store.evidence_get(out.evidence_id.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            out.final_url.as_deref(),
+            Some("https://final.example.com/moved")
+        );
+        let ev = h
+            .store
+            .evidence_get(out.evidence_id.as_deref().unwrap())
+            .unwrap();
         assert_eq!(ev.truncated, Some(true), "evidence row carries the flag");
-        assert_eq!(ev.final_url.as_deref(), Some("https://final.example.com/moved"));
-        assert_eq!(ev.source.as_deref(), Some("keenable"), "provider stored");
+        assert_eq!(
+            ev.final_url.as_deref(),
+            Some("https://final.example.com/moved")
+        );
+        assert_eq!(ev.source.as_deref(), Some("search"), "provider stored");
         assert!(!ev.content_hash.is_empty(), "content hash stored");
         assert!(ev.fetched_at > 0, "fetch time stored");
     }
@@ -2689,7 +2714,8 @@ mod tests {
         // old enough that any accidental now-stamping is plainly
         // visible, and truncated NULL = unknown.
         let origin = now_secs() - 5000;
-        h.store.cache_put_legacy_for_test(url, "fetched-at-md", origin);
+        h.store
+            .cache_put_legacy_for_test(url, "fetched-at-md", origin);
         let req = FetchRequest {
             url: url.into(),
             max_age_s: None,
@@ -2735,10 +2761,22 @@ mod tests {
 
         // The evidence row the hit saved dedups to keeps the same
         // guarantees: original fetch time preserved, serve time now.
-        let ev1 = h.store.evidence_get(out1.evidence_id.as_deref().unwrap()).unwrap();
-        assert_eq!(ev1.fetched_at, origin, "evidence keeps the original fetch time");
-        assert!(ev1.served_at.unwrap_or(0) > origin, "evidence served_at is the serve time");
-        let ev2 = h.store.evidence_get(out2.evidence_id.as_deref().unwrap()).unwrap();
+        let ev1 = h
+            .store
+            .evidence_get(out1.evidence_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(
+            ev1.fetched_at, origin,
+            "evidence keeps the original fetch time"
+        );
+        assert!(
+            ev1.served_at.unwrap_or(0) > origin,
+            "evidence served_at is the serve time"
+        );
+        let ev2 = h
+            .store
+            .evidence_get(out2.evidence_id.as_deref().unwrap())
+            .unwrap();
         assert_eq!(ev2.id, ev1.id, "dedup: same content, same row");
         assert_eq!(
             ev2.fetched_at, origin,
@@ -2781,7 +2819,7 @@ mod tests {
         assert_eq!(total, 2);
         let first = h.store.evidence_get(&items[0].id).unwrap();
         assert_eq!(first.markdown, "", "light evidence has no markdown");
-        assert_eq!(first.source.as_deref(), Some("keenable"));
+        assert_eq!(first.source.as_deref(), Some("search"));
         let urls: Vec<&str> = items.iter().map(|i| i.url.as_str()).collect();
         assert!(urls.contains(&"https://example.com/1"));
         assert!(urls.contains(&"https://example.com/2"));
@@ -2899,7 +2937,10 @@ mod tests {
         assert_eq!(patched.snippet.as_deref(), Some("zqxnew snippet"));
         assert_eq!(patched.id, before.id, "id must never change");
         assert_eq!(patched.url, before.url, "url must never change");
-        assert_eq!(patched.markdown, before.markdown, "markdown must never change");
+        assert_eq!(
+            patched.markdown, before.markdown,
+            "markdown must never change"
+        );
         assert_eq!(patched.content_hash, before.content_hash);
 
         // FTS finds the NEW title/snippet, no longer the old ones.
@@ -3000,7 +3041,11 @@ mod tests {
             other => panic!("expected NotFound, got {:?}", other),
         }
         let row = h.store.evidence_get(&id).unwrap();
-        assert_eq!(row.title.as_deref(), Some("Other Title"), "must be untouched");
+        assert_eq!(
+            row.title.as_deref(),
+            Some("Other Title"),
+            "must be untouched"
+        );
     }
 
     /// GET by id is workspace-scoped: the caller's own evidence is
@@ -3119,7 +3164,7 @@ mod tests {
             .finding_put("tester", "advrow1", "pkg-a", "1.2.3")
             .unwrap();
         h.store
-            .finding_verify("tester", &fid, &[out.id.clone()])
+            .finding_verify("tester", &fid, std::slice::from_ref(&out.id))
             .unwrap();
 
         let deps = h.deps();
@@ -3235,7 +3280,10 @@ mod tests {
         }
         // List + delete round-trip in the same workspace.
         let listed = monitor_list(&deps);
-        assert_eq!(listed.len(), crate::store::MONITOR_CAP_PER_WORKSPACE as usize);
+        assert_eq!(
+            listed.len(),
+            crate::store::MONITOR_CAP_PER_WORKSPACE as usize
+        );
         monitor_delete(&deps, &listed[0].id).unwrap();
         let deps = h.deps();
         match monitor_delete(&deps, &listed[0].id) {
@@ -3284,7 +3332,8 @@ mod tests {
         let deps = h.deps();
         let m = add_monitor(&deps, "https://example.com/watch", None);
 
-        let first = monitor_check_record(&deps, &m, &fake_fetch(&deps, &m.url, "alpha\nbeta\ngamma"));
+        let first =
+            monitor_check_record(&deps, &m, &fake_fetch(&deps, &m.url, "alpha\nbeta\ngamma"));
         assert!(first.changed, "first check is always a change");
         let ev1 = first.new_evidence_id.clone().expect("capture saved");
         assert_eq!(first.old_evidence_id, None);
@@ -3292,8 +3341,11 @@ mod tests {
         assert!(first.diff.is_empty(), "nothing to diff against yet");
 
         let m2 = deps.store.monitor_get(deps.agent, &m.id).unwrap();
-        let second =
-            monitor_check_record(&deps, &m2, &fake_fetch(&deps, &m2.url, "alpha\ndelta\ngamma"));
+        let second = monitor_check_record(
+            &deps,
+            &m2,
+            &fake_fetch(&deps, &m2.url, "alpha\ndelta\ngamma"),
+        );
         assert!(second.changed);
         assert_eq!(second.old_hash.as_deref(), Some(first.new_hash.as_str()));
         assert_ne!(second.new_hash, first.new_hash);
@@ -3465,7 +3517,9 @@ mod tests {
         assert!(contains_private_data_marker("Patient: Jean Dupont"));
         assert!(contains_private_data_marker("nama pasien: Budi Santoso"));
         assert!(contains_private_data_marker("MRN: 12-34-56"));
-        assert!(!contains_private_data_marker("the patient recovered quickly"));
+        assert!(!contains_private_data_marker(
+            "the patient recovered quickly"
+        ));
         // Marker with an empty value does not trigger.
         assert!(!contains_private_data_marker("patient:\n(no name)"));
     }
@@ -3566,9 +3620,21 @@ mod tests {
         assert_eq!(out.redactions.phone_numbers, 1);
         assert_eq!(out.redactions.url_parameters, 1);
         let stored = deps.store.evidence_get(&out.id).expect("stored evidence");
-        assert!(stored.markdown.contains("[REDACTED:email]"), "{}", stored.markdown);
-        assert!(stored.markdown.contains("[REDACTED:ip]"), "{}", stored.markdown);
-        assert!(!stored.markdown.contains("example.com"), "{}", stored.markdown);
+        assert!(
+            stored.markdown.contains("[REDACTED:email]"),
+            "{}",
+            stored.markdown
+        );
+        assert!(
+            stored.markdown.contains("[REDACTED:ip]"),
+            "{}",
+            stored.markdown
+        );
+        assert!(
+            !stored.markdown.contains("example.com"),
+            "{}",
+            stored.markdown
+        );
         assert!(!stored.url.contains("abc123"), "{}", stored.url);
         assert!(stored.url.contains("token=[REDACTED]"), "{}", stored.url);
         let title = stored.title.unwrap_or_default();
@@ -3577,7 +3643,10 @@ mod tests {
         assert!(snippet.contains("[REDACTED:phone]"), "{}", snippet);
         assert!(snippet.contains("[REDACTED:ip]"), "{}", snippet);
         // The raw PII is not in the FTS index either.
-        let (_, hits) = deps.store.evidence_search("tester", "admin@example.com", 10).unwrap();
+        let (_, hits) = deps
+            .store
+            .evidence_search("tester", "admin@example.com", 10)
+            .unwrap();
         assert_eq!(hits, 0, "raw PII must not be indexed");
     }
 
@@ -3602,7 +3671,11 @@ mod tests {
         let stored = deps.store.evidence_get(&out.id).expect("stored evidence");
         let title = stored.title.unwrap_or_default();
         assert!(title.starts_with("[SYNTHETIC ILLUSTRATION]"), "{}", title);
-        assert!(stored.markdown.contains("SYNTHETIC ILLUSTRATION"), "{}", stored.markdown);
+        assert!(
+            stored.markdown.contains("SYNTHETIC ILLUSTRATION"),
+            "{}",
+            stored.markdown
+        );
         // Idempotent: a submission that already carries the label is
         // not labeled twice.
         let req = EvidenceIntakeReviewRequest {
@@ -3759,7 +3832,10 @@ mod tests {
         assert!(title.contains("token=[REDACTED]"), "{}", title);
         let snippet = stored.snippet.unwrap_or_default();
         assert!(snippet.contains("signature=[REDACTED]"), "{}", snippet);
-        let (_, hits) = deps.store.evidence_search("tester", "deadbeef", 10).unwrap();
+        let (_, hits) = deps
+            .store
+            .evidence_search("tester", "deadbeef", 10)
+            .unwrap();
         assert_eq!(hits, 0, "raw signed value must not be indexed");
     }
 
@@ -3788,9 +3864,7 @@ mod tests {
             url: "https://example.com/advisory".into(),
             title: None,
             snippet: None,
-            markdown: Some(
-                "time 0.1.43 is affected by CVE-2020-26235 (RUSTSEC-2020-0032)".into(),
-            ),
+            markdown: Some("time 0.1.43 is affected by CVE-2020-26235 (RUSTSEC-2020-0032)".into()),
             source: None,
             synthetic: None,
             contains_private_data: None,
@@ -3877,7 +3951,8 @@ mod tests {
     fn evidence_list_ignores_foreign_workspace_param() {
         let h = TestHarness::new("ws-param-evidence");
         let deps = h.deps();
-        let own = h.store
+        let own = h
+            .store
             .evidence_put(
                 "tester",
                 "own body",
@@ -3906,13 +3981,19 @@ mod tests {
             )
             .unwrap();
         let out = evidence_list(&deps, Some("other-agent"), None, None).expect("list");
-        assert_eq!(out.workspace, "tester", "the workspace is ALWAYS the caller's");
+        assert_eq!(
+            out.workspace, "tester",
+            "the workspace is ALWAYS the caller's"
+        );
         assert_eq!(
             out.total, 1,
             "foreign rows must not leak through ?workspace="
         );
         assert_eq!(out.evidence.len(), 1);
-        assert_eq!(out.evidence[0].id, own, "only the caller's own row is listed");
+        assert_eq!(
+            out.evidence[0].id, own,
+            "only the caller's own row is listed"
+        );
     }
 
     /// D1: GET retention runs its DESTRUCTIVE sweep on the CALLER's
@@ -3923,7 +4004,8 @@ mod tests {
         let h = TestHarness::new("ws-param-retention");
         let deps = h.deps();
         // A victim workspace with a closed, already-expired case.
-        let ev = h.store
+        let ev = h
+            .store
             .evidence_put(
                 "victim",
                 "victim body",
@@ -3940,7 +4022,9 @@ mod tests {
         h.store
             .evidence_update_meta("victim", &ev, None, None, Some("prog-victim"))
             .unwrap();
-        h.store.retention_policy_put("victim", "prog-victim", 0, 7).unwrap();
+        h.store
+            .retention_policy_put("victim", "prog-victim", 0, 7)
+            .unwrap();
         h.store.retention_close("victim", "prog-victim").unwrap();
         // Ask for the victim's workspace by name.
         let out = retention_list(&deps, Some("victim")).expect("list");
@@ -3950,7 +4034,10 @@ mod tests {
             "no sweep ran on the victim workspace: {:?}",
             out.purged
         );
-        assert!(out.policies.is_empty(), "victim policies must not be listed");
+        assert!(
+            out.policies.is_empty(),
+            "victim policies must not be listed"
+        );
         assert!(
             h.store.evidence_get_scoped("victim", &ev).is_some(),
             "victim evidence must survive"

@@ -5,17 +5,17 @@
 //!   The key value is only ever used as a lookup; the agent NAME is what
 //!   gets logged.
 //! - Accepted credentials (canonical first, compatibility second):
-//!     Authorization: Bearer <per-agent key>
-//!     X-Api-Key: <per-agent key>
+//!   Authorization: Bearer <per-agent key>
+//!   X-Api-Key: <per-agent key>
 //!   Missing or wrong key -> 401 with the error shape. The agent Bearer
 //!   token is NEVER forwarded to any upstream.
 //! - Per agent per route: 10 requests/minute reference rate (fixed 60s
 //!   windows) — METRICS-ONLY (revised #2): requests are always counted
 //!   per agent and "over reference rate" is recorded as a metric, but
 //!   NOTHING is ever rejected.
-//! - Keenable global caps (enforced BEFORE any upstream call): 5 req/sec
-//!   + 800/hour per endpoint, search and fetch counted separately.
-//!   Exceeded -> 429 without calling upstream.
+//! - Search provider global caps (enforced BEFORE any upstream call):
+//!   5 req/sec + 800/hour per endpoint, search and fetch counted
+//!   separately. Exceeded -> 429 without calling upstream.
 //! - Firecrawl: 5 req/min + max 2 parallel scrapes (semaphore). Credits
 //!   (150/agent + 900 total per cycle) are reserved in SQLite (store.rs).
 //! - One log line per request: timestamp, agent NAME (never the key
@@ -37,10 +37,10 @@ use tokio::sync::Semaphore;
 
 /// Per-agent per-route requests per fixed 60s window.
 const AGENT_ROUTE_PER_MIN: u32 = 10;
-/// Keenable global: requests per second, per endpoint.
-const KEENABLE_PER_SEC: u32 = 5;
-/// Keenable global: requests per hour, per endpoint.
-const KEENABLE_PER_HOUR: u32 = 800;
+/// Search provider global: requests per second, per endpoint.
+const SEARCH_GLOBAL_PER_SEC: u32 = 5;
+/// Search provider global: requests per hour, per endpoint.
+const SEARCH_GLOBAL_PER_HOUR: u32 = 800;
 /// Firecrawl global: scrapes per minute.
 const FIRECRAWL_PER_MIN: u32 = 5;
 /// Firecrawl global: max parallel scrapes.
@@ -49,9 +49,9 @@ const FIRECRAWL_PARALLEL: usize = 2;
 /// call bills the owner's AIsa wallet).
 pub const AISA_PER_MIN: u32 = 5;
 
-/// Keenable endpoints tracked separately in the global counters.
+/// Search provider endpoints tracked separately in the global counters.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum KeenableEndpoint {
+pub enum SearchEndpoint {
     Search,
     Fetch,
 }
@@ -80,9 +80,16 @@ pub struct AuthState {
 /// Extract the presented credential from a request:
 /// Authorization: Bearer <key> (canonical), X-Api-Key: <key> (compat).
 fn presented_key(req: &Request) -> Option<String> {
-    if let Some(v) = req.headers().get("authorization").and_then(|v| v.to_str().ok()) {
+    if let Some(v) = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+    {
         let v = v.trim();
-        if let Some(token) = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")) {
+        if let Some(token) = v
+            .strip_prefix("Bearer ")
+            .or_else(|| v.strip_prefix("bearer "))
+        {
             let token = token.trim();
             if !token.is_empty() {
                 return Some(token.to_string());
@@ -98,7 +105,10 @@ fn presented_key(req: &Request) -> Option<String> {
 }
 
 impl AuthState {
-    pub fn load(keys_file: &str, metrics: Arc<crate::metrics::Metrics>) -> Result<AuthState, String> {
+    pub fn load(
+        keys_file: &str,
+        metrics: Arc<crate::metrics::Metrics>,
+    ) -> Result<AuthState, String> {
         let content = std::fs::read_to_string(keys_file)
             .map_err(|e| format!("cannot read keys file {}: {}", keys_file, e))?;
         let mut keys = HashMap::new();
@@ -153,13 +163,13 @@ impl AuthState {
 }
 
 // ---------------------------------------------------------------------------
-// Upstream limits (Keenable global caps, Firecrawl rate + parallelism)
+// Upstream limits (search provider global caps, Firecrawl rate + parallelism)
 // ---------------------------------------------------------------------------
 
 pub struct UpstreamLimits {
-    /// Keenable global counters behind one lock so the sec + hour checks
+    /// Search provider global counters behind one lock so the sec + hour checks
     /// and increments are atomic together.
-    keenable: Mutex<KeenableCounters>,
+    search: Mutex<SearchCounters>,
     /// window = now/60 -> scrapes this minute.
     firecrawl_min: Mutex<HashMap<u64, u32>>,
     /// Max 2 parallel scrapes.
@@ -169,45 +179,45 @@ pub struct UpstreamLimits {
 }
 
 #[derive(Default)]
-struct KeenableCounters {
+struct SearchCounters {
     /// (window = now/1, endpoint) -> count this second.
-    sec: HashMap<(u64, KeenableEndpoint), u32>,
+    sec: HashMap<(u64, SearchEndpoint), u32>,
     /// (window = now/3600, endpoint) -> count this hour.
-    hour: HashMap<(u64, KeenableEndpoint), u32>,
+    hour: HashMap<(u64, SearchEndpoint), u32>,
 }
 
 impl UpstreamLimits {
     pub fn new() -> Self {
         UpstreamLimits {
-            keenable: Mutex::new(KeenableCounters::default()),
+            search: Mutex::new(SearchCounters::default()),
             firecrawl_min: Mutex::new(HashMap::new()),
             firecrawl_parallel: Arc::new(Semaphore::new(FIRECRAWL_PARALLEL)),
             aisa_min: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Check-and-increment the Keenable global caps (5/sec + 800/hour per
+    /// Check-and-increment the search provider global caps (5/sec + 800/hour per
     /// endpoint) BEFORE any upstream call. Returns Some(retry_after_s)
     /// when the limit is hit; the caller returns 429 without calling
-    /// Keenable.
-    pub fn check_keenable(&self, endpoint: KeenableEndpoint) -> Option<u64> {
+    /// the search provider.
+    pub fn check_search_global(&self, endpoint: SearchEndpoint) -> Option<u64> {
         let now = now_secs();
         let sec_window = now;
         let hour_window = now / 3600;
         let sec_retry = sec_window + 1 - now;
         let hour_retry = (hour_window + 1) * 3600 - now;
 
-        let Ok(mut c) = self.keenable.lock() else {
+        let Ok(mut c) = self.search.lock() else {
             return Some(sec_retry); // fail closed
         };
         c.sec.retain(|(w, _), _| *w == sec_window);
         c.hour.retain(|(w, _), _| *w == hour_window);
         let sec_count = *c.sec.entry((sec_window, endpoint)).or_insert(0);
-        if sec_count >= KEENABLE_PER_SEC {
+        if sec_count >= SEARCH_GLOBAL_PER_SEC {
             return Some(sec_retry);
         }
         let hour_count = *c.hour.entry((hour_window, endpoint)).or_insert(0);
-        if hour_count >= KEENABLE_PER_HOUR {
+        if hour_count >= SEARCH_GLOBAL_PER_HOUR {
             return Some(hour_retry);
         }
         *c.sec.entry((sec_window, endpoint)).or_insert(0) += 1;
@@ -292,7 +302,7 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
             axum::routing::post(crate::handle_fetch),
         )
         // AIsa search provider (review/complaint discovery via AIsa's
-        // Tavily passthrough) — same auth middleware + request_id /
+        // search passthrough) — same auth middleware + request_id /
         // error shape; per-agent daily cap + global caps enforced in
         // aisa.rs (owner's key rule: caps on, lookups only).
         .route(
@@ -307,8 +317,7 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
         // same request_id / error shape as the rest of /v1/research/*.
         .route(
             "/v1/research/evidence",
-            axum::routing::get(crate::handle_evidence_list)
-                .post(crate::handle_evidence_create),
+            axum::routing::get(crate::handle_evidence_list).post(crate::handle_evidence_create),
         )
         .route(
             "/v1/research/evidence/search",
@@ -345,8 +354,7 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
         )
         .route(
             "/v1/research/monitor",
-            axum::routing::get(crate::handle_monitor_list)
-                .post(crate::handle_monitor_create),
+            axum::routing::get(crate::handle_monitor_list).post(crate::handle_monitor_create),
         )
         .route(
             "/v1/research/monitor/{id}",
@@ -364,8 +372,7 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
         )
         .route(
             "/v1/research/scope/{id}",
-            axum::routing::get(crate::handle_scope_get)
-                .delete(crate::handle_scope_delete),
+            axum::routing::get(crate::handle_scope_get).delete(crate::handle_scope_delete),
         )
         // Policy versions + authorization reviews (P0 policy-versions) —
         // same auth middleware, same request_id / error shape. A
@@ -415,13 +422,11 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
         // pernah boleh diekspor publik (gerbang ekspor memblokir).
         .route(
             "/v1/research/disclosure-cases",
-            axum::routing::get(crate::handle_disclosure_list)
-                .post(crate::handle_disclosure_create),
+            axum::routing::get(crate::handle_disclosure_list).post(crate::handle_disclosure_create),
         )
         .route(
             "/v1/research/disclosure-cases/{id}",
-            axum::routing::get(crate::handle_disclosure_get)
-                .patch(crate::handle_disclosure_patch),
+            axum::routing::get(crate::handle_disclosure_get).patch(crate::handle_disclosure_patch),
         )
         .route(
             "/v1/research/disclosure-cases/{id}/export",
@@ -440,10 +445,7 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
             axum::routing::post(crate::handle_triage_draft),
         )
         .method_not_allowed_fallback(crate::method_not_allowed)
-        .route_layer(axum::middleware::from_fn_with_state(
-            state,
-            auth_middleware,
-        ))
+        .route_layer(axum::middleware::from_fn_with_state(state, auth_middleware))
 }
 
 async fn auth_middleware(
@@ -457,11 +459,23 @@ async fn auth_middleware(
 
     let Some(presented) = presented_key(&req) else {
         tracing::info!(agent = "unknown", method = %method, path = %path, status = 401, "request");
-        return error_response(&request_id, StatusCode::UNAUTHORIZED, "unauthorized", "missing or invalid API key", None);
+        return error_response(
+            &request_id,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid API key",
+            None,
+        );
     };
     let Some(agent) = state.authenticate(&presented) else {
         tracing::info!(agent = "unknown", method = %method, path = %path, status = 401, "request");
-        return error_response(&request_id, StatusCode::UNAUTHORIZED, "unauthorized", "missing or invalid API key", None);
+        return error_response(
+            &request_id,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid API key",
+            None,
+        );
     };
     let agent = agent.to_string();
 
@@ -559,20 +573,20 @@ pub fn secs_until_utc_midnight() -> u64 {
 mod tests {
     use super::*;
 
-    /// Keenable global 5/sec cap: the 6th call within the same second is
+    /// Search provider global 5/sec cap: the 6th call within the same second is
     /// rejected with a retry hint, without touching upstream.
     #[test]
-    fn keenable_global_per_second_cap() {
+    fn search_global_per_second_cap() {
         let limits = UpstreamLimits::new();
-        for _ in 0..KEENABLE_PER_SEC {
-            assert!(limits.check_keenable(KeenableEndpoint::Search).is_none());
+        for _ in 0..SEARCH_GLOBAL_PER_SEC {
+            assert!(limits.check_search_global(SearchEndpoint::Search).is_none());
         }
         let retry = limits
-            .check_keenable(KeenableEndpoint::Search)
+            .check_search_global(SearchEndpoint::Search)
             .expect("over the per-second cap");
         assert!(retry >= 1);
         // Fetch is counted separately from search.
-        assert!(limits.check_keenable(KeenableEndpoint::Fetch).is_none());
+        assert!(limits.check_search_global(SearchEndpoint::Fetch).is_none());
     }
 
     /// Per-agent per-route 10/min is a METRICS-ONLY reference rate
@@ -583,7 +597,11 @@ mod tests {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("rgw-keys-test-{}.txt", std::process::id()));
         std::fs::write(&path, "tester=0123456789abcdef\n").unwrap();
-        let state = AuthState::load(path.to_str().unwrap(), Arc::new(crate::metrics::Metrics::new())).unwrap();
+        let state = AuthState::load(
+            path.to_str().unwrap(),
+            Arc::new(crate::metrics::Metrics::new()),
+        )
+        .unwrap();
         let _ = std::fs::remove_file(&path);
         for i in 0..(AGENT_ROUTE_PER_MIN + 5) {
             // The first AGENT_ROUTE_PER_MIN requests are within the

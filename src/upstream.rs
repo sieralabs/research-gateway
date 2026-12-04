@@ -1,17 +1,21 @@
-//! Upstream HTTP clients: Keenable (public + keyed, search + fetch) and
-//! Firecrawl (v2 scrape, FALLBACK ONLY). No handler code here.
+//! Upstream HTTP clients: the search provider (public + keyed, search +
+//! fetch) and Firecrawl (v2 scrape, FALLBACK ONLY). No handler code here.
 //!
-//! Verified endpoint facts (docs.keenable.ai, verified by coordinator):
-//!   Public search:  POST https://api.keenable.ai/v1/search/public
-//!     header X-Keenable-Title: SIERA Research Gateway (no key)
+//! The search provider's API root is NOT hardcoded: the operator sets
+//! SEARCH_API_BASE_URL (no default in this repo) and every endpoint URL
+//! below is derived from it. Verified endpoint facts (checked against the
+//! provider's API docs):
+//!   Public search:  POST {base}/v1/search/public
+//!     attribution header (name via SEARCH_API_TITLE_HEADER, value
+//!     "SIERA Research Gateway"; no key)
 //!     JSON {"query", "site"?, "published_after"?, "max_results"}
 //!     response {"results":[{"title","url","snippet","published_at?",...}]}
-//!   Keyed search:   POST https://api.keenable.ai/v1/search  (X-API-Key)
-//!   Public fetch:   POST https://api.keenable.ai/v1/fetch/public
+//!   Keyed search:   POST {base}/v1/search  (X-API-Key)
+//!   Public fetch:   POST {base}/v1/fetch/public
 //!     JSON {"urls":[url], "content":{"max_chars":N}}
 //!     response {"results":[{"url","title","content","truncated",
 //!                "total_chars", ...}]} (per-URL failure: {"url","error"})
-//!   Keyed fetch:    POST https://api.keenable.ai/v1/fetch   (X-API-Key)
+//!   Keyed fetch:    POST {base}/v1/fetch   (X-API-Key)
 //!   Firecrawl:      POST https://api.firecrawl.dev/v2/scrape
 //!     Authorization: Bearer <one of the ROTATING Firecrawl keys
 //!     (FIRECRAWL_API_KEY, FIRECRAWL_API_KEY_2)>, JSON (see
@@ -33,11 +37,15 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::time::Duration;
 
-pub const KEENABLE_SEARCH_PUBLIC_URL: &str = "https://api.keenable.ai/v1/search/public";
-pub const KEENABLE_SEARCH_KEYED_URL: &str = "https://api.keenable.ai/v1/search";
-pub const KEENABLE_FETCH_PUBLIC_URL: &str = "https://api.keenable.ai/v1/fetch/public";
-pub const KEENABLE_FETCH_KEYED_URL: &str = "https://api.keenable.ai/v1/fetch";
-pub const KEENABLE_TITLE: &str = "SIERA Research Gateway";
+/// Search provider endpoint paths, appended to the configured base URL
+/// (SEARCH_API_BASE_URL).
+pub const SEARCH_PUBLIC_SEARCH_PATH: &str = "/v1/search/public";
+pub const SEARCH_KEYED_SEARCH_PATH: &str = "/v1/search";
+pub const SEARCH_PUBLIC_FETCH_PATH: &str = "/v1/fetch/public";
+pub const SEARCH_KEYED_FETCH_PATH: &str = "/v1/fetch";
+/// Value sent as the attribution header on public endpoints (the header
+/// NAME comes from SEARCH_API_TITLE_HEADER).
+pub const SEARCH_PROVIDER_TITLE: &str = "SIERA Research Gateway";
 pub const FIRECRAWL_SCRAPE_URL: &str = "https://api.firecrawl.dev/v2/scrape";
 
 /// Firecrawl-side scrape timeout in ms (API range 1,000–300,000).
@@ -101,7 +109,7 @@ fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
 }
 
 /// Send one JSON POST and map HTTP/transport reality to an outcome.
-/// Shared by the Keenable, Firecrawl and Meta LLM clients; the request
+/// Shared by the search provider, Firecrawl and Meta LLM clients; the request
 /// body (which can contain prompt content) is never logged.
 pub(crate) async fn send_json<T: DeserializeOwned>(
     http: &reqwest::Client,
@@ -133,11 +141,11 @@ pub(crate) async fn send_json<T: DeserializeOwned>(
 }
 
 // ---------------------------------------------------------------------------
-// Keenable wire types
+// Search provider wire types
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
-pub struct KeenableSearchBody {
+pub struct ProviderSearchBody {
     pub query: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
@@ -147,24 +155,24 @@ pub struct KeenableSearchBody {
 }
 
 #[derive(Debug, Serialize)]
-struct KeenableFetchBody {
+struct ProviderFetchBody {
     urls: Vec<String>,
-    content: KeenableFetchContent,
+    content: ProviderFetchContent,
 }
 
 #[derive(Debug, Serialize)]
-struct KeenableFetchContent {
+struct ProviderFetchContent {
     max_chars: u32,
 }
 
 #[derive(Debug, Deserialize)]
-struct KeenableSearchResponse {
+struct ProviderSearchResponse {
     #[serde(default)]
-    results: Vec<KeenableSearchItem>,
+    results: Vec<ProviderSearchItem>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct KeenableSearchItem {
+pub struct ProviderSearchItem {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -176,15 +184,15 @@ pub struct KeenableSearchItem {
 }
 
 #[derive(Debug, Deserialize)]
-struct KeenableFetchResponse {
+struct ProviderFetchResponse {
     #[serde(default)]
-    results: Vec<KeenableFetchItem>,
+    results: Vec<ProviderFetchItem>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct KeenableFetchItem {
+pub struct ProviderFetchItem {
     /// The URL this item's content was actually fetched from (final URL
-    /// after redirects, when Keenable reports one).
+    /// after redirects, when the search provider reports one).
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -200,22 +208,32 @@ pub struct KeenableFetchItem {
 }
 
 // ---------------------------------------------------------------------------
-// Keenable client
+// Search provider client
 // ---------------------------------------------------------------------------
 
-pub struct KeenableClient {
+pub struct SearchProviderClient {
     http: reqwest::Client,
+    /// API root of the search provider (SEARCH_API_BASE_URL; operator
+    /// set, no default in this repo). All endpoint URLs are derived
+    /// from it. Not a secret.
+    base_url: String,
+    /// Name of the attribution header the provider expects on its public
+    /// endpoints (SEARCH_API_TITLE_HEADER; operator set). Empty = the
+    /// header is not sent. Not a secret.
+    title_header: String,
     /// Secret; never log. Empty = keyed endpoints unavailable.
     api_key: String,
 }
 
-impl KeenableClient {
-    pub fn new(api_key: String) -> Self {
+impl SearchProviderClient {
+    pub fn new(base_url: String, title_header: String, api_key: String) -> Self {
         Self {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
                 .build()
                 .expect("reqwest client"),
+            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            title_header: title_header.trim().to_string(),
             api_key,
         }
     }
@@ -225,12 +243,24 @@ impl KeenableClient {
         !self.api_key.is_empty()
     }
 
-    fn public_headers() -> reqwest::header::HeaderMap {
+    /// Full endpoint URL: configured base URL + endpoint path.
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
+    }
+
+    fn public_headers(&self) -> reqwest::header::HeaderMap {
         let mut h = reqwest::header::HeaderMap::new();
-        h.insert(
-            "x-keenable-title",
-            reqwest::header::HeaderValue::from_static(KEENABLE_TITLE),
-        );
+        // Header name is operator configured; a malformed name is skipped
+        // rather than panicking. The value is a static title, never a key.
+        if !self.title_header.is_empty() {
+            if let Ok(name) = reqwest::header::HeaderName::from_bytes(self.title_header.as_bytes())
+            {
+                h.insert(
+                    name,
+                    reqwest::header::HeaderValue::from_static(SEARCH_PROVIDER_TITLE),
+                );
+            }
+        }
         h
     }
 
@@ -245,19 +275,29 @@ impl KeenableClient {
 
     pub async fn search_public(
         &self,
-        body: &KeenableSearchBody,
-    ) -> UpstreamOutcome<Vec<KeenableSearchItem>> {
-        let out: UpstreamOutcome<KeenableSearchResponse> =
-            send_json(&self.http, KEENABLE_SEARCH_PUBLIC_URL, Self::public_headers(), body).await;
+        body: &ProviderSearchBody,
+    ) -> UpstreamOutcome<Vec<ProviderSearchItem>> {
+        let out: UpstreamOutcome<ProviderSearchResponse> = send_json(
+            &self.http,
+            &self.url(SEARCH_PUBLIC_SEARCH_PATH),
+            self.public_headers(),
+            body,
+        )
+        .await;
         out.map(|r| r.results)
     }
 
     pub async fn search_keyed(
         &self,
-        body: &KeenableSearchBody,
-    ) -> UpstreamOutcome<Vec<KeenableSearchItem>> {
-        let out: UpstreamOutcome<KeenableSearchResponse> =
-            send_json(&self.http, KEENABLE_SEARCH_KEYED_URL, self.keyed_headers(), body).await;
+        body: &ProviderSearchBody,
+    ) -> UpstreamOutcome<Vec<ProviderSearchItem>> {
+        let out: UpstreamOutcome<ProviderSearchResponse> = send_json(
+            &self.http,
+            &self.url(SEARCH_KEYED_SEARCH_PATH),
+            self.keyed_headers(),
+            body,
+        )
+        .await;
         out.map(|r| r.results)
     }
 
@@ -265,13 +305,18 @@ impl KeenableClient {
         &self,
         url: &str,
         max_chars: u32,
-    ) -> UpstreamOutcome<Vec<KeenableFetchItem>> {
-        let body = KeenableFetchBody {
+    ) -> UpstreamOutcome<Vec<ProviderFetchItem>> {
+        let body = ProviderFetchBody {
             urls: vec![url.to_string()],
-            content: KeenableFetchContent { max_chars },
+            content: ProviderFetchContent { max_chars },
         };
-        let out: UpstreamOutcome<KeenableFetchResponse> =
-            send_json(&self.http, KEENABLE_FETCH_PUBLIC_URL, Self::public_headers(), &body).await;
+        let out: UpstreamOutcome<ProviderFetchResponse> = send_json(
+            &self.http,
+            &self.url(SEARCH_PUBLIC_FETCH_PATH),
+            self.public_headers(),
+            &body,
+        )
+        .await;
         out.map(|r| r.results)
     }
 
@@ -279,13 +324,18 @@ impl KeenableClient {
         &self,
         url: &str,
         max_chars: u32,
-    ) -> UpstreamOutcome<Vec<KeenableFetchItem>> {
-        let body = KeenableFetchBody {
+    ) -> UpstreamOutcome<Vec<ProviderFetchItem>> {
+        let body = ProviderFetchBody {
             urls: vec![url.to_string()],
-            content: KeenableFetchContent { max_chars },
+            content: ProviderFetchContent { max_chars },
         };
-        let out: UpstreamOutcome<KeenableFetchResponse> =
-            send_json(&self.http, KEENABLE_FETCH_KEYED_URL, self.keyed_headers(), &body).await;
+        let out: UpstreamOutcome<ProviderFetchResponse> = send_json(
+            &self.http,
+            &self.url(SEARCH_KEYED_FETCH_PATH),
+            self.keyed_headers(),
+            &body,
+        )
+        .await;
         out.map(|r| r.results)
     }
 }
@@ -359,6 +409,7 @@ struct FirecrawlKeyState {
 ///   - proxy: "auto" — basic first, automatic enhanced-proxy retry on
 ///     anti-bot sites; the docs state enhanced carries NO credit
 ///     surcharge (regular cost billed either way).
+///
 /// None of these add credits on any plan. NO `actions` field: scraping
 /// is strictly read-only.
 #[derive(Debug, Serialize)]
@@ -405,10 +456,7 @@ impl FirecrawlClient {
     /// `keys` may contain empty entries (unconfigured vars); they are
     /// filtered out. Key order = rotation preference.
     pub fn new(keys: Vec<String>) -> Self {
-        let keys: Vec<String> = keys
-            .into_iter()
-            .filter(|k| !k.trim().is_empty())
-            .collect();
+        let keys: Vec<String> = keys.into_iter().filter(|k| !k.trim().is_empty()).collect();
         let n = keys.len();
         Self {
             http: reqwest::Client::builder()
@@ -427,7 +475,7 @@ impl FirecrawlClient {
     }
 
     /// True only when at least one Firecrawl key is configured. The
-    /// fallback path never fires when this is false; the Keenable result
+    /// fallback path never fires when this is false; the search provider result
     /// is returned as-is instead.
     pub fn is_configured(&self) -> bool {
         !self.keys.is_empty()
@@ -446,10 +494,7 @@ impl FirecrawlClient {
     /// Access the rotation state, resetting 402-exhausted flags when the
     /// billing cycle (YYYY-MM) changed since they were set.
     fn with_state<R>(&self, f: impl FnOnce(&mut FirecrawlKeyState) -> R) -> R {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let cycle = crate::auth::utc_year_month();
         if st.cycle != cycle {
             st.cycle = cycle;
@@ -521,10 +566,9 @@ impl FirecrawlClient {
         let out: UpstreamOutcome<FirecrawlScrapeResponse> = self
             .rotate(|idx| {
                 let mut headers = reqwest::header::HeaderMap::new();
-                if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!(
-                    "Bearer {}",
-                    self.keys[idx]
-                )) {
+                if let Ok(v) =
+                    reqwest::header::HeaderValue::from_str(&format!("Bearer {}", self.keys[idx]))
+                {
                     headers.insert("authorization", v);
                 }
                 let body = FirecrawlScrapeBody::new(url);
@@ -641,8 +685,9 @@ mod tests {
     #[tokio::test]
     async fn rotation_all_keys_402_reports_quota_exhausted() {
         let c = FirecrawlClient::new(vec!["k-one".into(), "k-two".into()]);
-        let out: UpstreamOutcome<u32> =
-            c.rotate(|_idx| async move { UpstreamOutcome::QuotaExhausted }).await;
+        let out: UpstreamOutcome<u32> = c
+            .rotate(|_idx| async move { UpstreamOutcome::QuotaExhausted })
+            .await;
         assert!(matches!(out, UpstreamOutcome::QuotaExhausted));
         assert_eq!(c.key_status().1, vec![true, true]);
     }
@@ -656,7 +701,9 @@ mod tests {
         let out: UpstreamOutcome<u32> = c
             .rotate(|idx| async move {
                 if idx == 0 {
-                    UpstreamOutcome::RateLimited { retry_after_s: Some(30) }
+                    UpstreamOutcome::RateLimited {
+                        retry_after_s: Some(30),
+                    }
                 } else {
                     UpstreamOutcome::Ok(1)
                 }
@@ -674,7 +721,12 @@ mod tests {
                 }
             })
             .await;
-        assert!(matches!(out2, UpstreamOutcome::RateLimited { retry_after_s: Some(30) }));
+        assert!(matches!(
+            out2,
+            UpstreamOutcome::RateLimited {
+                retry_after_s: Some(30)
+            }
+        ));
     }
 
     /// Key-independent failures (transport/timeout/status) do NOT rotate:
@@ -704,7 +756,8 @@ mod tests {
         let c = FirecrawlClient::new(vec![String::new(), "  ".into()]);
         assert!(!c.is_configured());
         assert_eq!(c.key_status(), (None, Vec::new()));
-        let out: UpstreamOutcome<u32> = c.rotate(|_idx| async move { UpstreamOutcome::Ok(1) }).await;
+        let out: UpstreamOutcome<u32> =
+            c.rotate(|_idx| async move { UpstreamOutcome::Ok(1) }).await;
         assert!(matches!(out, UpstreamOutcome::QuotaExhausted));
     }
 

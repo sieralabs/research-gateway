@@ -41,7 +41,7 @@ struct RouteCounters {
     fallback_fired: u64,
     /// reason -> count (unconfigured, disallowed_url, ...).
     fallback_skipped: HashMap<String, u64>,
-    /// provider -> count (keenable-public, keenable-keyed, firecrawl,
+    /// provider -> count (search-public, search-keyed, firecrawl,
     /// cache).
     providers: HashMap<String, u64>,
 }
@@ -110,7 +110,9 @@ impl Metrics {
     /// Run `f` against today's counters for `route`. Never panics on
     /// lock failure (silently drops the sample; metrics are best-effort).
     fn with_route(&self, route: &str, f: impl FnOnce(&mut RouteCounters)) {
-        let Ok(mut inner) = self.inner.lock() else { return };
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
         let day = inner
             .days
             .entry(utc_today())
@@ -131,7 +133,9 @@ impl Metrics {
 
     /// Run `f` against today's per-agent counters (best-effort).
     fn with_agent(&self, agent: &str, f: impl FnOnce(&mut AgentCounters)) {
-        let Ok(mut inner) = self.inner.lock() else { return };
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
         let counters = inner
             .agents
             .entry(utc_today())
@@ -193,12 +197,17 @@ impl Metrics {
     }
 
     /// The Firecrawl fallback scrape actually fired; `reason` says why
-    /// (keenable_inadequate | keenable_failed).
+    /// (search_inadequate | search_failed).
     pub fn record_fallback_fired(&self, route: &str, reason: &str) {
         self.with_route(route, |c| c.fallback_fired += 1);
         // Reason detail goes to the structured log; the counter is the
         // useful in-memory aggregate.
-        tracing::info!(route = route, event = "fallback_fired", reason = reason, "metrics");
+        tracing::info!(
+            route = route,
+            event = "fallback_fired",
+            reason = reason,
+            "metrics"
+        );
     }
 
     /// The fallback was considered and NOT fired; `reason` says why
@@ -207,7 +216,12 @@ impl Metrics {
         self.with_route(route, |c| {
             *c.fallback_skipped.entry(reason.to_string()).or_insert(0) += 1;
         });
-        tracing::info!(route = route, event = "fallback_skipped", reason = reason, "metrics");
+        tracing::info!(
+            route = route,
+            event = "fallback_skipped",
+            reason = reason,
+            "metrics"
+        );
     }
 
     /// Which provider produced a successful outcome.
@@ -219,7 +233,9 @@ impl Metrics {
 
     /// Record one latency sample (micros) for `route`.
     pub fn record_latency(&self, route: &str, micros: u64) {
-        let Ok(mut inner) = self.inner.lock() else { return };
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
         let q = inner.latency.entry(route.to_string()).or_default();
         if q.len() == LATENCY_SAMPLES {
             q.pop_front();
@@ -231,7 +247,9 @@ impl Metrics {
     /// counters plus current p50/p95 latency per route. Read by the
     /// GET /v1/research/metrics endpoint.
     pub fn snapshot(&self, days: usize) -> serde_json::Value {
-        let Ok(inner) = self.inner.lock() else { return json!({}) };
+        let Ok(inner) = self.inner.lock() else {
+            return json!({});
+        };
         let mut day_keys: Vec<&String> = inner.days.keys().collect();
         day_keys.sort_unstable();
         let start = day_keys.len().saturating_sub(days);
@@ -323,10 +341,10 @@ mod tests {
         m.record_cache(ROUTE_FETCH, false);
         m.record_upstream_429(ROUTE_FETCH);
         m.record_upstream_402(ROUTE_FETCH);
-        m.record_fallback_fired(ROUTE_FETCH, "keenable_inadequate");
+        m.record_fallback_fired(ROUTE_FETCH, "search_inadequate");
         m.record_fallback_skipped(ROUTE_FETCH, "unconfigured");
         m.record_fallback_skipped(ROUTE_FETCH, "unconfigured");
-        m.record_provider(ROUTE_SEARCH, "keenable-public");
+        m.record_provider(ROUTE_SEARCH, "search-public");
         m.record_agent_request("fable", ROUTE_SEARCH);
         m.record_agent_request("fable", ROUTE_FETCH);
         m.record_agent_request("fable", ROUTE_FETCH);
@@ -339,7 +357,7 @@ mod tests {
         assert_eq!(today["routes"][ROUTE_SEARCH]["requests"], json!(2));
         assert_eq!(today["routes"][ROUTE_SEARCH]["agent_429"], json!(1));
         assert_eq!(
-            today["routes"][ROUTE_SEARCH]["providers"]["keenable-public"],
+            today["routes"][ROUTE_SEARCH]["providers"]["search-public"],
             json!(1)
         );
         assert_eq!(today["routes"][ROUTE_FETCH]["cache_hits"], json!(1));

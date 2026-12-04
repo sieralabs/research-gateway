@@ -43,7 +43,7 @@ Notes:
   process does NOT see the new line until the restart in step 2.
 - Duplicate key values across lines are not allowed (first wins on
   lookup); give every agent its own unique key.
-- To add a provider key (KEENABLE_API_KEY / FIRECRAWL_API_KEY) instead,
+- To add a provider key (SEARCH_API_KEY / FIRECRAWL_API_KEY) instead,
   edit `/root/research-gateway.env` (systemd hands it to the process via
   `LoadCredential=gateway-env:`). Same restart applies. Do not put
   provider keys in the keys file.
@@ -79,13 +79,13 @@ KEY=$(grep -m1 '^<agent-name>=' /root/research-gateway-keys | cut -d= -f2)
 curl -sS -X POST http://127.0.0.1:3100/v1/research/search \
   -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   -d '{"query":"rust programming language","limit":3}'
-# expect: HTTP 200, JSON with "provider":"keenable-public" (or -keyed) + results
+# expect: HTTP 200, JSON with "provider":"search-public" (or -keyed) + results
 
 # 3c. One fetch (uses the 24h cache; second call returns "cached":true):
 curl -sS -X POST http://127.0.0.1:3100/v1/research/fetch \
   -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   -d '{"url":"https://en.wikipedia.org/wiki/Rust_(programming_language)"}'
-# expect: HTTP 200, JSON with "provider":"keenable-*"|"firecrawl"|"cache", "markdown"
+# expect: HTTP 200, JSON with "provider":"search-*"|"firecrawl"|"cache", "markdown"
 
 # 3d. New key specifically (when one was added in step 1): repeat 3b/3c
 # with the NEW agent's name. Expect 200. An old key removed from the file
