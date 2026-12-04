@@ -978,6 +978,49 @@ impl Store {
             markdown,
             truncated,
             None,
+            None,
+            None,
+        )
+    }
+
+    /// Manual-save variant: the requested share level and entity commit in
+    /// the SAME transaction as the row itself. A save that dedups onto an
+    /// existing team-shared row must not publish the replacement title or
+    /// snippet before the row is narrowed to private again — a reader in
+    /// another workspace would briefly see text the owner meant to keep
+    /// private.
+    // The wide signature is intentional: one parameter per evidence
+    // column keeps the SQL mapping explicit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evidence_put_with_intel(
+        &self,
+        workspace: &str,
+        hashed_content: &str,
+        url: &str,
+        final_url: Option<&str>,
+        title: Option<&str>,
+        snippet: Option<&str>,
+        published_at: Option<&str>,
+        source: &str,
+        markdown: &str,
+        truncated: Option<bool>,
+        visibility: Option<&str>,
+        entity: Option<&str>,
+    ) -> Result<String, String> {
+        self.evidence_put_inner(
+            workspace,
+            hashed_content,
+            url,
+            final_url,
+            title,
+            snippet,
+            published_at,
+            source,
+            markdown,
+            truncated,
+            None,
+            visibility,
+            entity,
         )
     }
 
@@ -1018,6 +1061,8 @@ impl Store {
             markdown,
             truncated,
             Some(origin_fetched_at),
+            None,
+            None,
         )
     }
 
@@ -1041,6 +1086,8 @@ impl Store {
         markdown: &str,
         truncated: Option<bool>,
         origin_fetched_at: Option<i64>,
+        visibility: Option<&str>,
+        entity: Option<&str>,
     ) -> Result<String, String> {
         let content_hash = Self::sha256_hex(hashed_content.as_bytes());
         let id = Self::evidence_id(workspace, &content_hash);
@@ -1087,7 +1134,9 @@ impl Store {
                          source       = ?5,
                          fetched_at   = COALESCE(?6, fetched_at),
                          truncated    = COALESCE(?7, truncated),
-                         served_at    = ?8
+                         served_at    = ?8,
+                         visibility   = COALESCE(?10, visibility),
+                         entity       = COALESCE(?11, entity)
                      WHERE id = ?9",
                     params![
                         title,
@@ -1098,7 +1147,9 @@ impl Store {
                         refresh_fetched_at,
                         truncated,
                         now,
-                        existing_id
+                        existing_id,
+                        visibility,
+                        entity
                     ],
                 )
                 .map_err(|e| format!("evidence update failed: {}", e))?;
@@ -1111,8 +1162,9 @@ impl Store {
                     "INSERT INTO evidence
                          (id, workspace, url, final_url, title, snippet,
                           content_hash, fetched_at, published_at, source,
-                          markdown, truncated, served_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                          markdown, truncated, served_at, visibility, entity)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                             COALESCE(?14, 'private'), ?15)",
                     params![
                         id,
                         workspace,
@@ -1126,7 +1178,9 @@ impl Store {
                         source,
                         markdown,
                         truncated,
-                        now
+                        now,
+                        visibility,
+                        entity
                     ],
                 )
                 .map_err(|e| format!("evidence insert failed: {}", e))?;
@@ -4263,6 +4317,12 @@ impl Store {
     /// the share level and/or the entity tag land together or not at all,
     /// so a reader never sees one without the other. Returns false when
     /// the id is unknown or owned by another workspace.
+    ///
+    /// The create and patch endpoints no longer call this: both now write
+    /// the intel fields in the same transaction as the row they belong to,
+    /// which also removes the window where a row is already shared with
+    /// its pre-sanitised text. Kept for the unit tests.
+    #[cfg(test)]
     pub fn evidence_set_intel_meta(
         &self,
         workspace: &str,
@@ -5715,6 +5775,113 @@ mod intel_tests {
         let row = store.evidence_get(&id).unwrap();
         assert_eq!(row.visibility, "private", "the share level rolled back");
         assert_eq!(row.snippet.as_deref(), Some("raw intake notes"));
+        assert!(row.entity.is_none(), "the entity rolled back");
+    }
+
+    /// A save that dedups onto an existing team-shared row narrows the
+    /// visibility in the same transaction as the replacement text: a
+    /// teammate never reads the new text while the row is still shared.
+    #[test]
+    fn put_with_intel_writes_text_and_visibility_together() {
+        let store = store("put-intel");
+        let body = "shared body";
+        let id = store
+            .evidence_put_with_intel(
+                "alpha",
+                body,
+                "https://acme.example/s",
+                None,
+                Some("Old title"),
+                Some("old snippet"),
+                None,
+                "manual",
+                body,
+                None,
+                Some("team"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.evidence_get(&id).unwrap().visibility, "team");
+
+        let again = store
+            .evidence_put_with_intel(
+                "alpha",
+                body,
+                "https://acme.example/s",
+                None,
+                Some("New title"),
+                Some("sanitised snippet"),
+                None,
+                "manual",
+                body,
+                None,
+                Some("private"),
+                Some("acme.example"),
+            )
+            .unwrap();
+        assert_eq!(again, id, "same content hash dedups onto the same row");
+        let row = store.evidence_get(&id).unwrap();
+        assert_eq!(row.visibility, "private", "narrowed in the same write");
+        assert_eq!(row.title.as_deref(), Some("New title"));
+        assert_eq!(row.snippet.as_deref(), Some("sanitised snippet"));
+        assert_eq!(row.entity.as_deref(), Some("acme.example"));
+    }
+
+    /// A failing refresh leaves the row exactly as it was: still shared at
+    /// the level it had, with its old text.
+    #[test]
+    fn put_with_intel_rolls_back_the_whole_refresh_on_failure() {
+        let store = store("put-intel-rollback");
+        let body = "shared body";
+        let id = store
+            .evidence_put_with_intel(
+                "alpha",
+                body,
+                "https://acme.example/t",
+                None,
+                Some("Old title"),
+                Some("old snippet"),
+                None,
+                "manual",
+                body,
+                None,
+                Some("team"),
+                None,
+            )
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER put_intel_boom BEFORE UPDATE OF title ON evidence
+                 WHEN new.title = 'boom'
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+
+        let err = store
+            .evidence_put_with_intel(
+                "alpha",
+                body,
+                "https://acme.example/t",
+                None,
+                Some("boom"),
+                Some("sanitised snippet"),
+                None,
+                "manual",
+                body,
+                None,
+                Some("private"),
+                Some("acme.example"),
+            )
+            .unwrap_err();
+        assert!(err.contains("evidence update failed"), "got: {}", err);
+
+        let row = store.evidence_get(&id).unwrap();
+        assert_eq!(row.visibility, "team", "the share level rolled back");
+        assert_eq!(row.title.as_deref(), Some("Old title"));
+        assert_eq!(row.snippet.as_deref(), Some("old snippet"));
         assert!(row.entity.is_none(), "the entity rolled back");
     }
 

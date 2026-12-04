@@ -958,23 +958,22 @@ pub(crate) async fn handle_evidence_create(
         singleflight: &state.singleflight,
         agent: &ctx.agent,
     };
-    // Share is validated before anything is stored: a typo must never
-    // half-save a row, and the default stays private.
-    if let Err(e) = intel::parse_share(wire.share.as_deref()) {
-        return core_error_response(&ctx.request_id, e);
-    }
-    match core::evidence_save_manual(&deps, &wire.base) {
-        Ok(outcome) => {
-            if let Err(e) = intel::apply_intel_meta(
-                &deps,
-                &outcome.id,
-                wire.share.as_deref(),
-                wire.entity.as_deref(),
-            ) {
-                return core_error_response(&ctx.request_id, e);
-            }
-            ok_with_request_id(&ctx.request_id, &outcome)
-        }
+    // Share and entity are validated and resolved before anything is
+    // stored: a typo must never half-save a row, and both land in the same
+    // transaction as the row (a dedup refresh onto a team-shared row is
+    // narrowed to private together with the replacement text).
+    let share = match intel::parse_share(wire.share.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return core_error_response(&ctx.request_id, e),
+    };
+    let entity = intel::resolve_entity(&deps, wire.entity.as_deref());
+    match core::evidence_save_manual_scoped(
+        &deps,
+        &wire.base,
+        share.as_deref(),
+        entity.as_ref().and_then(|e| e.as_deref()),
+    ) {
+        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
         Err(e) => core_error_response(&ctx.request_id, e),
     }
 }

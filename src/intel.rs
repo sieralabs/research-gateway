@@ -157,7 +157,7 @@ pub(crate) fn parse_urls(raw: &str) -> Result<Vec<String>, CoreError> {
 /// Resolve the raw `entity` value of a request to the canonical name of
 /// the caller, or `None` when the field is absent or blank (leave the tag
 /// unchanged). Aliases resolve to their canonical target before writing.
-fn resolve_entity(deps: &Deps<'_>, entity: Option<&str>) -> Option<Option<String>> {
+pub(crate) fn resolve_entity(deps: &Deps<'_>, entity: Option<&str>) -> Option<Option<String>> {
     entity.map(|raw| {
         let raw = raw.trim();
         if raw.is_empty() {
@@ -166,33 +166,6 @@ fn resolve_entity(deps: &Deps<'_>, entity: Option<&str>) -> Option<Option<String
             Some(deps.store.entity_resolve(deps.agent, raw))
         }
     })
-}
-
-/// Apply sharing/entity to one already-saved row (shared intel). Called
-/// after create and from the patch wrapper; `share` is validated by
-/// `parse_share` before this runs, so a bad value never reaches the DB.
-pub fn apply_intel_meta(
-    deps: &Deps<'_>,
-    id: &str,
-    share: Option<&str>,
-    entity: Option<&str>,
-) -> Result<(), CoreError> {
-    let share = parse_share(share)?;
-    let entity = resolve_entity(deps, entity);
-    if deps
-        .store
-        .evidence_set_intel_meta(
-            deps.agent,
-            id,
-            share.as_deref(),
-            entity.as_ref().map(|e| e.as_deref()),
-        )
-        .map_err(store_err)?
-    {
-        Ok(())
-    } else {
-        Err(CoreError::NotFound(format!("evidence {} not found", id)))
-    }
 }
 
 /// Create body = the existing manual-evidence body plus the two shared
