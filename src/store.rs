@@ -1,0 +1,4369 @@
+//! SQLite persistence: fetch cache (24h TTL) and Firecrawl credit
+//! accounting (usage only — never a hard block; revised #2).
+//!
+//! DB path: /var/lib/research-gateway/gateway.db (systemd
+//! StateDirectory=research-gateway); overridable via GATEWAY_DB_PATH for
+//! local runs.
+//!
+//! Tables:
+//!   fetch_cache(url_hash TEXT PRIMARY KEY, url TEXT, title TEXT,
+//!               markdown TEXT, provider TEXT, fetched_at INTEGER)
+//!   firecrawl_credits(agent TEXT PRIMARY KEY, cycle TEXT, used INTEGER)
+//!
+//! The store is sync (rusqlite + a mutex). Queries are single-row and
+//! sub-millisecond, so calling them from async handlers is acceptable at
+//! this gateway's volume.
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use sha2::{Digest, Sha256};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Cache TTL: 24 hours. Stale entries are ignored (a hit only counts
+/// while younger than this); they are replaced on the next successful
+/// fetch of the same URL.
+pub const CACHE_TTL_SECS: u64 = 24 * 3600;
+
+/// Firecrawl credit caps per billing cycle — ACCOUNTING REFERENCES ONLY
+/// (revised #2): never enforced anywhere; the metrics endpoint reports
+/// usage against them so the coordinator can watch plan limits.
+pub const FIRECRAWL_AGENT_CAP: i64 = 150;
+pub const FIRECRAWL_TOTAL_CAP: i64 = 900;
+
+pub struct CachedFetch {
+    pub url: String,
+    /// Final URL after redirects, when the upstream reported one.
+    pub final_url: Option<String>,
+    pub title: Option<String>,
+    pub markdown: String,
+    /// Original upstream provider of the cached entry (keenable-public,
+    /// keenable-keyed, firecrawl) — used as the evidence source on cache
+    /// hits, where the fetch outcome's provider is just "cache".
+    pub provider: String,
+    /// The ORIGINAL upstream fetch time of this entry — the moment the
+    /// content was actually pulled from upstream. Cache hits must report
+    /// THIS time as fetched_at (a hit never refreshes it).
+    pub fetched_at: i64,
+    /// Whether the cached markdown was cut at MAX_MARKDOWN_CHARS.
+    /// None = legacy entry stored before the flag existed: UNKNOWN
+    /// until a forced (live) fetch re-captures and fixes the flag —
+    /// never silently promoted to "false" on a cache hit.
+    pub truncated: Option<bool>,
+}
+
+/// Max monitored URLs per workspace (Fable phase 1: manual checks only).
+pub const MONITOR_CAP_PER_WORKSPACE: i64 = 20;
+
+/// Fixed guidance carried by EVERY authorization review (P0
+/// policy-versions): the human must read the ORIGINAL source document;
+/// the gateway never summarizes or infers the missing parts.
+pub const REVIEW_REQUIRED_ACTION: &str =
+    "perlu baca sumber asli: baca dokumen resmi di source_url; jangan menyimpulkan bagian yang hilang";
+
+/// One evidence row (full record, markdown included).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Evidence {
+    pub id: String,
+    pub workspace: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    pub content_hash: String,
+    pub fetched_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Whether the stored markdown was cut at the capture cap — the
+    /// completeness flag of THIS capture (provenance, P0 #2 (b)).
+    /// None = legacy row stored before the flag existed: UNKNOWN until
+    /// a forced (live) fetch of the same content verifies it — never
+    /// claimed as "false" (P1 cache fetched_at fix).
+    pub truncated: Option<bool>,
+    /// When this evidence was LAST served/saved (refresh included).
+    /// fetched_at keeps the ORIGINAL capture time; served_at moves on
+    /// every response so a cache hit can never make old evidence look
+    /// freshly fetched. None = legacy row never refreshed since the
+    /// column existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub served_at: Option<i64>,
+    /// Free-text program tag (retention, Tugas 3 P1): links this
+    /// evidence to the retention policy of the bug-bounty program it
+    /// was captured for. None = untagged (never purged by retention).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    pub markdown: String,
+}
+
+/// Audit actions (Tugas 3 P1). The audit log records WHO did WHAT to
+/// WHICH evidence version and WHEN — never any evidence content.
+pub const AUDIT_ACTION_ACCESS: &str = "access";
+pub const AUDIT_ACTION_EXPORT: &str = "export";
+pub const AUDIT_ACTION_RETENTION_PURGE: &str = "retention_purge";
+
+/// Default backup grace period recorded at case close: backups must be
+/// dropped this many days AFTER the retention period ends.
+pub const RETENTION_DEFAULT_BACKUP_DAYS: i64 = 30;
+
+/// One audit event (no evidence content by design — NIST SP 800-92:
+/// audit records carry the who/what/when, not the data itself).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AuditEvent {
+    pub id: String,
+    pub workspace: String,
+    pub evidence_id: String,
+    /// access | export | retention_purge.
+    pub action: String,
+    pub agent: String,
+    /// unix timestamp (seconds).
+    pub at: i64,
+}
+
+/// One per-program retention policy (Tugas 3 P1: retention is set PER
+/// PROGRAM, never one number for everything — different bug-bounty
+/// programs impose different obligations).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RetentionPolicy {
+    pub id: String,
+    pub workspace: String,
+    pub program: String,
+    /// Retention period in days, from case close: expires_at =
+    /// closed_at + retention_days. 0 = purge on the next sweep after
+    /// close (obligation is immediate deletion).
+    pub retention_days: i64,
+    /// Backup grace period in days AFTER expiry: backups must be
+    /// dropped by backup_expires_at = expires_at + backup_days.
+    pub backup_days: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purged_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Outcome of one retention sweep over a single expired policy.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RetentionPurge {
+    pub program: String,
+    /// Evidence rows deleted (FTS rows follow via the evidence_ad
+    /// trigger).
+    pub purged_evidence: usize,
+    /// Evidence kept because a finding in the same workspace still
+    /// cites it (same rule as manual DELETE — findings are never
+    /// silently broken); retried on the next sweep.
+    pub skipped_referenced: usize,
+    /// fetch_cache rows (derivatives) deleted for the purged URLs.
+    pub cache_deleted: usize,
+    pub purged_at: i64,
+}
+
+/// Outcome of a workspace-scoped evidence delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvidenceDeleteOutcome {
+    /// Row removed (FTS followed via the evidence_ad trigger).
+    Deleted,
+    /// No such id in this workspace.
+    NotFound,
+    /// Kept: findings in the same workspace still cite it.
+    ReferencedByFindings(usize),
+}
+
+/// Outcome of a case close (retention): the dates are stamped once.
+#[derive(Debug, Clone)]
+pub enum RetentionCloseOutcome {
+    /// closed_at / expires_at / backup_expires_at stamped.
+    Closed(RetentionPolicy),
+    /// The case of this program was already closed — nothing changed.
+    AlreadyClosed,
+    /// No policy for this program in this workspace.
+    NotFound,
+}
+
+/// Evidence without the markdown body (list + FTS search results).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct EvidenceSummary {
+    pub id: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    pub fetched_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+}
+
+/// One monitored URL (phase 1: manual checks only — no scheduler).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Monitor {
+    pub id: String,
+    pub workspace: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<i64>,
+    /// Whether the LAST manual check found the content changed (None
+    /// before the first check). Surfaced as "changed?" in the list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_changed: Option<bool>,
+    pub created_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_interval_s: Option<i64>,
+    /// Optional substring pattern (P2 #5): lines containing it are
+    /// excluded from both the change hash and the check diff, so noisy
+    /// parts (timestamps, counters, random UUIDs) do not trigger false
+    /// changes. None (older monitors) = behavior unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignore_pattern: Option<String>,
+    /// The evidence id of the LAST successful check's capture — the
+    /// "old" side of the next check's diff. None before the first check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_evidence_id: Option<String>,
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// One findings row of a reconciliation bucket (P1 dedup), with the
+/// alias identity of its advisory — used for canonical-id matching.
+#[derive(Clone)]
+struct ReconcileMember {
+    finding_id: String,
+    advisory_row_id: String,
+    osv_advisory_id: String,
+    status: String,
+    evidence_ids: Vec<String>,
+    created_at: i64,
+    cve_id: Option<String>,
+    aliases: Vec<String>,
+}
+
+impl ReconcileMember {
+    /// Every identifier of this member's advisory (cve + raw OSV id +
+    /// aliases) — two rows are duplicates of one advisory when these
+    /// sets overlap.
+    fn alias_set(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::with_capacity(self.aliases.len() + 2);
+        if let Some(c) = &self.cve_id {
+            out.push(c.clone());
+        }
+        out.push(self.osv_advisory_id.clone());
+        for a in &self.aliases {
+            if !out.contains(a) {
+                out.push(a.clone());
+            }
+        }
+        out
+    }
+}
+
+impl Store {
+    pub fn open(path: &str) -> Result<Store, String> {
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create db dir {}: {}", parent.display(), e))?;
+        }
+        let conn = Connection::open(path).map_err(|e| format!("cannot open db {}: {}", path, e))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
+             CREATE TABLE IF NOT EXISTS fetch_cache (
+                 url_hash  TEXT PRIMARY KEY,
+                 url       TEXT NOT NULL,
+                 title     TEXT,
+                 markdown  TEXT NOT NULL,
+                 provider  TEXT NOT NULL,
+                 fetched_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS firecrawl_credits (
+                 agent TEXT PRIMARY KEY,
+                 cycle TEXT NOT NULL,
+                 used  INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS aisa_usage (
+                 agent       TEXT PRIMARY KEY,
+                 day         TEXT NOT NULL,
+                 lookups     INTEGER NOT NULL,
+                 cost_micros INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS evidence (
+                 id           TEXT PRIMARY KEY,
+                 workspace    TEXT NOT NULL DEFAULT 'default',
+                 url          TEXT NOT NULL,
+                 final_url    TEXT,
+                 title        TEXT,
+                 snippet      TEXT,
+                 content_hash TEXT NOT NULL,
+                 fetched_at   INTEGER NOT NULL,
+                 published_at TEXT,
+                 source       TEXT,
+                 markdown     TEXT NOT NULL DEFAULT '',
+                 UNIQUE(content_hash, workspace)
+             );
+             CREATE INDEX IF NOT EXISTS idx_evidence_ws_fetched
+                 ON evidence(workspace, fetched_at);
+             CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(
+                 title, snippet, markdown,
+                 content='evidence', content_rowid='rowid'
+             );
+             CREATE TRIGGER IF NOT EXISTS evidence_ai AFTER INSERT ON evidence BEGIN
+                 INSERT INTO evidence_fts(rowid, title, snippet, markdown)
+                 VALUES (new.rowid, new.title, new.snippet, new.markdown);
+             END;
+             CREATE TRIGGER IF NOT EXISTS evidence_ad AFTER DELETE ON evidence BEGIN
+                 INSERT INTO evidence_fts(evidence_fts, rowid, title, snippet, markdown)
+                 VALUES('delete', old.rowid, old.title, old.snippet, old.markdown);
+             END;
+             CREATE TRIGGER IF NOT EXISTS evidence_au AFTER UPDATE ON evidence BEGIN
+                 INSERT INTO evidence_fts(evidence_fts, rowid, title, snippet, markdown)
+                 VALUES('delete', old.rowid, old.title, old.snippet, old.markdown);
+                 INSERT INTO evidence_fts(rowid, title, snippet, markdown)
+                 VALUES (new.rowid, new.title, new.snippet, new.markdown);
+             END;
+             CREATE TABLE IF NOT EXISTS monitors (
+                 id               TEXT PRIMARY KEY,
+                 workspace        TEXT NOT NULL,
+                 url              TEXT NOT NULL,
+                 label            TEXT,
+                 last_hash        TEXT,
+                 last_checked_at  INTEGER,
+                 last_changed     INTEGER,
+                 created_at       INTEGER NOT NULL,
+                 check_interval_s INTEGER,
+                 ignore_pattern   TEXT,
+                 last_evidence_id TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_monitors_ws ON monitors(workspace);
+             CREATE TABLE IF NOT EXISTS program_scopes (
+                 id              TEXT PRIMARY KEY,
+                 workspace       TEXT NOT NULL,
+                 program_name    TEXT,
+                 url             TEXT NOT NULL,
+                 fetched_at      INTEGER NOT NULL,
+                 scope_in        TEXT,
+                 scope_out       TEXT,
+                 restrictions   TEXT,
+                 raw_markdown    TEXT NOT NULL DEFAULT '',
+                 content_hash    TEXT NOT NULL,
+                 permission_label TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_scopes_ws
+                 ON program_scopes(workspace, fetched_at);
+             CREATE TABLE IF NOT EXISTS advisories (
+                 id           TEXT PRIMARY KEY,
+                 workspace    TEXT NOT NULL,
+                 advisory_id  TEXT NOT NULL,
+                 cve_id       TEXT,
+                 ecosystem    TEXT,
+                 package      TEXT NOT NULL,
+                 version_range TEXT,
+                 severity     TEXT,
+                 cvss         TEXT,
+                 summary      TEXT,
+                 aliases      TEXT,
+                 source       TEXT NOT NULL,
+                 published_at TEXT,
+                 fetched_at   INTEGER NOT NULL,
+                 UNIQUE(workspace, advisory_id, package)
+             );
+             CREATE INDEX IF NOT EXISTS idx_advisories_ws
+                 ON advisories(workspace, advisory_id);
+             CREATE TABLE IF NOT EXISTS findings (
+                 id               TEXT PRIMARY KEY,
+                 workspace        TEXT NOT NULL,
+                 advisory_id      TEXT NOT NULL,
+                 package          TEXT NOT NULL,
+                 installed_version TEXT NOT NULL,
+                 status           TEXT NOT NULL,
+                 evidence_ids     TEXT,
+                 created_at       INTEGER NOT NULL,
+                 updated_at       INTEGER NOT NULL,
+                 merged_from      TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_findings_ws
+                 ON findings(workspace, status);
+             CREATE TABLE IF NOT EXISTS kev_cache (
+                 id         INTEGER PRIMARY KEY CHECK (id = 1),
+                 fetched_at INTEGER NOT NULL,
+                 cves       TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS osv_details (
+                 osv_id     TEXT PRIMARY KEY,
+                 detail     TEXT NOT NULL,
+                 fetched_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS audit_events (
+                 id          TEXT PRIMARY KEY,
+                 workspace   TEXT NOT NULL,
+                 evidence_id TEXT NOT NULL,
+                 action      TEXT NOT NULL,
+                 agent       TEXT NOT NULL,
+                 at          INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_audit_ws_at
+                 ON audit_events(workspace, at);
+             CREATE INDEX IF NOT EXISTS idx_audit_evidence
+                 ON audit_events(evidence_id);
+             CREATE TABLE IF NOT EXISTS retention_policies (
+                 id                TEXT PRIMARY KEY,
+                 workspace          TEXT NOT NULL,
+                 program            TEXT NOT NULL,
+                 retention_days     INTEGER NOT NULL,
+                 backup_days       INTEGER NOT NULL DEFAULT 30,
+                 closed_at         INTEGER,
+                 expires_at        INTEGER,
+                 backup_expires_at INTEGER,
+                 purged_at         INTEGER,
+                 created_at        INTEGER NOT NULL,
+                 updated_at        INTEGER NOT NULL,
+                 UNIQUE(workspace, program)
+             );
+             CREATE TABLE IF NOT EXISTS disclosure_cases (
+                 id                  TEXT PRIMARY KEY,
+                 workspace           TEXT NOT NULL,
+                 channel             TEXT NOT NULL,
+                 program             TEXT,
+                 title               TEXT,
+                 report_ref          TEXT,
+                 report_id           TEXT,
+                 status              TEXT NOT NULL,
+                 version             TEXT NOT NULL,
+                 consented_version   TEXT,
+                 consented_by        TEXT,
+                 consented_at        INTEGER,
+                 closed_automatically INTEGER NOT NULL DEFAULT 0,
+                 policy_permits      INTEGER,
+                 policy_note         TEXT,
+                 policy_checked_at   INTEGER,
+                 submitted_at        INTEGER,
+                 created_at          INTEGER NOT NULL,
+                 updated_at          INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_disclosure_ws
+                 ON disclosure_cases(workspace, status);
+             CREATE TABLE IF NOT EXISTS policy_versions (
+                 id           TEXT PRIMARY KEY,
+                 workspace    TEXT NOT NULL,
+                 program_name TEXT NOT NULL,
+                 source_url   TEXT NOT NULL,
+                 fetched_at   INTEGER NOT NULL,
+                 rule_version TEXT NOT NULL,
+                 content_hash TEXT NOT NULL,
+                 complete     INTEGER,
+                 status       TEXT NOT NULL,
+                 raw_markdown TEXT NOT NULL DEFAULT '',
+                 rule_text    TEXT,
+                 created_at   INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_policy_versions_ws
+                 ON policy_versions(workspace, fetched_at);
+             CREATE TABLE IF NOT EXISTS authorization_reviews (
+                 id                TEXT PRIMARY KEY,
+                 workspace         TEXT NOT NULL,
+                 program_name      TEXT NOT NULL,
+                 policy_version_id TEXT NOT NULL,
+                 reason            TEXT NOT NULL,
+                 source_url        TEXT NOT NULL,
+                 status            TEXT NOT NULL,
+                 created_at        INTEGER NOT NULL,
+                 resolved_at       INTEGER,
+                 resolved_note     TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_auth_reviews_ws
+                 ON authorization_reviews(workspace, status);",
+        )
+        .map_err(|e| format!("cannot create schema: {}", e))?;
+        // Migration for DBs created before the advisories.aliases column
+        // (Fable QA bug 3): add it idempotently — a duplicate-column
+        // error just means it already exists. Existing rows are kept
+        // as-is (their aliases stay NULL, never deleted).
+        let _ = conn.execute("ALTER TABLE advisories ADD COLUMN aliases TEXT", []);
+        // Migration for DBs created before the advisories.cvss column
+        // (Fable QA v2 bug 4): the CVSS vector from the OSV detail
+        // endpoint, stored next to the severity label.
+        let _ = conn.execute("ALTER TABLE advisories ADD COLUMN cvss TEXT", []);
+        // Migration for DBs created before the evidence.truncated column
+        // (Fable P0 #2 (b): the capture's completeness flag travels with
+        // the evidence row). Existing rows keep NULL = false; additive,
+        // nothing is ever deleted or rewritten.
+        let _ = conn.execute("ALTER TABLE evidence ADD COLUMN truncated INTEGER", []);
+        // Same for the fetch cache: final URL after redirects + the
+        // truncation flag, so cache hits are honest about completeness.
+        let _ = conn.execute("ALTER TABLE fetch_cache ADD COLUMN final_url TEXT", []);
+        let _ = conn.execute("ALTER TABLE fetch_cache ADD COLUMN truncated INTEGER", []);
+        // Migration for DBs created before the evidence.served_at column
+        // (P1 cache fetched_at fix): served_at moves on every response
+        // while fetched_at keeps the ORIGINAL capture time. Additive;
+        // legacy rows keep NULL (never refreshed since = unknown).
+        let _ = conn.execute("ALTER TABLE evidence ADD COLUMN served_at INTEGER", []);
+        // Migration for DBs created before the monitors ignore_pattern /
+        // last_evidence_id columns (Fable P2 #5): additive, existing rows
+        // keep NULL (no pattern -> behavior unchanged, no old capture id).
+        let _ = conn.execute("ALTER TABLE monitors ADD COLUMN ignore_pattern TEXT", []);
+        let _ = conn.execute("ALTER TABLE monitors ADD COLUMN last_evidence_id TEXT", []);
+        // Migration for DBs created before the findings.merged_from column
+        // (P1 dedup/reconciliation): JSON record of the LEGACY finding
+        // rows (id, advisory id, status, evidence, created_at) absorbed
+        // into this row during reconciliation — additive, existing rows
+        // keep NULL (never merged).
+        let _ = conn.execute("ALTER TABLE findings ADD COLUMN merged_from TEXT", []);
+        // Migration "evidence-retention" for DBs created before the
+        // evidence.program column (retention per program, Tugas 3 P1):
+        // the free-text program tag that links an evidence row to the
+        // retention policy of the program it was captured for. Additive;
+        // existing rows keep NULL (untagged -> never purged by retention).
+        let _ = conn.execute("ALTER TABLE evidence ADD COLUMN program TEXT", []);
+        let store = Store {
+            conn: Mutex::new(conn),
+        };
+        // P1 dedup: one startup pass merging LEGACY duplicate findings
+        // (rows created before the canonical-id grouping — one per raw
+        // OSV id). Idempotent (a second run finds nothing left) and
+        // best-effort: on failure the duplicates stay in place and the
+        // scan path (finding_put) reconciles them on the fly.
+        let _ = store.reconcile_duplicate_findings();
+        Ok(store)
+    }
+
+    /// SHA-256 hex of the URL — the cache key.
+    pub fn url_hash(url: &str) -> String {
+        Self::sha256_hex(url.as_bytes())
+    }
+
+    /// SHA-256 hex of arbitrary bytes.
+    pub fn sha256_hex(data: &[u8]) -> String {
+        let digest = Sha256::digest(data);
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            hex.push_str(&format!("{:02x}", b));
+        }
+        hex
+    }
+
+    /// Evidence id: `ev_` + first 12 hex of SHA-256(workspace:content) —
+    /// stable and citable. The workspace is folded in so the same content
+    /// saved by two different agents yields two distinct rows (dedup is
+    /// per (content_hash, workspace)).
+    pub fn evidence_id(workspace: &str, content_hash: &str) -> String {
+        let id_input = format!("{}:{}", workspace, content_hash);
+        format!("ev_{}", &Self::sha256_hex(id_input.as_bytes())[..12])
+    }
+
+    /// Look up a cached fetch. Returns None on miss or when the entry is
+    /// `max_age_secs` old or older. The caller passes the effective
+    /// freshness bound: `CACHE_TTL_SECS` (the 24h default) or a narrower
+    /// per-request `max_age_s` (0 is never passed — the caller skips the
+    /// cache entirely for live fetches).
+    pub fn cache_get(&self, url_hash: &str, max_age_secs: u64) -> Option<CachedFetch> {
+        let conn = self.conn.lock().ok()?;
+        let row = conn
+            .query_row(
+                "SELECT url, final_url, title, markdown, provider, fetched_at, truncated
+                 FROM fetch_cache WHERE url_hash = ?1",
+                params![url_hash],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, Option<i64>>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        let (url, final_url, title, markdown, provider, fetched_at, truncated) = row;
+        if now_secs().saturating_sub(fetched_at as u64) >= max_age_secs {
+            return None;
+        }
+        Some(CachedFetch {
+            url,
+            final_url,
+            title,
+            markdown,
+            provider,
+            fetched_at,
+            truncated: truncated.map(|v| v != 0),
+        })
+    }
+
+    /// Insert or replace a cache entry (called only after a successful
+    /// upstream fetch with adequate content).
+    pub fn cache_put(
+        &self,
+        url_hash: &str,
+        url: &str,
+        final_url: Option<&str>,
+        title: Option<&str>,
+        markdown: &str,
+        provider: &str,
+        truncated: bool,
+    ) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "INSERT INTO fetch_cache
+                 (url_hash, url, final_url, title, markdown, provider, fetched_at, truncated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(url_hash) DO UPDATE SET
+                 url = excluded.url,
+                 final_url = excluded.final_url,
+                 title = excluded.title,
+                 markdown = excluded.markdown,
+                 provider = excluded.provider,
+                 fetched_at = excluded.fetched_at,
+                 truncated = excluded.truncated",
+            params![
+                url_hash,
+                url,
+                final_url,
+                title,
+                markdown,
+                provider,
+                now_secs() as i64,
+                truncated as i64
+            ],
+        );
+    }
+
+    /// Test-only: insert a cache row exactly as a LEGACY pre-flag entry
+    /// looks (truncated NULL = unknown, arbitrary fetched_at), so tests
+    /// can prove an unknown flag is never promoted to "false" on a
+    /// cache hit and that the original fetch time survives hits.
+    #[cfg(test)]
+    pub fn cache_put_legacy_for_test(&self, url: &str, markdown: &str, fetched_at: i64) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let hash = Self::url_hash(url);
+        let _ = conn.execute(
+            "INSERT INTO fetch_cache
+                 (url_hash, url, title, markdown, provider, fetched_at, truncated)
+             VALUES (?1, ?2, NULL, ?3, 'keenable-public', ?4, NULL)
+             ON CONFLICT(url_hash) DO UPDATE SET
+                 url = excluded.url,
+                 markdown = excluded.markdown,
+                 fetched_at = excluded.fetched_at,
+                 truncated = NULL",
+            params![hash, url, markdown, fetched_at],
+        );
+    }
+
+    /// Record one Firecrawl credit for `agent` in billing cycle `cycle`
+    /// (YYYY-MM), ATOMICALLY: the check-and-increment happens in a single
+    /// IMMEDIATE transaction, so concurrent requests cannot double-count.
+    ///
+    /// ACCOUNTING ONLY (revised #2): the 150/agent + 900/cycle caps are
+    /// NEVER enforced here — usage is recorded regardless, and the caps
+    /// surface as informational references in the metrics endpoint.
+    /// Returns Err only on a DB failure.
+    pub fn record_firecrawl_credit(&self, agent: &str, cycle: &str) -> Result<(), String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("cannot begin tx: {}", e))?;
+
+        let row: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT cycle, used FROM firecrawl_credits WHERE agent = ?1",
+                params![agent],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("credit select failed: {}", e))?;
+
+        let used_this_cycle = match &row {
+            Some((c, used)) if c == &cycle => *used,
+            _ => 0,
+        };
+
+        let new_used = used_this_cycle + 1;
+        if row.is_some() {
+            tx.execute(
+                "UPDATE firecrawl_credits SET cycle = ?2, used = ?3 WHERE agent = ?1",
+                params![agent, cycle, new_used],
+            )
+        } else {
+            tx.execute(
+                "INSERT INTO firecrawl_credits (agent, cycle, used) VALUES (?1, ?2, ?3)",
+                params![agent, cycle, new_used],
+            )
+        }
+        .map_err(|e| format!("credit update failed: {}", e))?;
+
+        tx.commit().map_err(|e| format!("credit commit failed: {}", e))?;
+        Ok(())
+    }
+
+    /// Per-agent Firecrawl credit usage for `cycle` (YYYY-MM), ascending
+    /// by agent name. Used by the metrics endpoint to report remaining
+    /// credits. Never exposes keys — agent names only.
+    pub fn firecrawl_credit_usage(&self, cycle: &str) -> Vec<(String, i64)> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let mut stmt = match conn.prepare(
+            "SELECT agent, used FROM firecrawl_credits WHERE cycle = ?1 ORDER BY agent",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map(params![cycle], |r| Ok((r.get(0)?, r.get(1)?))) {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        };
+        rows
+    }
+
+    // -----------------------------------------------------------------------
+    // AIsa usage ledger (per-agent daily lookups + settled cost)
+    // -----------------------------------------------------------------------
+
+    /// Reserve ONE AIsa lookup for `agent` on `day` (YYYY-MM-DD UTC),
+    /// atomically (IMMEDIATE transaction) against the per-agent daily
+    /// cap — the owner's AIsa key rule: caps ON. Returns:
+    ///   Ok(Some(used_after_reserve)) when allowed,
+    ///   Ok(None)                     when the cap is already reached
+    ///                                (nothing is written),
+    ///   Err                          on a DB failure.
+    /// The reservation is refunded with aisa_refund_lookup when the
+    /// upstream call fails, so failed calls never burn the cap.
+    pub fn aisa_reserve_lookup(
+        &self,
+        agent: &str,
+        day: &str,
+        cap: i64,
+    ) -> Result<Option<i64>, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("cannot begin tx: {}", e))?;
+        let row: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT day, lookups FROM aisa_usage WHERE agent = ?1",
+                params![agent],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("aisa usage select failed: {}", e))?;
+        let used_today = match &row {
+            Some((d, used)) if d == day => *used,
+            _ => 0,
+        };
+        if used_today >= cap {
+            return Ok(None);
+        }
+        let new_used = used_today + 1;
+        // Day rollover resets the cost ledger with the lookup counter.
+        if row.is_some() {
+            tx.execute(
+                "UPDATE aisa_usage
+                 SET day = ?2,
+                     lookups = CASE WHEN day = ?2 THEN lookups + 1 ELSE 1 END,
+                     cost_micros = CASE WHEN day = ?2 THEN cost_micros ELSE 0 END
+                 WHERE agent = ?1",
+                params![agent, day],
+            )
+        } else {
+            tx.execute(
+                "INSERT INTO aisa_usage (agent, day, lookups, cost_micros)
+                 VALUES (?1, ?2, 1, 0)",
+                params![agent, day],
+            )
+        }
+        .map_err(|e| format!("aisa usage update failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("aisa usage commit failed: {}", e))?;
+        Ok(Some(new_used))
+    }
+
+    /// Give one reserved lookup back (the upstream call failed). Never
+    /// drops below zero; the day must match (a reservation from a
+    /// previous day is not refunded into today's counter).
+    pub fn aisa_refund_lookup(&self, agent: &str, day: &str) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        conn.execute(
+            "UPDATE aisa_usage
+             SET lookups = MAX(lookups - 1, 0)
+             WHERE agent = ?1 AND day = ?2",
+            params![agent, day],
+        )
+        .map_err(|e| format!("aisa usage refund failed: {}", e))?;
+        Ok(())
+    }
+
+    /// Add a settled cost (micro-USD) to `agent`'s ledger for `day`.
+    /// The reservation must already have created the row.
+    pub fn aisa_add_cost(&self, agent: &str, day: &str, cost_micros: i64) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        conn.execute(
+            "UPDATE aisa_usage
+             SET cost_micros = cost_micros + ?3
+             WHERE agent = ?1 AND day = ?2",
+            params![agent, day, cost_micros],
+        )
+        .map_err(|e| format!("aisa cost update failed: {}", e))?;
+        Ok(())
+    }
+
+    /// Lookups + settled cost micros for one agent on `day`. Test-facing
+    /// helper for the AIsa ledger assertions.
+    #[cfg(test)]
+    pub fn aisa_usage_day(&self, agent: &str, day: &str) -> (i64, i64) {
+        let Ok(conn) = self.conn.lock() else { return (0, 0) };
+        conn.query_row(
+            "SELECT lookups, cost_micros FROM aisa_usage WHERE agent = ?1 AND day = ?2",
+            params![agent, day],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0))
+    }
+
+    /// Per-agent AIsa usage for `day` (ascending by agent name), for
+    /// the metrics endpoint. Never exposes keys — agent names only.
+    pub fn aisa_usage(&self, day: &str) -> Vec<(String, i64, i64)> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let mut stmt = match conn.prepare(
+            "SELECT agent, lookups, cost_micros FROM aisa_usage
+             WHERE day = ?1 ORDER BY agent",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows: Vec<(String, i64, i64)> = match stmt.query_map(params![day], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        }) {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        };
+        rows
+    }
+
+    // -----------------------------------------------------------------------
+    // Evidence (Fable phase 1)
+    // -----------------------------------------------------------------------
+
+    /// Insert evidence, or refresh the existing row when the same
+    /// content_hash already exists in the same workspace (dedup — the
+    /// SAME evidence id is returned, never a duplicate row).
+    ///
+    /// `hashed_content` is the bytes the content_hash is computed over:
+    /// the saved markdown for fetched evidence, or url+title+snippet for
+    /// light search-result evidence. `markdown` may be empty (light
+    /// rows); the dedup key is (content_hash, workspace).
+    /// `truncated` is the capture's completeness flag (P0 #2 (b)):
+    /// None = unknown/keep the stored value on refresh, Some(flag) = set
+    /// it (the flag always travels WITH the capture revision).
+    ///
+    /// Fetched_at semantics (P1 cache fix): a REAL fetch stamps
+    /// fetched_at = now on insert and on dedup refresh.
+    pub fn evidence_put(
+        &self,
+        workspace: &str,
+        hashed_content: &str,
+        url: &str,
+        final_url: Option<&str>,
+        title: Option<&str>,
+        snippet: Option<&str>,
+        published_at: Option<&str>,
+        source: &str,
+        markdown: &str,
+        truncated: Option<bool>,
+    ) -> Result<String, String> {
+        self.evidence_put_inner(
+            workspace,
+            hashed_content,
+            url,
+            final_url,
+            title,
+            snippet,
+            published_at,
+            source,
+            markdown,
+            truncated,
+            None,
+        )
+    }
+
+    /// Cache-hit variant (P1 cache fetched_at fix): the content came
+    /// from the fetch cache, so the evidence keeps its ORIGINAL
+    /// fetched_at on dedup refresh — a cache hit must never make old
+    /// evidence look freshly fetched. `origin_fetched_at` (the cache
+    /// entry's original fetch time) is used only when the row is new
+    /// (e.g. the evidence was deleted while the cache entry lived on).
+    /// served_at is stamped "now" either way: the response was served
+    /// now, and that is exactly what served_at records.
+    pub fn evidence_put_preserving_fetch_time(
+        &self,
+        workspace: &str,
+        hashed_content: &str,
+        url: &str,
+        final_url: Option<&str>,
+        title: Option<&str>,
+        snippet: Option<&str>,
+        published_at: Option<&str>,
+        source: &str,
+        markdown: &str,
+        truncated: Option<bool>,
+        origin_fetched_at: i64,
+    ) -> Result<String, String> {
+        self.evidence_put_inner(
+            workspace,
+            hashed_content,
+            url,
+            final_url,
+            title,
+            snippet,
+            published_at,
+            source,
+            markdown,
+            truncated,
+            Some(origin_fetched_at),
+        )
+    }
+
+    /// Shared body of evidence_put / evidence_put_preserving_fetch_time.
+    /// `origin_fetched_at`: None = real fetch (fetched_at = now on insert
+    /// AND refresh); Some(t) = cache hit (refresh keeps the existing
+    /// fetched_at, insert uses t — the cache entry's original time).
+    fn evidence_put_inner(
+        &self,
+        workspace: &str,
+        hashed_content: &str,
+        url: &str,
+        final_url: Option<&str>,
+        title: Option<&str>,
+        snippet: Option<&str>,
+        published_at: Option<&str>,
+        source: &str,
+        markdown: &str,
+        truncated: Option<bool>,
+        origin_fetched_at: Option<i64>,
+    ) -> Result<String, String> {
+        let content_hash = Self::sha256_hex(hashed_content.as_bytes());
+        let id = Self::evidence_id(workspace, &content_hash);
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("cannot begin tx: {}", e))?;
+
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM evidence WHERE content_hash = ?1 AND workspace = ?2",
+                params![content_hash, workspace],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("evidence select failed: {}", e))?;
+
+        let now = now_secs() as i64;
+        // Real fetch: stamp now on insert AND refresh. Cache hit: keep
+        // the row's original fetched_at on refresh; a new row starts
+        // from the cache entry's original fetch time.
+        let (insert_fetched_at, refresh_fetched_at) = match origin_fetched_at {
+            None => (now, Some(now)),
+            Some(origin) => (origin, None),
+        };
+        match existing {
+            // Same content in the same workspace: keep the SAME evidence
+            // (id, url, markdown unchanged), refresh what may have
+            // improved (title/snippet/published_at only when newly
+            // known) plus source. fetched_at moves only on a REAL fetch
+            // (COALESCE: a cache hit passes NULL = keep the original);
+            // served_at moves on every save — the response was served
+            // now (P1 cache fetched_at fix).
+            Some(existing_id) => {
+                tx.execute(
+                    "UPDATE evidence SET
+                         title        = COALESCE(?1, title),
+                         snippet      = COALESCE(?2, snippet),
+                         published_at = COALESCE(?3, published_at),
+                         final_url    = COALESCE(?4, final_url),
+                         source       = ?5,
+                         fetched_at   = COALESCE(?6, fetched_at),
+                         truncated    = COALESCE(?7, truncated),
+                         served_at    = ?8
+                     WHERE id = ?9",
+                    params![
+                        title,
+                        snippet,
+                        published_at,
+                        final_url,
+                        source,
+                        refresh_fetched_at,
+                        truncated,
+                        now,
+                        existing_id
+                    ],
+                )
+                .map_err(|e| format!("evidence update failed: {}", e))?;
+                tx.commit()
+                    .map_err(|e| format!("evidence commit failed: {}", e))?;
+                Ok(existing_id)
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO evidence
+                         (id, workspace, url, final_url, title, snippet,
+                          content_hash, fetched_at, published_at, source,
+                          markdown, truncated, served_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        id,
+                        workspace,
+                        url,
+                        final_url,
+                        title,
+                        snippet,
+                        content_hash,
+                        insert_fetched_at,
+                        published_at,
+                        source,
+                        markdown,
+                        truncated,
+                        now
+                    ],
+                )
+                .map_err(|e| format!("evidence insert failed: {}", e))?;
+                tx.commit()
+                    .map_err(|e| format!("evidence commit failed: {}", e))?;
+                Ok(id)
+            }
+        }
+    }
+
+    /// Full evidence record by id (markdown included), or None.
+    /// NOT workspace-scoped: only for internal callers that already
+    /// established ownership (evidence_patch after its scoped update,
+    /// tests). HTTP handlers must use evidence_get_scoped.
+    pub fn evidence_get(&self, id: &str) -> Option<Evidence> {
+        let Ok(conn) = self.conn.lock() else { return None };
+        conn.query_row(
+            "SELECT id, workspace, url, final_url, title, snippet, content_hash,
+                    fetched_at, published_at, source, markdown, truncated, served_at, program
+             FROM evidence WHERE id = ?1",
+            params![id],
+            map_evidence_row,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Full evidence record by id (markdown included), ONLY when the
+    /// row belongs to `workspace`; None otherwise (unknown id and
+    /// another workspace's evidence are indistinguishable by design).
+    pub fn evidence_get_scoped(&self, workspace: &str, id: &str) -> Option<Evidence> {
+        let Ok(conn) = self.conn.lock() else { return None };
+        conn.query_row(
+            "SELECT id, workspace, url, final_url, title, snippet, content_hash,
+                    fetched_at, published_at, source, markdown, truncated, served_at, program
+             FROM evidence WHERE id = ?1 AND workspace = ?2",
+            params![id, workspace],
+            map_evidence_row,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Latest evidence summaries for one workspace (fetched_at DESC),
+    /// with the total row count for the same filter.
+    pub fn evidence_list(
+        &self,
+        workspace: &str,
+        limit: u32,
+        since: Option<i64>,
+    ) -> Result<(Vec<EvidenceSummary>, usize), String> {
+        let Ok(conn) = self.conn.lock() else { return Ok((Vec::new(), 0)) };
+        let since_clause = match since {
+            Some(_) => " AND fetched_at > ?2",
+            None => "",
+        };
+        let total: i64 = if since.is_some() {
+            conn.query_row(
+                &format!(
+                    "SELECT count(*) FROM evidence WHERE workspace = ?1{}",
+                    since_clause
+                ),
+                params![workspace, since.unwrap_or(0)],
+                |r| r.get(0),
+            )
+        } else {
+            conn.query_row(
+                "SELECT count(*) FROM evidence WHERE workspace = ?1",
+                params![workspace],
+                |r| r.get(0),
+            )
+        }
+        .unwrap_or(0);
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT id, url, title, snippet, fetched_at, published_at
+                 FROM evidence WHERE workspace = ?1{}
+                 ORDER BY fetched_at DESC, id DESC LIMIT ?{}",
+                since_clause,
+                if since.is_some() { 3 } else { 2 }
+            ))
+            .map_err(|e| format!("evidence list prepare failed: {}", e))?;
+        let map_row = |r: &rusqlite::Row| -> rusqlite::Result<EvidenceSummary> {
+            Ok(EvidenceSummary {
+                id: r.get(0)?,
+                url: r.get(1)?,
+                title: r.get(2)?,
+                snippet: r.get(3)?,
+                fetched_at: r.get(4)?,
+                published_at: r.get(5)?,
+            })
+        };
+        let rows = if since.is_some() {
+            stmt.query_map(params![workspace, since.unwrap_or(0), limit], map_row)
+        } else {
+            stmt.query_map(params![workspace, limit], map_row)
+        }
+        .map_err(|e| format!("evidence list failed: {}", e))?
+        .filter_map(|r| r.ok())
+        .collect();
+        Ok((rows, total as usize))
+    }
+
+    /// FTS5 search over title + snippet + markdown, ALWAYS scoped to one
+    /// workspace. The raw query is treated as a single phrase (embedded
+    /// double quotes doubled for escape) so user input can never break
+    /// the MATCH syntax. Returns (summaries, total).
+    pub fn evidence_search(
+        &self,
+        workspace: &str,
+        query: &str,
+        limit: u32,
+    ) -> Result<(Vec<EvidenceSummary>, usize), String> {
+        let phrase = format!("\"{}\"", query.replace('"', "\"\""));
+        let Ok(conn) = self.conn.lock() else { return Ok((Vec::new(), 0)) };
+        let total: i64 = conn
+            .query_row(
+                "SELECT count(*)
+                 FROM evidence e JOIN evidence_fts f ON e.rowid = f.rowid
+                 WHERE evidence_fts MATCH ?1 AND e.workspace = ?2",
+                params![phrase, workspace],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("evidence fts count failed: {}", e))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT e.id, e.url, e.title, e.snippet, e.fetched_at, e.published_at
+                 FROM evidence e JOIN evidence_fts f ON e.rowid = f.rowid
+                 WHERE evidence_fts MATCH ?1 AND e.workspace = ?2
+                 ORDER BY e.fetched_at DESC, e.id DESC LIMIT ?3",
+            )
+            .map_err(|e| format!("evidence fts prepare failed: {}", e))?;
+        let rows: Vec<EvidenceSummary> = stmt
+            .query_map(params![phrase, workspace, limit], |r| {
+                Ok(EvidenceSummary {
+                    id: r.get(0)?,
+                    url: r.get(1)?,
+                    title: r.get(2)?,
+                    snippet: r.get(3)?,
+                    fetched_at: r.get(4)?,
+                    published_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| format!("evidence fts failed: {}", e))?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok((rows, total as usize))
+    }
+
+    /// Update ONLY the title and/or snippet of one evidence row,
+    /// workspace-scoped (metadata correction). `None` leaves the field
+    /// unchanged; `Some(v)` sets it (an empty string clears the value).
+    /// The evidence_au trigger keeps evidence_fts in sync. Returns
+    /// false when no row matched (unknown id OR another workspace's
+    /// evidence — indistinguishable by design).
+    /// Update evidence metadata (title/snippet/program tag), scoped to
+    /// one workspace. `program`: None = leave unchanged, Some("") =
+    /// CLEAR the tag (untagged), Some(p) = set the tag. Id, url,
+    /// markdown and content_hash are never touched.
+    pub fn evidence_update_meta(
+        &self,
+        workspace: &str,
+        id: &str,
+        title: Option<&str>,
+        snippet: Option<&str>,
+        program: Option<&str>,
+    ) -> Result<bool, String> {
+        let Ok(conn) = self.conn.lock() else { return Ok(false) };
+        conn.execute(
+            "UPDATE evidence SET
+                 title   = COALESCE(?1, title),
+                 snippet = COALESCE(?2, snippet),
+                 program = CASE WHEN ?3 IS NULL THEN program
+                                WHEN ?3 = ''  THEN NULL
+                                ELSE ?3 END
+             WHERE id = ?4 AND workspace = ?5",
+            params![title, snippet, program, id, workspace],
+        )
+        .map(|n| n > 0)
+        .map_err(|e| format!("evidence meta update failed: {}", e))
+    }
+
+    /// Delete one evidence row (workspace-scoped) unless a finding in
+    /// the SAME workspace still cites it via its evidence_ids JSON
+    /// array. The reference check and the delete run in ONE transaction
+    /// so they cannot race; the evidence_ad trigger removes the FTS
+    /// row. Monitors and program scopes do not store evidence ids
+    /// (only URLs), so only findings are checked.
+    pub fn evidence_delete(
+        &self,
+        workspace: &str,
+        id: &str,
+    ) -> Result<EvidenceDeleteOutcome, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("cannot begin tx: {}", e))?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM evidence WHERE id = ?1 AND workspace = ?2",
+                params![id, workspace],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("evidence select failed: {}", e))?;
+        if exists.is_none() {
+            return Ok(EvidenceDeleteOutcome::NotFound);
+        }
+        let mut refs = 0usize;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT evidence_ids FROM findings
+                     WHERE workspace = ?1 AND evidence_ids IS NOT NULL",
+                )
+                .map_err(|e| format!("finding refs prepare failed: {}", e))?;
+            let rows = stmt
+                .query_map(params![workspace], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("finding refs query failed: {}", e))?;
+            for row in rows {
+                let json = row.map_err(|e| format!("finding refs row failed: {}", e))?;
+                let cites = serde_json::from_str::<Vec<String>>(&json)
+                    .map(|ids| ids.iter().any(|e| e == id))
+                    .unwrap_or(false);
+                if cites {
+                    refs += 1;
+                }
+            }
+        }
+        if refs > 0 {
+            return Ok(EvidenceDeleteOutcome::ReferencedByFindings(refs));
+        }
+        tx.execute(
+            "DELETE FROM evidence WHERE id = ?1 AND workspace = ?2",
+            params![id, workspace],
+        )
+        .map_err(|e| format!("evidence delete failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("evidence delete commit failed: {}", e))?;
+        Ok(EvidenceDeleteOutcome::Deleted)
+    }
+
+    // -----------------------------------------------------------------------
+    // Audit events (Tugas 3 P1: who accessed/exported which evidence
+    // version, when — never the content itself)
+    // -----------------------------------------------------------------------
+
+    /// Record one audit event. Deliberately stores NO evidence content
+    /// (no title/snippet/markdown/url): the audit log answers who/what/
+    /// when, never what the evidence said.
+    pub fn audit_event_put(
+        &self,
+        workspace: &str,
+        evidence_id: &str,
+        action: &str,
+        agent: &str,
+    ) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let now = now_secs() as i64;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!(
+            "ae_{}",
+            &Self::sha256_hex(
+                format!("{}|{}|{}|{}|{}", workspace, evidence_id, action, agent, nonce).as_bytes()
+            )[..12]
+        );
+        conn.execute(
+            "INSERT INTO audit_events (id, workspace, evidence_id, action, agent, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, workspace, evidence_id, action, agent, now],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("audit insert failed: {}", e))
+    }
+
+    /// Audit events for one workspace (at DESC), optionally filtered to
+    /// one evidence id. Returns (events, total) for the same filter.
+    pub fn audit_event_list(
+        &self,
+        workspace: &str,
+        evidence_id: Option<&str>,
+        limit: u32,
+        since: Option<i64>,
+    ) -> Result<(Vec<AuditEvent>, usize), String> {
+        let Ok(conn) = self.conn.lock() else { return Ok((Vec::new(), 0)) };
+        // One explicit query per filter shape: the placeholder numbering
+        // stays in lock-step with the bound parameters.
+        let select_from =
+            "SELECT id, workspace, evidence_id, action, agent, at
+             FROM audit_events WHERE workspace = ?1";
+        let order_limit = " ORDER BY at DESC, id DESC";
+        let (rows, total): (Vec<_>, i64) = match (evidence_id, since) {
+            (None, None) => {
+                let total: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM audit_events WHERE workspace = ?1",
+                        params![workspace],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let rows = Self::audit_select(
+                    &conn,
+                    &format!("{}{} LIMIT ?2", select_from, order_limit),
+                    params![workspace, limit],
+                )?;
+                (rows, total)
+            }
+            (Some(ev), None) => {
+                let total: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM audit_events
+                         WHERE workspace = ?1 AND evidence_id = ?2",
+                        params![workspace, ev],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let rows = Self::audit_select(
+                    &conn,
+                    &format!(
+                        "{} AND evidence_id = ?2{} LIMIT ?3",
+                        select_from, order_limit
+                    ),
+                    params![workspace, ev, limit],
+                )?;
+                (rows, total)
+            }
+            (None, Some(since)) => {
+                let total: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM audit_events
+                         WHERE workspace = ?1 AND at > ?2",
+                        params![workspace, since],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let rows = Self::audit_select(
+                    &conn,
+                    &format!("{} AND at > ?2{} LIMIT ?3", select_from, order_limit),
+                    params![workspace, since, limit],
+                )?;
+                (rows, total)
+            }
+            (Some(ev), Some(since)) => {
+                let total: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM audit_events
+                         WHERE workspace = ?1 AND evidence_id = ?2 AND at > ?3",
+                        params![workspace, ev, since],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let rows = Self::audit_select(
+                    &conn,
+                    &format!(
+                        "{} AND evidence_id = ?2 AND at > ?3{} LIMIT ?4",
+                        select_from, order_limit
+                    ),
+                    params![workspace, ev, since, limit],
+                )?;
+                (rows, total)
+            }
+        };
+        Ok((rows, total as usize))
+    }
+
+    /// Run one audit-events select and map every row.
+    fn audit_select<P: rusqlite::Params>(
+        conn: &Connection,
+        sql: &str,
+        params: P,
+    ) -> Result<Vec<AuditEvent>, String> {
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|e| format!("audit select failed: {}", e))?;
+        let rows = stmt
+            .query_map(params, map_audit_row)
+            .map_err(|e| format!("audit query failed: {}", e))?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row.map_err(|e| format!("audit row failed: {}", e))?);
+        }
+        Ok(events)
+    }
+
+    // -----------------------------------------------------------------------
+    // Retention (Tugas 3 P1: per-program retention — NIST SP 800-92
+    // disposition + GDPR Art. 5 storage limitation)
+    // -----------------------------------------------------------------------
+
+    /// Create or update the retention policy of ONE program in ONE
+    /// workspace (retention is per program, never one global number).
+    /// Dates are only set by close/sweep — updating the policy never
+    /// rewrites history.
+    pub fn retention_policy_put(
+        &self,
+        workspace: &str,
+        program: &str,
+        retention_days: i64,
+        backup_days: i64,
+    ) -> Result<RetentionPolicy, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let now = now_secs() as i64;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!(
+            "ret_{}",
+            &Self::sha256_hex(format!("{}|{}|{}", workspace, program, nonce).as_bytes())[..12]
+        );
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("cannot begin tx: {}", e))?;
+        tx.execute(
+            "INSERT INTO retention_policies
+                 (id, workspace, program, retention_days, backup_days,
+                  closed_at, expires_at, backup_expires_at, purged_at,
+                  created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, NULL, ?6, ?6)
+             ON CONFLICT(workspace, program) DO UPDATE SET
+                 retention_days = excluded.retention_days,
+                 backup_days   = excluded.backup_days,
+                 updated_at    = excluded.updated_at",
+            params![id, workspace, program, retention_days, backup_days, now],
+        )
+        .map_err(|e| format!("retention upsert failed: {}", e))?;
+        let policy = tx
+            .query_row(
+                "SELECT id, workspace, program, retention_days, backup_days,
+                        closed_at, expires_at, backup_expires_at, purged_at,
+                        created_at, updated_at
+                 FROM retention_policies WHERE workspace = ?1 AND program = ?2",
+                params![workspace, program],
+                map_retention_row,
+            )
+            .map_err(|e| format!("retention select failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("retention commit failed: {}", e))?;
+        Ok(policy)
+    }
+
+    /// One policy by workspace + program, or None.
+    pub fn retention_policy_get(
+        &self,
+        workspace: &str,
+        program: &str,
+    ) -> Option<RetentionPolicy> {
+        let Ok(conn) = self.conn.lock() else { return None };
+        conn.query_row(
+            "SELECT id, workspace, program, retention_days, backup_days,
+                    closed_at, expires_at, backup_expires_at, purged_at,
+                    created_at, updated_at
+             FROM retention_policies WHERE workspace = ?1 AND program = ?2",
+            params![workspace, program],
+            map_retention_row,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// All policies of one workspace (created_at ASC).
+    pub fn retention_policy_list(&self, workspace: &str) -> Result<Vec<RetentionPolicy>, String> {
+        let Ok(conn) = self.conn.lock() else { return Ok(Vec::new()) };
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, workspace, program, retention_days, backup_days,
+                        closed_at, expires_at, backup_expires_at, purged_at,
+                        created_at, updated_at
+                 FROM retention_policies WHERE workspace = ?1
+                 ORDER BY created_at ASC, id ASC",
+            )
+            .map_err(|e| format!("retention list prepare failed: {}", e))?;
+        let rows = stmt
+            .query_map(params![workspace], map_retention_row)
+            .map_err(|e| format!("retention list query failed: {}", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("retention list row failed: {}", e))?);
+        }
+        Ok(out)
+    }
+
+    /// Close the case of one program: stamps closed_at and derives
+    /// expires_at = closed_at + retention_days and backup_expires_at =
+    /// expires_at + backup_days (the date by which backups must be
+    /// dropped). Only valid once (a closed case stays closed). Returns
+    /// the updated policy. None = no such policy in this workspace.
+    pub fn retention_close(
+        &self,
+        workspace: &str,
+        program: &str,
+    ) -> Result<RetentionCloseOutcome, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let now = now_secs() as i64;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("cannot begin tx: {}", e))?;
+        let days: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT retention_days, backup_days
+                 FROM retention_policies
+                 WHERE workspace = ?1 AND program = ?2",
+                params![workspace, program],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("retention select failed: {}", e))?;
+        let Some((retention_days, backup_days)) = days else {
+            return Ok(RetentionCloseOutcome::NotFound);
+        };
+        let expires_at = now + retention_days * 86_400;
+        let backup_expires_at = expires_at + backup_days * 86_400;
+        let updated = tx
+            .execute(
+                "UPDATE retention_policies
+                 SET closed_at = ?3, expires_at = ?4, backup_expires_at = ?5,
+                     updated_at = ?3
+                 WHERE workspace = ?1 AND program = ?2 AND closed_at IS NULL",
+                params![workspace, program, now, expires_at, backup_expires_at],
+            )
+            .map_err(|e| format!("retention close failed: {}", e))?;
+        if updated == 0 {
+            // The row exists (selected above) but is already closed.
+            return Ok(RetentionCloseOutcome::AlreadyClosed);
+        }
+        let policy = tx
+            .query_row(
+                "SELECT id, workspace, program, retention_days, backup_days,
+                        closed_at, expires_at, backup_expires_at, purged_at,
+                        created_at, updated_at
+                 FROM retention_policies WHERE workspace = ?1 AND program = ?2",
+                params![workspace, program],
+                map_retention_row,
+            )
+            .map_err(|e| format!("retention select failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("retention commit failed: {}", e))?;
+        Ok(RetentionCloseOutcome::Closed(policy))
+    }
+
+    /// Retention sweep (manual, like every other maintenance action in
+    /// this gateway — no scheduler): for every CLOSED, EXPIRED, not yet
+    /// purged policy of this workspace, delete its program-tagged
+    /// evidence plus the derivatives (FTS rows follow via the evidence_ad
+    /// trigger; fetch_cache rows of the same URLs go too). Evidence
+    /// still cited by a finding in the same workspace is KEPT and
+    /// counted (same rule as manual DELETE — findings are never
+    /// silently broken); the sweep retries it next time. Each purge is
+    /// recorded as a retention_purge audit event per evidence id, and
+    /// purged_at stamps the policy ONLY when no evidence was skipped
+    /// (a skipped policy is retried, B4, gateway-test 2026-11-30).
+    /// Returns one record per swept policy (policies not yet expired
+    /// are not swept at all).
+    pub fn retention_sweep(
+        &self,
+        workspace: &str,
+        agent: &str,
+    ) -> Result<Vec<RetentionPurge>, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let now = now_secs() as i64;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("cannot begin tx: {}", e))?;
+        let mut programs: Vec<String> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT program FROM retention_policies
+                     WHERE workspace = ?1 AND closed_at IS NOT NULL
+                       AND expires_at IS NOT NULL AND expires_at <= ?2
+                       AND purged_at IS NULL",
+                )
+                .map_err(|e| format!("retention sweep prepare failed: {}", e))?;
+            let rows = stmt
+                .query_map(params![workspace, now], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("retention sweep query failed: {}", e))?;
+            for row in rows {
+                programs.push(row.map_err(|e| format!("retention sweep row failed: {}", e))?);
+            }
+        }
+        let mut purges = Vec::with_capacity(programs.len());
+        for program in &programs {
+            let mut ids: Vec<(String, String)> = Vec::new(); // (id, url)
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, url FROM evidence
+                         WHERE workspace = ?1 AND program = ?2",
+                    )
+                    .map_err(|e| format!("retention evidence prepare failed: {}", e))?;
+                let rows = stmt
+                    .query_map(params![workspace, program], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| format!("retention evidence query failed: {}", e))?;
+                for row in rows {
+                    ids.push(row.map_err(|e| format!("retention evidence row failed: {}", e))?);
+                }
+            }
+            let mut purged = 0usize;
+            let mut skipped = 0usize;
+            let mut cache_deleted = 0usize;
+            for (ev_id, url) in &ids {
+                // Same reference rule as manual DELETE: while a finding
+                // in this workspace still cites the evidence, keep it.
+                let mut refs = 0usize;
+                {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT evidence_ids FROM findings
+                             WHERE workspace = ?1 AND evidence_ids IS NOT NULL",
+                        )
+                        .map_err(|e| format!("finding refs prepare failed: {}", e))?;
+                    let rows = stmt
+                        .query_map(params![workspace], |r| r.get::<_, String>(0))
+                        .map_err(|e| format!("finding refs query failed: {}", e))?;
+                    for row in rows {
+                        let json =
+                            row.map_err(|e| format!("finding refs row failed: {}", e))?;
+                        let cites = serde_json::from_str::<Vec<String>>(&json)
+                            .map(|found| found.iter().any(|e| e == ev_id))
+                            .unwrap_or(false);
+                        if cites {
+                            refs += 1;
+                        }
+                    }
+                }
+                if refs > 0 {
+                    skipped += 1;
+                    continue;
+                }
+                tx.execute(
+                    "DELETE FROM evidence WHERE id = ?1 AND workspace = ?2",
+                    params![ev_id, workspace],
+                )
+                .map_err(|e| format!("retention evidence delete failed: {}", e))?;
+                // Derivative in the cache layer: the same URL's cached
+                // fetch is a copy of the purged evidence content.
+                let deleted = tx
+                    .execute("DELETE FROM fetch_cache WHERE url = ?1", params![url])
+                    .map_err(|e| format!("retention cache delete failed: {}", e))?;
+                cache_deleted += deleted;
+                // Audit: who purged which evidence when (no content).
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let audit_id = format!(
+                    "ae_{}",
+                    &Self::sha256_hex(
+                        format!("{}|{}|retention_purge|{}|{}", workspace, ev_id, agent, nonce)
+                            .as_bytes()
+                    )[..12]
+                );
+                tx.execute(
+                    "INSERT INTO audit_events (id, workspace, evidence_id, action, agent, at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![audit_id, workspace, ev_id, AUDIT_ACTION_RETENTION_PURGE, agent, now],
+                )
+                .map_err(|e| format!("retention audit insert failed: {}", e))?;
+                purged += 1;
+            }
+            // B4, gateway-test 2026-11-30: stamp purged_at ONLY when
+            // nothing was skipped — evidence held back by a finding
+            // reference must be RETRIED by the next sweep (the promise
+            // in this type's own doc), so a policy with skipped
+            // evidence stays eligible until its references are gone.
+            if skipped == 0 {
+                tx.execute(
+                    "UPDATE retention_policies SET purged_at = ?3, updated_at = ?3
+                     WHERE workspace = ?1 AND program = ?2",
+                    params![workspace, program, now],
+                )
+                .map_err(|e| format!("retention purge stamp failed: {}", e))?;
+            }
+            purges.push(RetentionPurge {
+                program: program.clone(),
+                purged_evidence: purged,
+                skipped_referenced: skipped,
+                cache_deleted,
+                purged_at: now,
+            });
+        }
+        tx.commit()
+            .map_err(|e| format!("retention sweep commit failed: {}", e))?;
+        Ok(purges)
+    }
+
+    // -----------------------------------------------------------------------
+    // Monitors (Fable phase 1: manual checks only)
+    // -----------------------------------------------------------------------
+
+    /// Register a monitored URL for `workspace`. Fails when the workspace
+    /// already has MONITOR_CAP_PER_WORKSPACE monitors.
+    pub fn monitor_add(
+        &self,
+        workspace: &str,
+        url: &str,
+        label: Option<&str>,
+        check_interval_s: Option<i64>,
+        ignore_pattern: Option<&str>,
+    ) -> Result<Monitor, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("cannot begin tx: {}", e))?;
+        let count: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM monitors WHERE workspace = ?1",
+                params![workspace],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("monitor count failed: {}", e))?;
+        if count >= MONITOR_CAP_PER_WORKSPACE {
+            return Err(format!(
+                "monitor cap reached (max {} per workspace)",
+                MONITOR_CAP_PER_WORKSPACE
+            ));
+        }
+        let now = now_secs() as i64;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!(
+            "mon_{}",
+            &Self::sha256_hex(format!("{}|{}|{}", workspace, url, nonce).as_bytes())[..12]
+        );
+        tx.execute(
+            "INSERT INTO monitors
+                 (id, workspace, url, label, last_hash, last_checked_at,
+                  last_changed, created_at, check_interval_s, ignore_pattern)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, ?5, ?6, ?7)",
+            params![id, workspace, url, label, now, check_interval_s, ignore_pattern],
+        )
+        .map_err(|e| format!("monitor insert failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("monitor commit failed: {}", e))?;
+        Ok(Monitor {
+            id,
+            workspace: workspace.to_string(),
+            url: url.to_string(),
+            label: label.map(|s| s.to_string()),
+            last_hash: None,
+            last_checked_at: None,
+            last_changed: None,
+            created_at: now,
+            check_interval_s,
+            ignore_pattern: ignore_pattern.map(|s| s.to_string()),
+            last_evidence_id: None,
+        })
+    }
+
+    /// All monitors for one workspace (created_at ASC).
+    pub fn monitor_list(&self, workspace: &str) -> Vec<Monitor> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, workspace, url, label, last_hash, last_checked_at,
+                    last_changed, created_at, check_interval_s,
+                    ignore_pattern, last_evidence_id
+             FROM monitors WHERE workspace = ?1 ORDER BY created_at, id",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![workspace], |r| {
+            Ok(Monitor {
+                id: r.get(0)?,
+                workspace: r.get(1)?,
+                url: r.get(2)?,
+                label: r.get(3)?,
+                last_hash: r.get(4)?,
+                last_checked_at: r.get(5)?,
+                last_changed: r.get::<_, Option<i64>>(6)?.map(|v| v != 0),
+                created_at: r.get(7)?,
+                check_interval_s: r.get(8)?,
+                ignore_pattern: r.get(9)?,
+                last_evidence_id: r.get(10)?,
+            })
+        })
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+    }
+
+    /// One monitor, scoped to `workspace`.
+    pub fn monitor_get(&self, workspace: &str, id: &str) -> Option<Monitor> {
+        self.monitor_list(workspace)
+            .into_iter()
+            .find(|m| m.id == id)
+    }
+
+    /// Record the result of a successful manual check: the new content
+    /// hash, the check time, whether the content changed, and the
+    /// evidence id of this check's capture (the "old" side of the next
+    /// check's diff).
+    pub fn monitor_record_check(
+        &self,
+        id: &str,
+        new_hash: &str,
+        checked_at: i64,
+        changed: bool,
+        new_evidence_id: Option<&str>,
+    ) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "UPDATE monitors SET last_hash = ?1, last_checked_at = ?2, last_changed = ?3,
+                 last_evidence_id = COALESCE(?4, last_evidence_id)
+             WHERE id = ?5",
+            params![new_hash, checked_at, changed as i64, new_evidence_id, id],
+        );
+    }
+
+    /// Delete one monitor (scoped to its workspace). True when a row was
+    /// removed.
+    pub fn monitor_delete(&self, workspace: &str, id: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute(
+            "DELETE FROM monitors WHERE id = ?1 AND workspace = ?2",
+            params![id, workspace],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    // -----------------------------------------------------------------------
+    // Triage (Fable phase 2: scopes, advisories, findings, KEV cache)
+    // -----------------------------------------------------------------------
+
+    /// Scope id: `scp_` + first 12 hex of SHA-256(workspace:url) — the
+    /// same program URL in the same workspace maps to the SAME snapshot
+    /// row (refreshed in place on re-fetch).
+    pub fn scope_id(workspace: &str, url: &str) -> String {
+        format!(
+            "scp_{}",
+            &Self::sha256_hex(format!("{}:{}", workspace, url).as_bytes())[..12]
+        )
+    }
+
+    /// Insert or refresh a program scope snapshot (upsert on id). The
+    /// parsed fields stay NULL when the page did not clearly present
+    /// them — nothing is ever guessed; raw_markdown keeps the page
+    /// exactly as fetched.
+    pub fn scope_put(
+        &self,
+        workspace: &str,
+        program_name: Option<&str>,
+        url: &str,
+        scope_in: Option<&str>,
+        scope_out: Option<&str>,
+        restrictions: Option<&str>,
+        raw_markdown: &str,
+        content_hash: &str,
+        permission_label: &str,
+    ) -> Result<Scope, String> {
+        let id = Self::scope_id(workspace, url);
+        let fetched_at = now_secs() as i64;
+        let Ok(conn) = self.conn.lock() else {
+            return Err("db lock poisoned".to_string());
+        };
+        conn.execute(
+            "INSERT INTO program_scopes
+                 (id, workspace, program_name, url, fetched_at, scope_in,
+                  scope_out, restrictions, raw_markdown, content_hash,
+                  permission_label)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                 program_name    = excluded.program_name,
+                 fetched_at      = excluded.fetched_at,
+                 scope_in        = excluded.scope_in,
+                 scope_out       = excluded.scope_out,
+                 restrictions   = excluded.restrictions,
+                 raw_markdown    = excluded.raw_markdown,
+                 content_hash    = excluded.content_hash,
+                 permission_label = excluded.permission_label",
+            params![
+                id, workspace, program_name, url, fetched_at, scope_in,
+                scope_out, restrictions, raw_markdown, content_hash,
+                permission_label
+            ],
+        )
+        .map_err(|e| format!("scope insert failed: {}", e))?;
+        Ok(Scope {
+            id,
+            workspace: workspace.to_string(),
+            program_name: program_name.map(|s| s.to_string()),
+            url: url.to_string(),
+            fetched_at,
+            scope_in: scope_in.map(|s| s.to_string()),
+            scope_out: scope_out.map(|s| s.to_string()),
+            restrictions: restrictions.map(|s| s.to_string()),
+            raw_markdown: raw_markdown.to_string(),
+            content_hash: content_hash.to_string(),
+            permission_label: permission_label.to_string(),
+        })
+    }
+
+    /// All scope snapshots for one workspace (fetched_at DESC).
+    pub fn scope_list(&self, workspace: &str) -> Vec<Scope> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, workspace, program_name, url, fetched_at, scope_in,
+                    scope_out, restrictions, raw_markdown, content_hash,
+                    permission_label
+             FROM program_scopes WHERE workspace = ?1
+             ORDER BY fetched_at DESC, id",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![workspace], map_scope_row)
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// One scope snapshot, scoped to its workspace.
+    pub fn scope_get(&self, workspace: &str, id: &str) -> Option<Scope> {
+        let Ok(conn) = self.conn.lock() else { return None };
+        conn.query_row(
+            "SELECT id, workspace, program_name, url, fetched_at, scope_in,
+                    scope_out, restrictions, raw_markdown, content_hash,
+                    permission_label
+             FROM program_scopes WHERE id = ?1 AND workspace = ?2",
+            params![id, workspace],
+            map_scope_row,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Delete one scope snapshot (workspace-scoped). True when removed.
+    pub fn scope_delete(&self, workspace: &str, id: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute(
+            "DELETE FROM program_scopes WHERE id = ?1 AND workspace = ?2",
+            params![id, workspace],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    // -----------------------------------------------------------------------
+    // Disclosure cases (Tugas 4 / P1: CVD tracking per laporan)
+    // -----------------------------------------------------------------------
+
+    /// Disclosure case id: `dsc_` + first 12 hex of SHA-256 of the
+    /// case identity + a nonce (two identical reports tracked as two
+    /// submissions stay distinct).
+    pub fn disclosure_case_id(workspace: &str, channel: &str, report_ref: &str) -> String {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!(
+            "dsc_{}",
+            &Self::sha256_hex(
+                format!("{}|{}|{}|{}", workspace, channel, report_ref, nonce).as_bytes()
+            )[..12]
+        )
+    }
+
+    /// Insert a new disclosure case (status starts at "draf siap").
+    pub fn disclosure_case_add(
+        &self,
+        workspace: &str,
+        channel: &str,
+        program: Option<&str>,
+        title: Option<&str>,
+        report_ref: Option<&str>,
+        report_id: Option<&str>,
+        version: &str,
+    ) -> Result<DisclosureCase, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let now = now_secs() as i64;
+        let id = Self::disclosure_case_id(workspace, channel, report_ref.unwrap_or(""));
+        conn.execute(
+            "INSERT INTO disclosure_cases
+                 (id, workspace, channel, program, title, report_ref,
+                  report_id, status, version, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+            params![
+                id,
+                workspace,
+                channel,
+                program,
+                title,
+                report_ref,
+                report_id,
+                crate::triage::DISCLOSURE_STATUS_DRAFT_READY,
+                version,
+                now
+            ],
+        )
+        .map_err(|e| format!("disclosure case insert failed: {}", e))?;
+        Ok(DisclosureCase {
+            id,
+            workspace: workspace.to_string(),
+            channel: channel.to_string(),
+            program: program.map(|s| s.to_string()),
+            title: title.map(|s| s.to_string()),
+            report_ref: report_ref.map(|s| s.to_string()),
+            report_id: report_id.map(|s| s.to_string()),
+            status: crate::triage::DISCLOSURE_STATUS_DRAFT_READY.to_string(),
+            version: version.to_string(),
+            consented_version: None,
+            consented_by: None,
+            consented_at: None,
+            closed_automatically: false,
+            policy_permits: None,
+            policy_note: None,
+            policy_checked_at: None,
+            submitted_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    /// One disclosure case, scoped to `workspace`.
+    pub fn disclosure_case_get(&self, workspace: &str, id: &str) -> Option<DisclosureCase> {
+        let Ok(conn) = self.conn.lock() else { return None };
+        conn.query_row(
+            &format!(
+                "SELECT {} FROM disclosure_cases WHERE id = ?1 AND workspace = ?2",
+                DISCLOSURE_COLS
+            ),
+            params![id, workspace],
+            map_disclosure_row,
+        )
+        .ok()
+    }
+
+    /// All disclosure cases for one workspace (created_at ASC),
+    /// optionally filtered by status and/or channel.
+    pub fn disclosure_case_list(
+        &self,
+        workspace: &str,
+        status: Option<&str>,
+        channel: Option<&str>,
+    ) -> Vec<DisclosureCase> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut stmt) = conn.prepare(&format!(
+            "SELECT {} FROM disclosure_cases
+             WHERE workspace = ?1 AND (?2 IS NULL OR status = ?2)
+               AND (?3 IS NULL OR channel = ?3)
+             ORDER BY created_at, id",
+            DISCLOSURE_COLS
+        )) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![workspace, status, channel], map_disclosure_row)
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Persist the mutable fields of one disclosure case (the id,
+    /// workspace and created_at never change). True when a row in
+    /// this workspace was updated.
+    pub fn disclosure_case_update(&self, case: &DisclosureCase) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false };
+        conn.execute(
+            "UPDATE disclosure_cases SET
+                 program = ?1, title = ?2, report_ref = ?3, report_id = ?4,
+                 status = ?5, version = ?6, consented_version = ?7,
+                 consented_by = ?8, consented_at = ?9,
+                 closed_automatically = ?10, policy_permits = ?11,
+                 policy_note = ?12, policy_checked_at = ?13,
+                 submitted_at = ?14, updated_at = ?15
+             WHERE id = ?16 AND workspace = ?17",
+            params![
+                case.program,
+                case.title,
+                case.report_ref,
+                case.report_id,
+                case.status,
+                case.version,
+                case.consented_version,
+                case.consented_by,
+                case.consented_at,
+                case.closed_automatically as i64,
+                case.policy_permits.map(|v| v as i64),
+                case.policy_note,
+                case.policy_checked_at,
+                case.submitted_at,
+                case.updated_at,
+                case.id,
+                case.workspace,
+            ],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    // ------------------------------------------------------------------
+    // Policy versions + authorization reviews (P0 policy-versions)
+    // ------------------------------------------------------------------
+
+    /// Policy version row id: `polv_` + 12 hex of
+    /// SHA-256(workspace:program_name) — ONE row per program per
+    /// workspace, upserted on every capture (the row always mirrors the
+    /// LATEST captured version; the transition verdict lives in
+    /// `status`, computed by the caller against the row it replaces).
+    pub fn policy_version_id(workspace: &str, program_name: &str) -> String {
+        format!(
+            "polv_{}",
+            &Self::sha256_hex(format!("{}:{}", workspace, program_name).as_bytes())[..12]
+        )
+    }
+
+    /// Authorization review row id: `rev_` + 12 hex of
+    /// SHA-256(workspace:program:reason) — the stable id of the FIRST
+    /// review row of a (program, reason). Later occurrences (after a
+    /// human resolved that row) open NEW rows with fresh ids: one
+    /// review row per capture, resolved rows are never overwritten
+    /// (B6, gateway-test 2026-11-30).
+    pub fn authorization_review_id(workspace: &str, program_name: &str, reason: &str) -> String {
+        format!(
+            "rev_{}",
+            &Self::sha256_hex(
+                format!("{}:{}:{}", workspace, program_name, reason).as_bytes()
+            )[..12]
+        )
+    }
+
+    /// Upsert the latest policy version for one program. `status` is the
+    /// capture-time verdict computed by the caller (current / changed /
+    /// truncated / ambiguous); `complete` is None for captures whose
+    /// truncation flag is unknown (legacy, never claimed complete).
+    #[allow(clippy::too_many_arguments)]
+    pub fn policy_version_put(
+        &self,
+        workspace: &str,
+        program_name: &str,
+        source_url: &str,
+        fetched_at: i64,
+        rule_version: &str,
+        content_hash: &str,
+        complete: Option<bool>,
+        status: &str,
+        raw_markdown: &str,
+        rule_text: Option<&str>,
+    ) -> Result<PolicyVersion, String> {
+        let id = Self::policy_version_id(workspace, program_name);
+        let created_at = now_secs() as i64;
+        let Ok(conn) = self.conn.lock() else {
+            return Err("db lock poisoned".to_string());
+        };
+        // B5, gateway-test 2026-11-30: a re-capture WITHOUT the `rule`
+        // field keeps the rule recorded earlier — refreshing a policy
+        // must never erase the verbatim rule text.
+        let previous_rule_text: Option<Option<String>> = conn
+            .query_row(
+                "SELECT rule_text FROM policy_versions WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("policy version select failed: {}", e))?;
+        let rule_text = rule_text
+            .map(|s| s.to_string())
+            .or(previous_rule_text.flatten());
+        conn.execute(
+            "INSERT INTO policy_versions
+                 (id, workspace, program_name, source_url, fetched_at,
+                  rule_version, content_hash, complete, status,
+                  raw_markdown, rule_text, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                 source_url   = excluded.source_url,
+                 fetched_at   = excluded.fetched_at,
+                 rule_version = excluded.rule_version,
+                 content_hash = excluded.content_hash,
+                 complete     = excluded.complete,
+                 status       = excluded.status,
+                 raw_markdown = excluded.raw_markdown,
+                 rule_text    = excluded.rule_text,
+                 created_at   = excluded.created_at",
+            params![
+                id,
+                workspace,
+                program_name,
+                source_url,
+                fetched_at,
+                rule_version,
+                content_hash,
+                complete,
+                status,
+                raw_markdown,
+                rule_text.as_deref(),
+                created_at
+            ],
+        )
+        .map_err(|e| format!("policy version insert failed: {}", e))?;
+        Ok(PolicyVersion {
+            id,
+            workspace: workspace.to_string(),
+            program_name: program_name.to_string(),
+            source_url: source_url.to_string(),
+            fetched_at,
+            rule_version: rule_version.to_string(),
+            content_hash: content_hash.to_string(),
+            complete,
+            status: status.to_string(),
+            raw_markdown: raw_markdown.to_string(),
+            rule_text,
+            created_at,
+        })
+    }
+
+    /// All policy versions for one workspace (fetched_at DESC).
+    pub fn policy_version_list(&self, workspace: &str) -> Vec<PolicyVersion> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, workspace, program_name, source_url, fetched_at,
+                    rule_version, content_hash, complete, status,
+                    raw_markdown, rule_text, created_at
+             FROM policy_versions WHERE workspace = ?1
+             ORDER BY fetched_at DESC, id",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![workspace], map_policy_version_row)
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// One policy version (workspace-scoped).
+    pub fn policy_version_get(&self, workspace: &str, id: &str) -> Option<PolicyVersion> {
+        let Ok(conn) = self.conn.lock() else { return None };
+        conn.query_row(
+            "SELECT id, workspace, program_name, source_url, fetched_at,
+                    rule_version, content_hash, complete, status,
+                    raw_markdown, rule_text, created_at
+             FROM policy_versions WHERE id = ?1 AND workspace = ?2",
+            params![id, workspace],
+            map_policy_version_row,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Record one authorization review occurrence for (program,
+    /// reason). ONE ROW PER CAPTURE (B6, gateway-test 2026-11-30):
+    /// the existing PENDING row for the same (program, reason) is
+    /// reused (updated in place, so routine re-captures do not pile
+    /// up duplicates), but a row a human already RESOLVED is NEVER
+    /// overwritten — a new occurrence opens a NEW pending row, so the
+    /// human resolution trail (resolved_at + resolved_note) survives
+    /// routine re-captures and the export gate is held by the new row.
+    pub fn authorization_review_put(
+        &self,
+        workspace: &str,
+        program_name: &str,
+        policy_version_id: &str,
+        reason: &str,
+        source_url: &str,
+    ) -> Result<AuthorizationReview, String> {
+        let base_id = Self::authorization_review_id(workspace, program_name, reason);
+        let created_at = now_secs() as i64;
+        let Ok(conn) = self.conn.lock() else {
+            return Err("db lock poisoned".to_string());
+        };
+        // Reuse the existing PENDING row for the same (program,
+        // reason): its created_at is kept, only the capture it points
+        // at is refreshed.
+        let pending: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT id, created_at FROM authorization_reviews
+                 WHERE workspace = ?1 AND program_name = ?2 AND reason = ?3
+                   AND status = 'pending'
+                 ORDER BY created_at DESC, id LIMIT 1",
+                params![workspace, program_name, reason],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("authorization review select failed: {}", e))?;
+        if let Some((id, row_created_at)) = pending {
+            conn.execute(
+                "UPDATE authorization_reviews
+                 SET policy_version_id = ?2, source_url = ?3
+                 WHERE id = ?1 AND workspace = ?4",
+                params![id, policy_version_id, source_url, workspace],
+            )
+            .map_err(|e| format!("authorization review update failed: {}", e))?;
+            return Ok(AuthorizationReview {
+                id,
+                workspace: workspace.to_string(),
+                program_name: program_name.to_string(),
+                policy_version_id: policy_version_id.to_string(),
+                reason: reason.to_string(),
+                source_url: source_url.to_string(),
+                status: "pending".to_string(),
+                required_action: REVIEW_REQUIRED_ACTION.to_string(),
+                created_at: row_created_at,
+                resolved_at: None,
+                resolved_note: None,
+            });
+        }
+        // No pending row: open a NEW one. The stable base id belongs
+        // to the FIRST row of a (program, reason); later occurrences
+        // (after a resolve) get a fresh id so the resolved row is kept.
+        let base_taken: bool = conn
+            .query_row(
+                "SELECT 1 FROM authorization_reviews WHERE id = ?1",
+                params![base_id],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|e| format!("authorization review select failed: {}", e))?
+            .unwrap_or(false);
+        let id = if base_taken {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!(
+                "rev_{}",
+                &Self::sha256_hex(
+                    format!("{}:{}:{}:{}", workspace, program_name, reason, nonce).as_bytes()
+                )[..12]
+            )
+        } else {
+            base_id
+        };
+        conn.execute(
+            "INSERT INTO authorization_reviews
+                 (id, workspace, program_name, policy_version_id, reason,
+                  source_url, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7)",
+            params![id, workspace, program_name, policy_version_id, reason, source_url, created_at],
+        )
+        .map_err(|e| format!("authorization review insert failed: {}", e))?;
+        Ok(AuthorizationReview {
+            id,
+            workspace: workspace.to_string(),
+            program_name: program_name.to_string(),
+            policy_version_id: policy_version_id.to_string(),
+            reason: reason.to_string(),
+            source_url: source_url.to_string(),
+            status: "pending".to_string(),
+            required_action: REVIEW_REQUIRED_ACTION.to_string(),
+            created_at,
+            resolved_at: None,
+            resolved_note: None,
+        })
+    }
+
+    /// Reviews for one workspace (created_at DESC), optionally filtered
+    /// by status ("pending" | "resolved").
+    pub fn authorization_review_list(
+        &self,
+        workspace: &str,
+        status: Option<&str>,
+    ) -> Vec<AuthorizationReview> {
+        let Ok(conn) = self.conn.lock() else { return Vec::new() };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, workspace, program_name, policy_version_id, reason,
+                    source_url, status, created_at, resolved_at, resolved_note
+             FROM authorization_reviews
+             WHERE workspace = ?1 AND (?2 IS NULL OR status = ?2)
+             ORDER BY created_at DESC, id",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![workspace, status], map_authorization_review_row)
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// One authorization review (workspace-scoped).
+    pub fn authorization_review_get(
+        &self,
+        workspace: &str,
+        id: &str,
+    ) -> Option<AuthorizationReview> {
+        let Ok(conn) = self.conn.lock() else { return None };
+        conn.query_row(
+            "SELECT id, workspace, program_name, policy_version_id, reason,
+                    source_url, status, created_at, resolved_at, resolved_note
+             FROM authorization_reviews WHERE id = ?1 AND workspace = ?2",
+            params![id, workspace],
+            map_authorization_review_row,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Mark one review resolved by a human (workspace-scoped). Only a
+    /// PENDING row can be resolved: resolving an already-resolved row
+    /// is refused (the first resolution is the audit record, B1,
+    /// gateway-test 2026-11-30). Returns the updated row.
+    pub fn authorization_review_resolve(
+        &self,
+        workspace: &str,
+        id: &str,
+        note: Option<&str>,
+    ) -> Result<AuthorizationReview, AuthorizationReviewResolveError> {
+        // Scoped lock: the connection must be RELEASED before the
+        // re-read below locks it again (std Mutex is not reentrant).
+        let updated = {
+            let Ok(conn) = self.conn.lock() else {
+                return Err(AuthorizationReviewResolveError::NotFound);
+            };
+            let resolved_at = now_secs() as i64;
+            conn.execute(
+                "UPDATE authorization_reviews
+                 SET status = 'resolved', resolved_at = ?3, resolved_note = ?4
+                 WHERE id = ?1 AND workspace = ?2 AND status = 'pending'",
+                params![id, workspace, resolved_at, note],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+        };
+        if !updated {
+            return match self.authorization_review_get(workspace, id) {
+                Some(row) => Err(AuthorizationReviewResolveError::AlreadyResolved(row)),
+                None => Err(AuthorizationReviewResolveError::NotFound),
+            };
+        }
+        self.authorization_review_get(workspace, id)
+            .ok_or(AuthorizationReviewResolveError::NotFound)
+    }
+
+    /// How many PENDING reviews one workspace has — the export gate
+    /// (report/draft refuses while any is pending).
+    pub fn authorization_review_pending_count(&self, workspace: &str) -> usize {
+        let Ok(conn) = self.conn.lock() else { return 0 };
+        conn.query_row(
+            "SELECT count(*) FROM authorization_reviews
+             WHERE workspace = ?1 AND status = 'pending'",
+            params![workspace],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(0)
+    }
+
+    /// Advisory row id: `adv_` + 12 hex of SHA-256(workspace:advisory:pkg).
+    pub fn advisory_row_id(workspace: &str, advisory_id: &str, package: &str) -> String {
+        format!(
+            "adv_{}",
+            &Self::sha256_hex(
+                format!("{}:{}:{}", workspace, advisory_id, package).as_bytes()
+            )[..12]
+        )
+    }
+
+    /// Insert or refresh one advisory row (upsert on id; the natural key
+    /// is workspace + advisory_id + package). `aliases` is the JSON array
+    /// of EVERY alias of the advisory (canonical id + raw OSV ids +
+    /// CVE/GHSA aliases) — used for alias dedup and KEV matching.
+    /// `cvss` is the CVSS vector from the OSV detail endpoint (None
+    /// when the advisory has no CVSS severity entry).
+    #[allow(clippy::too_many_arguments)]
+    pub fn advisory_put(
+        &self,
+        workspace: &str,
+        advisory_id: &str,
+        cve_id: Option<&str>,
+        ecosystem: Option<&str>,
+        package: &str,
+        version_range: Option<&str>,
+        severity: Option<&str>,
+        cvss: Option<&str>,
+        summary: Option<&str>,
+        aliases: Option<&str>,
+        source: &str,
+        published_at: Option<&str>,
+    ) -> Result<String, String> {
+        let id = Self::advisory_row_id(workspace, advisory_id, package);
+        let fetched_at = now_secs() as i64;
+        let Ok(conn) = self.conn.lock() else {
+            return Err("db lock poisoned".to_string());
+        };
+        conn.execute(
+            "INSERT INTO advisories
+                 (id, workspace, advisory_id, cve_id, ecosystem, package,
+                  version_range, severity, cvss, summary, aliases, source,
+                  published_at, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET
+                 cve_id       = excluded.cve_id,
+                 ecosystem    = excluded.ecosystem,
+                 version_range = excluded.version_range,
+                 severity     = excluded.severity,
+                 cvss         = excluded.cvss,
+                 summary      = excluded.summary,
+                 aliases      = excluded.aliases,
+                 source       = excluded.source,
+                 published_at = excluded.published_at,
+                 fetched_at   = excluded.fetched_at",
+            params![
+                id, workspace, advisory_id, cve_id, ecosystem, package,
+                version_range, severity, cvss, summary, aliases, source,
+                published_at, fetched_at
+            ],
+        )
+        .map_err(|e| format!("advisory insert failed: {}", e))?;
+        Ok(id)
+    }
+
+    /// Finding id: `fnd_` + 12 hex of SHA-256(workspace:advisory_row:pkg).
+    pub fn finding_id(workspace: &str, advisory_row_id: &str, package: &str) -> String {
+        format!(
+            "fnd_{}",
+            &Self::sha256_hex(
+                format!("{}:{}:{}", workspace, advisory_row_id, package).as_bytes()
+            )[..12]
+        )
+    }
+
+    /// Insert a finding or refresh the existing one. The existing STATUS
+    /// (and evidence_ids) is never reset by a re-scan — a verified
+    /// finding stays verified. Returns (id, current status).
+    ///
+    /// P1 DEDUP / RECONCILIATION: when this workspace already holds
+    /// OTHER findings for the same package + installed_version whose
+    /// advisory shares this one's canonical id (same cve_id, same
+    /// advisory_id, or overlapping aliases — the same alias identity
+    /// `finding_verify` propagates through), they are merged into ONE
+    /// canonical row instead of adding another duplicate. The row whose
+    /// advisory is keyed on the canonical id (CVE first) survives; when
+    /// none is, it is created and the legacy rows are migrated into it
+    /// (see `reconcile_members`). Verified status wins and legacy
+    /// evidence stays attached — reconciliation never downgrades.
+    pub fn finding_put(
+        &self,
+        workspace: &str,
+        advisory_row_id: &str,
+        package: &str,
+        installed_version: &str,
+    ) -> Result<(String, String), String> {
+        let id = Self::finding_id(workspace, advisory_row_id, package);
+        let now = now_secs() as i64;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("cannot begin tx: {}", e))?;
+        // Alias identity of the advisory being put (None when the
+        // advisory row is missing — no reconciliation is possible and
+        // the plain upsert below keeps the legacy behavior).
+        let seed_row: Option<(Option<String>, String, Option<String>)> = tx
+            .query_row(
+                "SELECT cve_id, advisory_id, aliases FROM advisories WHERE id = ?1",
+                params![advisory_row_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| format!("advisory select failed: {}", e))?;
+        let seed: Option<(Option<String>, String, Vec<String>)> =
+            seed_row.map(|(cve, osv, aliases)| {
+                (
+                    cve,
+                    osv,
+                    aliases
+                        .as_deref()
+                        .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+                        .unwrap_or_default(),
+                )
+            });
+        if let Some((cve, osv, aliases)) = seed {
+            // Findings in the same (workspace, package, version) bucket
+            // whose advisory is alias-connected to this one.
+            let members = Self::tx_bucket_members(&tx, workspace, package, installed_version)?;
+            let mut seed_ids: Vec<String> = Vec::with_capacity(aliases.len() + 2);
+            if let Some(c) = &cve {
+                seed_ids.push(c.clone());
+            }
+            seed_ids.push(osv.clone());
+            for a in &aliases {
+                if !seed_ids.contains(a) {
+                    seed_ids.push(a.clone());
+                }
+            }
+            let group: Vec<ReconcileMember> = members
+                .into_iter()
+                .filter(|m| m.alias_set().iter().any(|a| seed_ids.contains(a)))
+                .collect();
+            let has_others = group.iter().any(|m| m.finding_id != id);
+            if has_others {
+                let canonical = crate::triage::canonical_advisory_id(cve.as_deref(), &aliases, &osv);
+                let (fid, status, _) = Self::reconcile_members(
+                    &tx,
+                    workspace,
+                    package,
+                    installed_version,
+                    &canonical,
+                    &group,
+                )?;
+                tx.commit().map_err(|e| format!("finding commit failed: {}", e))?;
+                return Ok((fid, status));
+            }
+        }
+        // Plain upsert: no duplicates for this advisory in the bucket.
+        let (status, upserted_id) =
+            Self::tx_finding_upsert(&tx, workspace, advisory_row_id, package, installed_version, id, now)?;
+        tx.commit().map_err(|e| format!("finding commit failed: {}", e))?;
+        Ok((upserted_id, status))
+    }
+
+    /// The pre-reconciliation upsert: insert the finding row keyed on
+    /// `advisory_row_id` or refresh it (status + evidence NEVER reset,
+    /// installed_version/updated_at refreshed). Shared by `finding_put`
+    /// (no-duplicate path) and the test-only legacy seeder.
+    fn tx_finding_upsert(
+        tx: &Transaction,
+        workspace: &str,
+        advisory_row_id: &str,
+        package: &str,
+        installed_version: &str,
+        id: String,
+        now: i64,
+    ) -> Result<(String, String), String> {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT status FROM findings WHERE id = ?1 AND workspace = ?2",
+                params![id, workspace],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("finding select failed: {}", e))?;
+        let status = existing
+            .clone()
+            .unwrap_or_else(|| crate::triage::STATUS_ADVISORY.to_string());
+        if existing.is_some() {
+            tx.execute(
+                "UPDATE findings SET installed_version = ?1, updated_at = ?2
+                 WHERE id = ?3 AND workspace = ?4",
+                params![installed_version, now, id, workspace],
+            )
+            .map_err(|e| format!("finding update failed: {}", e))?;
+        } else {
+            tx.execute(
+                "INSERT INTO findings
+                     (id, workspace, advisory_id, package, installed_version,
+                      status, evidence_ids, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7)",
+                params![id, workspace, advisory_row_id, package, installed_version, status, now],
+            )
+            .map_err(|e| format!("finding insert failed: {}", e))?;
+        }
+        Ok((status, id))
+    }
+
+    /// Test-only: the PRE-reconciliation finding upsert (no dedup, no
+    /// merge) — used to seed LEGACY databases that reproduce rows
+    /// written before the canonical-id reconciliation existed, so
+    /// regression tests can then run the scan/migration over them.
+    #[cfg(test)]
+    pub fn finding_put_legacy(
+        &self,
+        workspace: &str,
+        advisory_row_id: &str,
+        package: &str,
+        installed_version: &str,
+    ) -> Result<(String, String), String> {
+        let id = Self::finding_id(workspace, advisory_row_id, package);
+        let now = now_secs() as i64;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("cannot begin tx: {}", e))?;
+        let (status, upserted_id) = Self::tx_finding_upsert(
+            &tx,
+            workspace,
+            advisory_row_id,
+            package,
+            installed_version,
+            id,
+            now,
+        )?;
+        tx.commit().map_err(|e| format!("finding commit failed: {}", e))?;
+        Ok((upserted_id, status))
+    }
+
+    /// All finding rows of one (workspace, package, installed_version)
+    /// bucket that have an advisory row, oldest first.
+    fn tx_bucket_members(
+        tx: &Transaction,
+        workspace: &str,
+        package: &str,
+        installed_version: &str,
+    ) -> Result<Vec<ReconcileMember>, String> {
+        let mut stmt = tx
+            .prepare(
+                "SELECT f.id, f.advisory_id, f.status, f.evidence_ids, f.created_at,
+                        a.advisory_id, a.cve_id, a.aliases
+                 FROM findings f JOIN advisories a ON f.advisory_id = a.id
+                 WHERE f.workspace = ?1 AND f.package = ?2 AND f.installed_version = ?3
+                 ORDER BY f.created_at, f.id",
+            )
+            .map_err(|e| format!("finding bucket prepare failed: {}", e))?;
+        let rows = stmt
+            .query_map(
+                params![workspace, package, installed_version],
+                |r| {
+                    let evidence_json: Option<String> = r.get(3)?;
+                    let aliases_json: Option<String> = r.get(7)?;
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        evidence_json,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        aliases_json,
+                    ))
+                },
+            )
+            .map_err(|e| format!("finding bucket query failed: {}", e))?;
+        let mut members = Vec::new();
+        for row in rows {
+            let (finding_id, advisory_row_id, status, evidence_json, created_at, osv_advisory_id, cve_id, aliases_json) =
+                row.map_err(|e| format!("finding bucket row failed: {}", e))?;
+            members.push(ReconcileMember {
+                finding_id,
+                advisory_row_id,
+                osv_advisory_id,
+                status,
+                evidence_ids: evidence_json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+                    .unwrap_or_default(),
+                created_at,
+                cve_id,
+                aliases: aliases_json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+                    .unwrap_or_default(),
+            });
+        }
+        Ok(members)
+    }
+
+    /// Merge status across reconciled rows: VERIFIED always wins (a
+    /// reconciliation never downgrades it). A status outside the known
+    /// set (e.g. a manual "ditolak") cannot be decided automatically —
+    /// the strongest status is kept and the row is flagged for human
+    /// review via the conflict marker in merged_from. Returns
+    /// (final status, conflict).
+    fn merged_status(statuses: &[String]) -> (String, bool) {
+        let verified = statuses
+            .iter()
+            .any(|s| s == crate::triage::STATUS_VERIFIED);
+        let odd = statuses
+            .iter()
+            .find(|s| {
+                s.as_str() != crate::triage::STATUS_ADVISORY
+                    && s.as_str() != crate::triage::STATUS_VERIFIED
+            })
+            .cloned();
+        match (verified, odd) {
+            (true, Some(_)) => (crate::triage::STATUS_VERIFIED.to_string(), true),
+            (true, None) => (crate::triage::STATUS_VERIFIED.to_string(), false),
+            (false, Some(o)) => (o, false),
+            (false, None) => (crate::triage::STATUS_ADVISORY.to_string(), false),
+        }
+    }
+
+    /// Merge the alias-connected `members` of one (workspace, package,
+    /// installed_version) bucket into a single CANONICAL row keyed on
+    /// `canonical` (the CVE-first canonical advisory id). The member
+    /// whose advisory is keyed on the canonical id survives; when none
+    /// is, the canonical advisory row is created (copied from a member)
+    /// and a new canonical finding row seeded, then the legacy rows are
+    /// migrated into it. Absorbed rows are recorded in the survivor's
+    /// merged_from JSON BEFORE deletion, so their ids, advisory ids,
+    /// statuses and evidence stay referenceable (`finding_resolve`).
+    /// Evidence is unioned (never dropped), the OLDEST created_at is
+    /// kept, and a VERIFIED row never downgrades. Returns (canonical
+    /// finding id, status after the merge, rows merged away).
+    fn reconcile_members(
+        tx: &Transaction,
+        workspace: &str,
+        package: &str,
+        installed_version: &str,
+        canonical: &str,
+        members: &[ReconcileMember],
+    ) -> Result<(String, String, usize), String> {
+        let canon_adv_row = Self::advisory_row_id(workspace, canonical, package);
+        let canonical_fid = Self::finding_id(workspace, &canon_adv_row, package);
+        let now = now_secs() as i64;
+        let (survivor, dups): (Option<&ReconcileMember>, Vec<&ReconcileMember>) = (
+            members.iter().find(|m| m.advisory_row_id == canon_adv_row),
+            members
+                .iter()
+                .filter(|m| m.advisory_row_id != canon_adv_row)
+                .collect(),
+        );
+        let seed_row = survivor
+            .map(|s| s.advisory_row_id.as_str())
+            .unwrap_or_else(|| members[0].advisory_row_id.as_str());
+        // Ensure the canonical advisory row exists (copy from a member
+        // when the surviving row is keyed on a legacy alias id).
+        tx.execute(
+            "INSERT OR IGNORE INTO advisories
+                 (id, workspace, advisory_id, cve_id, ecosystem, package,
+                  version_range, severity, cvss, summary, aliases, source,
+                  published_at, fetched_at)
+             SELECT ?2, workspace, ?3, cve_id, ecosystem, package,
+                    version_range, severity, cvss, summary, aliases, source,
+                    published_at, fetched_at
+             FROM advisories WHERE id = ?1",
+            params![seed_row, canon_adv_row, canonical],
+        )
+        .map_err(|e| format!("advisory canonical insert failed: {}", e))?;
+        // Current values of the canonical finding row (None when it
+        // does not exist yet).
+        let cur: Option<(String, Option<String>, i64, Option<String>)> = tx
+            .query_row(
+                "SELECT status, evidence_ids, created_at, merged_from
+                 FROM findings WHERE id = ?1 AND workspace = ?2",
+                params![canonical_fid, workspace],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| format!("finding select failed: {}", e))?;
+        let (mut statuses, mut evidence, mut created_at, merged_json) = match cur {
+            Some((status, evidence_json, created, merged)) => {
+                let ev = evidence_json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+                    .unwrap_or_default();
+                (vec![status], ev, created, merged)
+            }
+            None => (Vec::new(), Vec::new(), now, None),
+        };
+        // Seed the canonical finding row when missing; the merged
+        // UPDATE below fills in status/evidence/created_at/merged_from.
+        tx.execute(
+            "INSERT OR IGNORE INTO findings
+                 (id, workspace, advisory_id, package, installed_version,
+                  status, evidence_ids, created_at, updated_at, merged_from)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7, NULL)",
+            params![
+                canonical_fid,
+                workspace,
+                canon_adv_row,
+                package,
+                installed_version,
+                crate::triage::STATUS_ADVISORY,
+                now
+            ],
+        )
+        .map_err(|e| format!("finding insert failed: {}", e))?;
+        // Absorb every duplicate: record it first, then delete it.
+        let mut merged_val: serde_json::Value = merged_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({"conflict": false, "merged": []}));
+        let mut absorbed = 0usize;
+        for dup in &dups {
+            statuses.push(dup.status.clone());
+            for ev in &dup.evidence_ids {
+                if !evidence.contains(ev) {
+                    evidence.push(ev.clone());
+                }
+            }
+            if dup.created_at < created_at {
+                created_at = dup.created_at;
+            }
+            if let Some(arr) = merged_val.get_mut("merged").and_then(|m| m.as_array_mut()) {
+                arr.push(serde_json::json!({
+                    "finding_id": dup.finding_id,
+                    "advisory_row_id": dup.advisory_row_id,
+                    "advisory_id": dup.osv_advisory_id,
+                    "status": dup.status,
+                    "evidence_ids": dup.evidence_ids,
+                    "created_at": dup.created_at,
+                }));
+            }
+            tx.execute(
+                "DELETE FROM findings WHERE id = ?1 AND workspace = ?2",
+                params![dup.finding_id, workspace],
+            )
+            .map_err(|e| format!("finding merge delete failed: {}", e))?;
+            absorbed += 1;
+        }
+        let (final_status, conflict_new) = Self::merged_status(&statuses);
+        let prev_conflict = merged_val
+            .get("conflict")
+            .and_then(|c| c.as_bool())
+            .unwrap_or(false);
+        merged_val["conflict"] = serde_json::Value::Bool(prev_conflict || conflict_new);
+        let evidence_sql: Option<String> = if evidence.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&evidence).ok()
+        };
+        tx.execute(
+            "UPDATE findings SET installed_version = ?1, status = ?2, evidence_ids = ?3,
+                    created_at = ?4, merged_from = ?5, updated_at = ?6
+             WHERE id = ?7 AND workspace = ?8",
+            params![
+                installed_version,
+                final_status,
+                evidence_sql,
+                created_at,
+                merged_val.to_string(),
+                now,
+                canonical_fid,
+                workspace
+            ],
+        )
+        .map_err(|e| format!("finding merge update failed: {}", e))?;
+        Ok((canonical_fid, final_status, absorbed))
+    }
+
+    /// Alias-connected components of one bucket: rows whose advisories
+    /// share ANY identifier (cve, raw id, alias) belong to the same
+    /// advisory and must reconcile onto one canonical row.
+    fn alias_components(members: &[ReconcileMember]) -> Vec<Vec<ReconcileMember>> {
+        let n = members.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(parent: &mut Vec<usize>, i: usize) -> usize {
+            if parent[i] != i {
+                let root = find(parent, parent[i]);
+                parent[i] = root;
+            }
+            parent[i]
+        }
+        let sets: Vec<Vec<String>> = members.iter().map(|m| m.alias_set()).collect();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if sets[i].iter().any(|a| sets[j].contains(a)) {
+                    let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                    if ri != rj {
+                        parent[ri] = rj;
+                    }
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|i| find(&mut parent, *i));
+        let mut comps: Vec<Vec<ReconcileMember>> = Vec::new();
+        let mut idx = 0;
+        while idx < n {
+            let root = find(&mut parent, idx);
+            let mut comp: Vec<ReconcileMember> = Vec::new();
+            while idx < n && find(&mut parent, idx) == root {
+                comp.push(members[idx].clone());
+                idx += 1;
+            }
+            comps.push(comp);
+        }
+        comps
+    }
+
+    /// P1 DEDUP (legacy migration): merge duplicate findings that
+    /// predate the canonical-id grouping — rows in the same workspace
+    /// for the same package + installed_version whose advisories share
+    /// a canonical id (same cve, same raw id, or overlapping aliases).
+    /// Runs once at startup; idempotent (a second pass finds nothing
+    /// left to merge). Evidence is unioned (never dropped), the oldest
+    /// created_at is kept, verified status wins, and every absorbed row
+    /// is recorded in the survivor's merged_from JSON before deletion.
+    /// Returns the number of rows merged away.
+    pub fn reconcile_duplicate_findings(&self) -> Result<usize, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("cannot begin tx: {}", e))?;
+        let buckets: Vec<(String, String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT DISTINCT workspace, package, installed_version FROM findings",
+                )
+                .map_err(|e| format!("finding buckets prepare failed: {}", e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                })
+                .map_err(|e| format!("finding buckets query failed: {}", e))?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        let mut merged = 0usize;
+        for (workspace, package, version) in buckets {
+            let members = Self::tx_bucket_members(&tx, &workspace, &package, &version)?;
+            for comp in Self::alias_components(&members) {
+                if comp.len() < 2 {
+                    continue;
+                }
+                // Canonical id over the whole component (CVE first,
+                // then GHSA, else the oldest row's raw OSV id).
+                let mut cve: Option<String> = None;
+                let mut aliases: Vec<String> = Vec::new();
+                let raw = comp[0].osv_advisory_id.clone();
+                for m in &comp {
+                    if cve.is_none() {
+                        cve = m.cve_id.clone();
+                    }
+                    for a in m.alias_set() {
+                        if !aliases.contains(&a) {
+                            aliases.push(a);
+                        }
+                    }
+                }
+                let canonical =
+                    crate::triage::canonical_advisory_id(cve.as_deref(), &aliases, &raw);
+                let (_, _, absorbed) = Self::reconcile_members(
+                    &tx,
+                    &workspace,
+                    &package,
+                    &version,
+                    &canonical,
+                    &comp,
+                )?;
+                merged += absorbed;
+            }
+        }
+        tx.commit().map_err(|e| format!("reconcile commit failed: {}", e))?;
+        Ok(merged)
+    }
+
+    /// One finding row (raw), workspace-scoped.
+    pub fn finding_get(&self, workspace: &str, id: &str) -> Option<Finding> {
+        let Ok(conn) = self.conn.lock() else { return None };
+        conn.query_row(
+            "SELECT id, workspace, advisory_id, package, installed_version,
+                    status, evidence_ids, created_at, updated_at, merged_from
+             FROM findings WHERE id = ?1 AND workspace = ?2",
+            params![id, workspace],
+            map_finding_row,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Resolve a finding id to its canonical row: a direct hit, or —
+    /// for a LEGACY id absorbed by the P1 dedup reconciliation — the
+    /// canonical row that merged it (recorded in merged_from). Merged
+    /// ids stay referenceable after the physical row is gone.
+    pub fn finding_resolve(&self, workspace: &str, id: &str) -> Option<Finding> {
+        if let Some(f) = self.finding_get(workspace, id) {
+            return Some(f);
+        }
+        let canonical_id = {
+            let Ok(conn) = self.conn.lock() else { return None };
+            let pattern = format!("%\"{}\"%", id);
+            conn.query_row(
+                "SELECT id FROM findings
+                 WHERE workspace = ?1 AND merged_from LIKE ?2
+                 ORDER BY created_at, id LIMIT 1",
+                params![workspace, pattern],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        };
+        canonical_id.and_then(|cid| self.finding_get(workspace, &cid))
+    }
+
+    /// Mark a finding "temuan terverifikasi" and store the validated
+    /// evidence_ids (JSON array). Fails when the finding does not exist
+    /// in the workspace.
+    ///
+    /// ALIAS PROPAGATION (Fable QA bug 3): every OTHER finding in the
+    /// same workspace whose advisory shares this one's canonical id
+    /// (same cve_id, same advisory_id, or an overlapping aliases entry)
+    /// flips to verified too — verifying one alias of an advisory must
+    /// not leave its other aliases (GHSA + RUSTSEC + CVE ...) listed as
+    /// unverified duplicates. Only the status moves; evidence_ids of the
+    /// other findings are left untouched.
+    pub fn finding_verify(
+        &self,
+        workspace: &str,
+        id: &str,
+        evidence_ids: &[String],
+    ) -> Result<Finding, String> {
+        // Legacy merged ids resolve to their canonical row (P1 dedup):
+        // the verify lands on the surviving row.
+        let id = match self.finding_resolve(workspace, id) {
+            Some(f) => f.id,
+            None => return Err(format!("finding {} not found", id)),
+        };
+        let evidence_json = serde_json::to_string(evidence_ids)
+            .map_err(|e| format!("evidence encode failed: {}", e))?;
+        let now = now_secs() as i64;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let updated = conn
+            .execute(
+                "UPDATE findings SET status = ?1, evidence_ids = ?2, updated_at = ?3
+                 WHERE id = ?4 AND workspace = ?5",
+                params![crate::triage::STATUS_VERIFIED, evidence_json, now, id, workspace],
+            )
+            .map_err(|e| format!("finding verify failed: {}", e))?;
+        if updated == 0 {
+            return Err(format!("finding {} not found", id));
+        }
+        // Alias propagation: resolve the target's advisory canonical id
+        // (cve_id when known, else the advisory id), then verify every
+        // other finding in this workspace on the same canonical
+        // advisory. Findings without a matching advisory row are
+        // skipped (nothing to propagate).
+        let advisory_row: Option<String> = conn
+            .query_row(
+                "SELECT advisory_id FROM findings WHERE id = ?1 AND workspace = ?2",
+                params![id, workspace],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("finding select failed: {}", e))?;
+        if let Some(advisory_row) = advisory_row {
+            let canonical: Option<String> = conn
+                .query_row(
+                    "SELECT COALESCE(cve_id, advisory_id) FROM advisories WHERE id = ?1",
+                    params![advisory_row],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("advisory canonical select failed: {}", e))?;
+            if let Some(canonical) = canonical {
+                let alias_pattern = format!("%\"{}\"%", canonical);
+                conn.execute(
+                    "UPDATE findings SET status = ?1, updated_at = ?2
+                     WHERE workspace = ?3 AND id IN (
+                         SELECT f.id FROM findings f
+                         JOIN advisories a ON f.advisory_id = a.id
+                         WHERE f.workspace = ?3
+                           AND (a.cve_id = ?4 OR a.advisory_id = ?4
+                                OR a.aliases LIKE ?5))",
+                    params![
+                        crate::triage::STATUS_VERIFIED,
+                        now,
+                        workspace,
+                        canonical,
+                        alias_pattern
+                    ],
+                )
+                .map_err(|e| format!("finding alias verify failed: {}", e))?;
+            }
+        }
+        drop(conn);
+        self.finding_get(workspace, &id)
+            .ok_or_else(|| format!("finding {} not found", id))
+    }
+
+    /// Findings joined with their advisory row, newest first, optionally
+    /// filtered by status.
+    pub fn finding_list(&self, workspace: &str, status: Option<&str>) -> Result<Vec<FindingJoined>, String> {
+        let Ok(conn) = self.conn.lock() else { return Ok(Vec::new()) };
+        let (clause, has_status): (&str, bool) = match status {
+            Some(_) => (" AND f.status = ?2", true),
+            None => ("", false),
+        };
+        let sql = format!(
+            "SELECT f.id, f.workspace, f.package, f.installed_version,
+                    f.status, f.evidence_ids, f.created_at, f.updated_at,
+                    a.advisory_id, a.cve_id, a.ecosystem, a.severity,
+                    a.cvss, a.summary, a.source, a.aliases
+             FROM findings f JOIN advisories a ON f.advisory_id = a.id
+             WHERE f.workspace = ?1{}
+             ORDER BY f.created_at DESC, f.id",
+            clause
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return Err("finding list prepare failed".to_string());
+        };
+        let map = |r: &rusqlite::Row| -> rusqlite::Result<FindingJoined> {
+            let evidence_json: Option<String> = r.get(5)?;
+            let evidence_ids = evidence_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+                .unwrap_or_default();
+            let aliases_json: Option<String> = r.get(15)?;
+            let aliases = aliases_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+                .unwrap_or_default();
+            Ok(FindingJoined {
+                id: r.get(0)?,
+                workspace: r.get(1)?,
+                package: r.get(2)?,
+                installed_version: r.get(3)?,
+                status: r.get(4)?,
+                evidence_ids,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+                advisory_id: r.get(8)?,
+                cve_id: r.get(9)?,
+                ecosystem: r.get(10)?,
+                severity: r.get(11)?,
+                cvss: r.get(12)?,
+                summary: r.get(13)?,
+                source: r.get(14)?,
+                aliases,
+            })
+        };
+        let rows = if has_status {
+            stmt.query_map(params![workspace, status], map)
+        } else {
+            stmt.query_map(params![workspace], map)
+        }
+        .map_err(|e| format!("finding list failed: {}", e))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// The cached KEV feed (fetched_at + the JSON CVE list), when cached.
+    pub fn kev_cache_get(&self) -> Option<(i64, String)> {
+        let Ok(conn) = self.conn.lock() else { return None };
+        conn.query_row(
+            "SELECT fetched_at, cves FROM kev_cache WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Store / refresh the KEV cache (single row).
+    pub fn kev_cache_put(&self, cves_json: &str) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "INSERT INTO kev_cache (id, fetched_at, cves) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET
+                 fetched_at = excluded.fetched_at,
+                 cves = excluded.cves",
+            params![now_secs() as i64, cves_json],
+        );
+    }
+
+    /// The cached OSV vuln DETAIL response (fetched_at + the raw JSON),
+    /// when cached. Detail responses are keyed by the OSV vuln id.
+    pub fn osv_detail_get(&self, osv_id: &str) -> Option<(i64, String)> {
+        let Ok(conn) = self.conn.lock() else { return None };
+        conn.query_row(
+            "SELECT fetched_at, detail FROM osv_details WHERE osv_id = ?1",
+            params![osv_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Store / refresh one cached OSV vuln detail response.
+    pub fn osv_detail_put(&self, osv_id: &str, detail_json: &str) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let _ = conn.execute(
+            "INSERT INTO osv_details (osv_id, detail, fetched_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(osv_id) DO UPDATE SET
+                 detail = excluded.detail,
+                 fetched_at = excluded.fetched_at",
+            params![osv_id, detail_json, now_secs() as i64],
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Triage row types (Fable phase 2)
+// ---------------------------------------------------------------------------
+
+/// One program scope snapshot. Fields that could not be parsed from the
+/// page stay None — raw_markdown always keeps the page as fetched.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Scope {
+    pub id: String,
+    pub workspace: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_name: Option<String>,
+    pub url: String,
+    pub fetched_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_in: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_out: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restrictions: Option<String>,
+    pub raw_markdown: String,
+    pub content_hash: String,
+    pub permission_label: String,
+}
+
+/// One program rule-version snapshot (P0 policy-versions): the official
+/// source URL, when it was fetched, which rule version the copy is, and
+/// whether the copy is COMPLETE. `complete` is None when the capture
+/// predates the truncation flag (unknown, never claimed complete).
+/// `status` is the capture-time verdict: "current" | "changed" | "truncated"
+/// | "ambiguous" — anything other than "current" opened a human review.
+/// `rule_text` is a rule recorded VERBATIM (data, never a code exception).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PolicyVersion {
+    pub id: String,
+    pub workspace: String,
+    pub program_name: String,
+    pub source_url: String,
+    pub fetched_at: i64,
+    pub rule_version: String,
+    pub content_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complete: Option<bool>,
+    pub status: String,
+    pub raw_markdown: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_text: Option<String>,
+    pub created_at: i64,
+}
+
+/// One human authorization review (P0 policy-versions): opened when a
+/// program's captured policy was truncated, changed, or ambiguous. The
+/// human must read the ORIGINAL source (`source_url`) — the gateway never
+/// summarizes the missing parts. `status`: "pending" until a human
+/// resolves it via the resolve endpoint.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AuthorizationReview {
+    pub id: String,
+    pub workspace: String,
+    pub program_name: String,
+    pub policy_version_id: String,
+    /// "truncated" | "changed" | "ambiguous".
+    pub reason: String,
+    pub source_url: String,
+    pub status: String,
+    /// Fixed guidance — always "perlu baca sumber asli": read the
+    /// official document, never infer the missing parts.
+    pub required_action: String,
+    pub created_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_note: Option<String>,
+}
+
+/// Why a resolve did not happen (B1, gateway-test 2026-11-30):
+/// a DOUBLE resolve is refused so the FIRST human resolution
+/// (note + timestamp) is kept as the audit record.
+#[derive(Debug, Clone)]
+pub enum AuthorizationReviewResolveError {
+    /// The id does not exist in this workspace.
+    NotFound,
+    /// A human already resolved this row; the row as resolved is
+    /// carried along (the caller turns it into a 409).
+    AlreadyResolved(AuthorizationReview),
+}
+
+/// One finding row (status + evidence_ids; advisory info comes via a
+/// join, see FindingJoined).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Finding {
+    pub id: String,
+    pub workspace: String,
+    pub advisory_id: String,
+    pub package: String,
+    pub installed_version: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_ids: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// JSON record of the legacy rows absorbed into this one by the
+    /// P1 dedup reconciliation (finding ids, advisory ids, statuses,
+    /// evidence, created_at) — None for rows that never merged. Kept so
+    /// old ids stay referenceable (`finding_resolve`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_from: Option<String>,
+}
+
+/// A finding joined with its advisory row — the shape used by the
+/// findings list, verify and report-draft endpoints.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FindingJoined {
+    pub id: String,
+    pub workspace: String,
+    pub package: String,
+    pub installed_version: String,
+    pub status: String,
+    pub evidence_ids: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// The OSV advisory id (e.g. GHSA-...), not the internal row id.
+    pub advisory_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cve_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecosystem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    /// The CVSS vector from the OSV detail endpoint (e.g.
+    /// "CVSS:3.1/AV:N/...") — None for legacy rows stored before the
+    /// cvss column existed or advisories without a CVSS entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cvss: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Every alias of the advisory (canonical id + raw OSV ids + CVE /
+    /// GHSA aliases) — empty for legacy rows stored before the aliases
+    /// column existed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+}
+
+fn map_audit_row(r: &rusqlite::Row) -> rusqlite::Result<AuditEvent> {
+    Ok(AuditEvent {
+        id: r.get(0)?,
+        workspace: r.get(1)?,
+        evidence_id: r.get(2)?,
+        action: r.get(3)?,
+        agent: r.get(4)?,
+        at: r.get(5)?,
+    })
+}
+
+fn map_retention_row(r: &rusqlite::Row) -> rusqlite::Result<RetentionPolicy> {
+    Ok(RetentionPolicy {
+        id: r.get(0)?,
+        workspace: r.get(1)?,
+        program: r.get(2)?,
+        retention_days: r.get(3)?,
+        backup_days: r.get(4)?,
+        closed_at: r.get(5)?,
+        expires_at: r.get(6)?,
+        backup_expires_at: r.get(7)?,
+        purged_at: r.get(8)?,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+    })
+}
+/// One disclosure case: the tracking record of a bug bounty report on
+/// its way through coordinated vulnerability disclosure (Tugas 4 / P1).
+/// The gateway TRACKS the state; the decision to submit privately or
+/// publish stays with a human. `closed_automatically` is sticky — once
+/// a platform auto-closed the case it is NEVER publishable.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DisclosureCase {
+    pub id: String,
+    pub workspace: String,
+    /// Official channel: "onedoc", "doctolib" or "github" (GitHub on
+    /// HackerOne).
+    pub channel: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Internal reference (e.g. a report draft id) — not the platform id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_ref: Option<String>,
+    /// The report id on the official channel, recorded at submission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_id: Option<String>,
+    /// "draf siap" | "dikirim privat" | "ditanggapi" | "boleh dipublikasikan".
+    pub status: String,
+    /// The exact report version consent must match ("persetujuan untuk
+    /// versi yang tepat"): changing the version invalidates an earlier
+    /// consent until a new one is recorded.
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consented_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consented_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consented_at: Option<i64>,
+    /// Sticky: a case closed automatically by the platform is never
+    /// publishable (hard rule, enforced by the export gate).
+    pub closed_automatically: bool,
+    /// Result of checking the PROGRAM policy (GitHub on HackerOne):
+    /// true only when the program policy explicitly permits disclosure.
+    /// None = not checked yet. Never a generic deadline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_permits: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_checked_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submitted_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+fn map_disclosure_row(r: &rusqlite::Row) -> rusqlite::Result<DisclosureCase> {
+    Ok(DisclosureCase {
+        id: r.get(0)?,
+        workspace: r.get(1)?,
+        channel: r.get(2)?,
+        program: r.get(3)?,
+        title: r.get(4)?,
+        report_ref: r.get(5)?,
+        report_id: r.get(6)?,
+        status: r.get(7)?,
+        version: r.get(8)?,
+        consented_version: r.get(9)?,
+        consented_by: r.get(10)?,
+        consented_at: r.get(11)?,
+        closed_automatically: r.get::<_, i64>(12)? != 0,
+        policy_permits: r.get::<_, Option<i64>>(13)?.map(|v| v != 0),
+        policy_note: r.get(14)?,
+        policy_checked_at: r.get(15)?,
+        submitted_at: r.get(16)?,
+        created_at: r.get(17)?,
+        updated_at: r.get(18)?,
+    })
+}
+
+const DISCLOSURE_COLS: &str = "id, workspace, channel, program, title, report_ref,
+     report_id, status, version, consented_version, consented_by,
+     consented_at, closed_automatically, policy_permits, policy_note,
+     policy_checked_at, submitted_at, created_at, updated_at";
+
+fn map_evidence_row(r: &rusqlite::Row) -> rusqlite::Result<Evidence> {
+    Ok(Evidence {
+        id: r.get(0)?,
+        workspace: r.get(1)?,
+        url: r.get(2)?,
+        final_url: r.get(3)?,
+        title: r.get(4)?,
+        snippet: r.get(5)?,
+        content_hash: r.get(6)?,
+        fetched_at: r.get(7)?,
+        published_at: r.get(8)?,
+        source: r.get(9)?,
+        markdown: r.get(10)?,
+        truncated: r.get::<_, Option<i64>>(11)?.map(|v| v != 0),
+        served_at: r.get(12)?,
+        program: r.get(13)?,
+    })
+}
+
+fn map_scope_row(r: &rusqlite::Row) -> rusqlite::Result<Scope> {
+    Ok(Scope {
+        id: r.get(0)?,
+        workspace: r.get(1)?,
+        program_name: r.get(2)?,
+        url: r.get(3)?,
+        fetched_at: r.get(4)?,
+        scope_in: r.get(5)?,
+        scope_out: r.get(6)?,
+        restrictions: r.get(7)?,
+        raw_markdown: r.get(8)?,
+        content_hash: r.get(9)?,
+        permission_label: r.get(10)?,
+    })
+}
+
+fn map_policy_version_row(r: &rusqlite::Row) -> rusqlite::Result<PolicyVersion> {
+    Ok(PolicyVersion {
+        id: r.get(0)?,
+        workspace: r.get(1)?,
+        program_name: r.get(2)?,
+        source_url: r.get(3)?,
+        fetched_at: r.get(4)?,
+        rule_version: r.get(5)?,
+        content_hash: r.get(6)?,
+        complete: r.get::<_, Option<i64>>(7)?.map(|v| v != 0),
+        status: r.get(8)?,
+        raw_markdown: r.get(9)?,
+        rule_text: r.get(10)?,
+        created_at: r.get(11)?,
+    })
+}
+
+fn map_authorization_review_row(r: &rusqlite::Row) -> rusqlite::Result<AuthorizationReview> {
+    Ok(AuthorizationReview {
+        id: r.get(0)?,
+        workspace: r.get(1)?,
+        program_name: r.get(2)?,
+        policy_version_id: r.get(3)?,
+        reason: r.get(4)?,
+        source_url: r.get(5)?,
+        status: r.get(6)?,
+        required_action: REVIEW_REQUIRED_ACTION.to_string(),
+        created_at: r.get(7)?,
+        resolved_at: r.get(8)?,
+        resolved_note: r.get(9)?,
+    })
+}
+
+fn map_finding_row(r: &rusqlite::Row) -> rusqlite::Result<Finding> {
+    Ok(Finding {
+        id: r.get(0)?,
+        workspace: r.get(1)?,
+        advisory_id: r.get(2)?,
+        package: r.get(3)?,
+        installed_version: r.get(4)?,
+        status: r.get(5)?,
+        evidence_ids: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+        merged_from: r.get(9)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Credit accounting (revised #2): usage is recorded and reported per
+    /// cycle, and NEVER blocks — usage past the reference caps is still
+    /// recorded fine.
+    #[test]
+    fn firecrawl_credit_usage_reports_current_cycle() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        store.record_firecrawl_credit("fable", "2026-11").unwrap();
+        store.record_firecrawl_credit("fable", "2026-11").unwrap();
+        store.record_firecrawl_credit("vibe", "2026-11").unwrap();
+        // Metrics-only (revised #2): usage BEYOND the reference caps is
+        // still recorded — no rejection, ever.
+        for _ in 0..(FIRECRAWL_AGENT_CAP + 10) {
+            store.record_firecrawl_credit("hunter", "2026-11").unwrap();
+        }
+
+        let usage = store.firecrawl_credit_usage("2026-11");
+        assert_eq!(
+            usage,
+            vec![
+                ("fable".to_string(), 2),
+                ("hunter".to_string(), FIRECRAWL_AGENT_CAP + 10),
+                ("vibe".to_string(), 1),
+            ]
+        );
+
+        // max_age bound on cache reads: a fresh entry is served within
+        // the 24h TTL but never with max_age 0 (nothing is "younger"
+        // than zero seconds).
+        let h = Store::url_hash("https://example.com/a");
+        store.cache_put(&h, "https://example.com/a", None, None, "md", "keenable-public", false);
+        assert!(store.cache_get(&h, CACHE_TTL_SECS).is_some());
+        assert!(store.cache_get(&h, 0).is_none());
+        // A different cycle has no usage.
+        assert!(store.firecrawl_credit_usage("2026-12").is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// AIsa usage ledger (owner's key rule: caps ON): the daily lookup
+    /// reservation is atomic and ENFORCED — the (cap+1)-th lookup of the
+    /// day is refused with nothing written; a refund gives the lookup
+    /// back; settled costs accumulate per day and reset on rollover.
+    #[test]
+    fn aisa_usage_reserve_enforces_cap_and_tracks_cost() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-aisa-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        let day = "2026-11-30";
+        let cap = 2;
+        // First two lookups of the day are allowed and counted.
+        assert_eq!(
+            store.aisa_reserve_lookup("fable", day, cap).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            store.aisa_reserve_lookup("fable", day, cap).unwrap(),
+            Some(2)
+        );
+        // The cap is reached: refused, nothing written.
+        assert_eq!(store.aisa_reserve_lookup("fable", day, cap).unwrap(), None);
+        assert_eq!(store.aisa_usage_day("fable", day), (2, 0));
+        // Another agent has their own cap window.
+        assert_eq!(store.aisa_reserve_lookup("vibe", day, cap).unwrap(), Some(1));
+
+        // A failed call refunds the reservation, so the agent gets one
+        // more lookup before the cap.
+        store.aisa_refund_lookup("fable", day).unwrap();
+        assert_eq!(store.aisa_usage_day("fable", day), (1, 0));
+        assert_eq!(
+            store.aisa_reserve_lookup("fable", day, cap).unwrap(),
+            Some(2)
+        );
+
+        // Settled cost accumulates in micro-USD.
+        store.aisa_add_cost("fable", day, 16_000).unwrap();
+        store.aisa_add_cost("fable", day, 5_000).unwrap();
+        assert_eq!(store.aisa_usage_day("fable", day), (2, 21_000));
+
+        // Day rollover: the counter AND the cost ledger reset together
+        // (one row per agent — the new day replaces the old).
+        let day2 = "2026-12-01";
+        assert_eq!(
+            store.aisa_reserve_lookup("fable", day2, cap).unwrap(),
+            Some(1)
+        );
+        assert_eq!(store.aisa_usage_day("fable", day2), (1, 0));
+        // A refund for the OLD day must not touch the new day's counter.
+        store.aisa_refund_lookup("fable", day).unwrap();
+        assert_eq!(store.aisa_usage_day("fable", day2), (1, 0));
+        // A refund for the current day does give the lookup back.
+        store.aisa_refund_lookup("fable", day2).unwrap();
+        assert_eq!(store.aisa_usage_day("fable", day2), (0, 0));
+
+        // Per-agent listing for the metrics endpoint (fable's row moved
+        // to the new day; only vibe remains on the old one).
+        let usage = store.aisa_usage(day);
+        assert_eq!(usage, vec![("vibe".to_string(), 1, 0)]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Evidence dedup (Fable phase 1): the same content in the same
+    /// workspace returns the SAME id (never a duplicate row); the same
+    /// content in a different workspace is a separate row/id.
+    #[test]
+    fn evidence_dedup_same_content_returns_same_id() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-evdedup-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        let id1 = store
+            .evidence_put(
+                "vibe",
+                "md-content",
+                "https://a",
+                None,
+                Some("t"),
+                None,
+                None,
+                "keenable",
+                "md-content",
+                None, // truncated: not under test here
+            )
+            .unwrap();
+        let id2 = store
+            .evidence_put(
+                "vibe",
+                "md-content",
+                "https://a",
+                None,
+                None,
+                None,
+                None,
+                "firecrawl",
+                "md-content",
+                None, // truncated: not under test here
+            )
+            .unwrap();
+        assert_eq!(id1, id2, "same content+workspace dedups to one evidence");
+        assert!(id1.starts_with("ev_"));
+        assert_eq!(id1.len(), 3 + 12, "ev_ + 12 hex");
+
+        // Different workspace: its own row with its own id.
+        let id3 = store
+            .evidence_put(
+                "fable",
+                "md-content",
+                "https://a",
+                None,
+                Some("t"),
+                None,
+                None,
+                "keenable",
+                "md-content",
+                None, // truncated: not under test here
+            )
+            .unwrap();
+        assert_ne!(id1, id3);
+        assert_eq!(store.evidence_list("vibe", 10, None).unwrap().1, 1);
+        assert_eq!(store.evidence_list("fable", 10, None).unwrap().1, 1);
+
+        // Full record: content_hash is the SHA-256 of the hashed content.
+        let ev = store.evidence_get(&id1).unwrap();
+        assert_eq!(ev.workspace, "vibe");
+        assert_eq!(ev.markdown, "md-content");
+        assert_eq!(ev.content_hash, Store::sha256_hex(b"md-content"));
+        // The second put refreshed the source (firecrawl overwrite).
+        assert_eq!(ev.source.as_deref(), Some("firecrawl"));
+        assert!(store.evidence_get("ev_nope").is_none());
+        // Scoped read: same row visible to its owner, invisible to
+        // another workspace (indistinguishable from unknown id).
+        assert!(store.evidence_get_scoped("vibe", &id1).is_some());
+        assert!(store.evidence_get_scoped("fable", &id1).is_none());
+        assert!(store.evidence_get_scoped("vibe", "ev_nope").is_none());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// P0 #2 (b): the capture's provenance (truncated flag + final URL)
+    /// is stored WITH the evidence row; a refresh with an unknown flag
+    /// keeps the stored value, a refresh with a known flag updates it.
+    #[test]
+    fn evidence_stores_provenance_truncated_and_final_url() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-prov-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        // Insert with a truncated capture + a final URL after redirects.
+        let id = store
+            .evidence_put(
+                "vibe", "md-prov", "https://a", Some("https://final/a"),
+                None, None, None, "keenable", "md-prov",
+                Some(true),
+            )
+            .unwrap();
+        let ev = store.evidence_get(&id).unwrap();
+        assert_eq!(ev.truncated, Some(true), "flag stored on insert");
+        assert_eq!(ev.final_url.as_deref(), Some("https://final/a"));
+
+        // Same content refreshed with truncated=None (unknown, e.g. a
+        // cache hit without a flag): the STORED flag survives.
+        store
+            .evidence_put(
+                "vibe", "md-prov", "https://a", Some("https://final/a"),
+                Some("t"), None, None, "keenable", "md-prov",
+                None,
+            )
+            .unwrap();
+        let ev = store.evidence_get(&id).unwrap();
+        assert_eq!(ev.truncated, Some(true), "unknown flag keeps the stored value");
+        assert_eq!(ev.title.as_deref(), Some("t"), "title still refreshed");
+
+        // A later COMPLETE capture of the same content updates the flag.
+        store
+            .evidence_put(
+                "vibe", "md-prov", "https://a", Some("https://final/a"),
+                Some("t"), None, None, "keenable", "md-prov",
+                Some(false),
+            )
+            .unwrap();
+        let ev = store.evidence_get(&id).unwrap();
+        assert_eq!(ev.truncated, Some(false), "known flag overwrites the stored value");
+
+        // P1 cache fix: a fresh row inserted with None (unknown, e.g. a
+        // light save where nothing was captured) reads as UNKNOWN, not
+        // false — the flag is never guessed.
+        let id2 = store
+            .evidence_put(
+                "vibe", "md-prov-2", "https://b", None,
+                None, None, None, "manual", "md-prov-2",
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.evidence_get(&id2).unwrap().truncated, None);
+
+        // The cache carries the same provenance: final_url + truncated
+        // survive a put/get round-trip.
+        let h = Store::url_hash("https://a");
+        store.cache_put(&h, "https://a", Some("https://final/a"), None, "md", "keenable-public", true);
+        let hit = store.cache_get(&h, 60).unwrap();
+        assert_eq!(hit.truncated, Some(true));
+        assert_eq!(hit.final_url.as_deref(), Some("https://final/a"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// P1 cache fetched_at fix: a cache hit (preserving variant) NEVER
+    /// advances the evidence row's fetched_at — it keeps the ORIGINAL
+    /// capture time — while served_at moves to "now" on every save.
+    /// A real fetch (evidence_put) still stamps fetched_at = now.
+    #[test]
+    fn evidence_refresh_preserves_original_fetch_time_on_cache_hit() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-preserve-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        // The original capture happened well before "now" — old enough
+        // that any accidental now-stamping would be plainly visible.
+        let origin = now_secs() as i64 - 5000;
+
+        // Cache hit on a workspace with NO evidence row yet (e.g. the
+        // evidence was deleted): the row is created from the cache
+        // entry's ORIGINAL fetch time, not "now".
+        let id = store
+            .evidence_put_preserving_fetch_time(
+                "vibe", "md-time", "https://a", None,
+                None, None, None, "keenable", "md-time",
+                Some(true), origin,
+            )
+            .unwrap();
+        let ev = store.evidence_get(&id).unwrap();
+        assert_eq!(ev.fetched_at, origin, "new row starts from the original fetch time");
+        assert!(ev.served_at.unwrap_or(0) > origin, "served_at is the serve time");
+        assert!(ev.served_at.unwrap_or(0) >= now_secs() as i64 - 5);
+
+        // A second cache hit (dedup refresh): fetched_at STAYS at the
+        // original time, served_at moves on.
+        let served_before = ev.served_at.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let id2 = store
+            .evidence_put_preserving_fetch_time(
+                "vibe", "md-time", "https://a", None,
+                None, None, None, "keenable", "md-time",
+                Some(true), origin,
+            )
+            .unwrap();
+        assert_eq!(id2, id, "dedup: same content, same id");
+        let ev2 = store.evidence_get(&id).unwrap();
+        assert_eq!(
+            ev2.fetched_at, origin,
+            "cache hit does NOT advance fetched_at"
+        );
+        assert!(
+            ev2.served_at.unwrap_or(0) > served_before,
+            "served_at advances on every hit"
+        );
+
+        // A REAL fetch of the same content legitimately refreshes
+        // fetched_at (the content was actually pulled from upstream).
+        let id3 = store
+            .evidence_put(
+                "vibe", "md-time", "https://a", None,
+                None, None, None, "keenable", "md-time",
+                Some(true),
+            )
+            .unwrap();
+        assert_eq!(id3, id);
+        let ev3 = store.evidence_get(&id).unwrap();
+        assert!(
+            ev3.fetched_at > origin,
+            "a genuine upstream fetch updates fetched_at"
+        );
+
+        // Legacy cache rows (pre-flag schema): the unknown truncated
+        // flag and the original fetched_at both surface as-is from
+        // cache_get — never guessed to "false", never re-stamped.
+        let url = "https://legacy.example/x";
+        store.cache_put_legacy_for_test(url, "legacy-md", origin);
+        let hit = store.cache_get(&Store::url_hash(url), CACHE_TTL_SECS).unwrap();
+        assert_eq!(hit.truncated, None, "legacy cache flag stays unknown");
+        assert_eq!(hit.fetched_at, origin, "legacy cache time preserved");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// FTS5 search over title+snippet+markdown, ALWAYS workspace-scoped,
+    /// and MATCH-syntax-safe for arbitrary user queries.
+    #[test]
+    fn evidence_fts_search_scoped_to_workspace() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-evfts-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        store
+            .evidence_put(
+                "vibe",
+                "rust ownership rules",
+                "https://a",
+                None,
+                Some("Rust ownership"),
+                Some("all about rust"),
+                None,
+                "keenable",
+                "rust ownership rules",
+                None, // truncated: not under test here
+            )
+            .unwrap();
+        store
+            .evidence_put(
+                "fable",
+                "rust ownership rules",
+                "https://b",
+                None,
+                Some("Rust ownership"),
+                Some("all about rust"),
+                None,
+                "keenable",
+                "rust ownership rules",
+                None, // truncated: not under test here
+            )
+            .unwrap();
+        store
+            .evidence_put(
+                "vibe",
+                "a python tutorial body",
+                "https://c",
+                None,
+                Some("Python guide"),
+                Some("snakes"),
+                None,
+                "manual",
+                "a python tutorial body",
+                None, // truncated: not under test here
+            )
+            .unwrap();
+
+        // Phrase match on title+markdown, scoped per workspace.
+        let (rs, total) = store.evidence_search("vibe", "rust ownership", 10).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rs[0].url, "https://a");
+        let (rs, total) = store.evidence_search("fable", "rust ownership", 10).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rs[0].url, "https://b");
+        // Match on markdown only.
+        let (rs, total) = store.evidence_search("vibe", "python tutorial", 10).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rs[0].url, "https://c");
+        // No hit.
+        assert_eq!(store.evidence_search("vibe", "haskell", 10).unwrap().1, 0);
+        // Hostile query (quotes, parens, operators) never breaks MATCH.
+        let (rs, total) = store
+            .evidence_search("vibe", "rust (\"ownership\") OR NEAR", 10)
+            .unwrap();
+        assert_eq!(total, 0);
+        assert!(rs.is_empty());
+        // Limit is honored.
+        store
+            .evidence_put(
+                "vibe",
+                "rust ownership rules 2",
+                "https://d",
+                None,
+                Some("Rust ownership again"),
+                None,
+                None,
+                "manual",
+                "rust ownership rules 2",
+                None, // truncated: not under test here
+            )
+            .unwrap();
+        let (rs, total) = store.evidence_search("vibe", "rust ownership", 10).unwrap();
+        assert_eq!(total, 2);
+        let (rs, total) = store.evidence_search("vibe", "rust ownership", 1).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(rs.len(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Evidence list: fetched_at DESC (newest first), limit, since filter.
+    #[test]
+    fn evidence_list_order_since_limit() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-evlist-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        let id_old = store
+            .evidence_put("vibe", "old content", "https://old", None, None, None, None, "manual", "old content",
+                None, // truncated: not under test here
+            )
+            .unwrap();
+        let old_fetched_at = store.evidence_get(&id_old).unwrap().fetched_at;
+        // Ensure a later fetched_at (the clock is second-granular).
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let id_new = store
+            .evidence_put("vibe", "new content", "https://new", None, None, None, None, "manual", "new content",
+                None, // truncated: not under test here
+            )
+            .unwrap();
+        let new_fetched_at = store.evidence_get(&id_new).unwrap().fetched_at;
+        assert!(new_fetched_at > old_fetched_at);
+
+        // Newest first.
+        let (items, total) = store.evidence_list("vibe", 10, None).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(items[0].id, id_new);
+        assert_eq!(items[1].id, id_old);
+        // Limit.
+        let (items, total) = store.evidence_list("vibe", 1, None).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, id_new);
+        // since: only rows fetched AFTER it.
+        let (items, total) = store.evidence_list("vibe", 10, Some(old_fetched_at)).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(items[0].id, id_new);
+        // Other workspaces see nothing.
+        assert_eq!(store.evidence_list("fable", 10, None).unwrap().1, 0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Monitor cap: max 20 per workspace, other workspaces unaffected.
+    #[test]
+    fn monitor_cap_twenty_per_workspace() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-moncap-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        for i in 0..MONITOR_CAP_PER_WORKSPACE {
+            store
+                .monitor_add("vibe", &format!("https://example.com/{}", i), None, None, None)
+                .unwrap();
+        }
+        let err = store
+            .monitor_add("vibe", "https://example.com/over", None, None, None)
+            .unwrap_err();
+        assert!(err.contains("cap"), "{}", err);
+        // A different workspace has its own cap.
+        store
+            .monitor_add("fable", "https://example.com/other", None, None, None)
+            .unwrap();
+        assert_eq!(store.monitor_list("vibe").len(), MONITOR_CAP_PER_WORKSPACE as usize);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Monitor check records: last_hash/last_checked_at/last_changed move
+    /// on record_check; get/delete are workspace-scoped.
+    #[test]
+    fn monitor_check_record_and_scoped_delete() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-monrec-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        let m = store
+            .monitor_add("vibe", "https://example.com/docs", Some("docs"), Some(300), Some("noise"))
+            .unwrap();
+        assert!(m.id.starts_with("mon_"));
+        assert_eq!(m.last_hash, None);
+        assert_eq!(m.last_changed, None);
+
+        store.monitor_record_check(&m.id, "hash-one", 1000, true, Some("ev_old"));
+        let got = store.monitor_get("vibe", &m.id).unwrap();
+        assert_eq!(got.last_hash.as_deref(), Some("hash-one"));
+        assert_eq!(got.last_checked_at, Some(1000));
+        assert_eq!(got.last_changed, Some(true));
+        assert_eq!(got.check_interval_s, Some(300));
+        // P2 #5: pattern + last capture id persist with the check record.
+        assert_eq!(got.ignore_pattern.as_deref(), Some("noise"));
+        assert_eq!(got.last_evidence_id.as_deref(), Some("ev_old"));
+
+        // Workspace scoping: another agent's workspace cannot see or
+        // delete this monitor.
+        assert!(store.monitor_get("fable", &m.id).is_none());
+        assert!(!store.monitor_delete("fable", &m.id));
+        assert!(store.monitor_get("vibe", &m.id).is_some());
+        assert!(store.monitor_delete("vibe", &m.id));
+        assert!(store.monitor_get("vibe", &m.id).is_none());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn disclosure_case_roundtrip_update_and_scoping() {
+        let dir = std::env::temp_dir().join(format!("rgw-store-dcv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("dcv.db");
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        let c = store
+            .disclosure_case_add(
+                "vibe",
+                "github",
+                Some("GitHub Security Bug Bounty"),
+                Some("XSS tagihan"),
+                Some("rpt_1"),
+                None,
+                "v1",
+            )
+            .unwrap();
+        assert!(c.id.starts_with("dsc_"));
+        assert_eq!(c.status, crate::triage::DISCLOSURE_STATUS_DRAFT_READY);
+        assert_eq!(c.version, "v1");
+        assert!(!c.closed_automatically);
+
+        // Update: submission data + sticky auto-close flag roundtrip.
+        let mut c2 = c.clone();
+        c2.report_id = Some("H1-42".into());
+        c2.status = crate::triage::DISCLOSURE_STATUS_SENT_PRIVATE.into();
+        c2.submitted_at = Some(1_700_000_000);
+        c2.closed_automatically = true;
+        c2.policy_permits = Some(false);
+        assert!(store.disclosure_case_update(&c2));
+        let back = store.disclosure_case_get("vibe", &c.id).unwrap();
+        assert_eq!(back.report_id.as_deref(), Some("H1-42"));
+        assert_eq!(back.status, crate::triage::DISCLOSURE_STATUS_SENT_PRIVATE);
+        assert_eq!(back.submitted_at, Some(1_700_000_000));
+        assert!(back.closed_automatically);
+        assert_eq!(back.policy_permits, Some(false));
+        // Immutable identity fields never change.
+        assert_eq!(back.created_at, c.created_at);
+        assert_eq!(back.channel, "github");
+
+        // List filters.
+        assert_eq!(store.disclosure_case_list("vibe", None, None).len(), 1);
+        assert_eq!(
+            store
+                .disclosure_case_list("vibe", Some(crate::triage::DISCLOSURE_STATUS_DRAFT_READY), None)
+                .len(),
+            0
+        );
+        assert_eq!(
+            store
+                .disclosure_case_list("vibe", Some(crate::triage::DISCLOSURE_STATUS_SENT_PRIVATE), Some("github"))
+                .len(),
+            1
+        );
+
+        // Workspace scoping: another agent's workspace sees nothing.
+        assert!(store.disclosure_case_get("fable", &c.id).is_none());
+        assert!(!store.disclosure_case_update(&{
+            let mut other = c2.clone();
+            other.workspace = "fable".into();
+            other
+        }));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B4 (regression, gateway-test 2026-11-30): a sweep that SKIPS
+    /// evidence (still referenced by a finding) must NOT stamp
+    /// purged_at — the policy stays eligible and the next sweep
+    /// retries it, as the schema comment promises. Once the finding
+    /// reference is gone, the retry purges the evidence.
+    #[test]
+    fn retention_sweep_retries_skipped_referenced_evidence() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-sweep-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        let ev = store
+            .evidence_put(
+                "tester",
+                "sweep body",
+                "https://sweep.example/x",
+                None,
+                Some("sweep"),
+                None,
+                None,
+                "manual",
+                "sweep body",
+                Some(false),
+            )
+            .unwrap();
+        assert!(
+            store
+                .evidence_update_meta("tester", &ev, None, None, Some("prog-sweep"))
+                .unwrap()
+        );
+        let (finding, _status) = store
+            .finding_put("tester", "advrow-sweep", "pkg-sweep", "1.0")
+            .unwrap();
+        store.finding_verify("tester", &finding, &[ev.clone()]).unwrap();
+        store.retention_policy_put("tester", "prog-sweep", 0, 7).unwrap();
+        store.retention_close("tester", "prog-sweep").unwrap();
+
+        // First sweep: the evidence is held (still referenced), so the
+        // policy must NOT be stamped — it stays eligible for retry.
+        let purged = store.retention_sweep("tester", "tester").unwrap();
+        assert_eq!(purged.len(), 1);
+        assert_eq!(purged[0].purged_evidence, 0);
+        assert_eq!(purged[0].skipped_referenced, 1);
+        assert!(
+            store
+                .retention_policy_get("tester", "prog-sweep")
+                .unwrap()
+                .purged_at
+                .is_none(),
+            "a skipped policy must be retried (purged_at not stamped)"
+        );
+
+        // Release the finding reference: the retry now purges it.
+        store.finding_verify("tester", &finding, &[]).unwrap();
+        let purged = store.retention_sweep("tester", "tester").unwrap();
+        assert_eq!(purged.len(), 1, "the skipped policy is selected again");
+        assert_eq!(purged[0].purged_evidence, 1);
+        assert!(
+            store
+                .retention_policy_get("tester", "prog-sweep")
+                .unwrap()
+                .purged_at
+                .is_some(),
+            "fully swept policies are stamped once"
+        );
+        assert!(
+            store.evidence_get_scoped("tester", &ev).is_none(),
+            "purged on the retry"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+}

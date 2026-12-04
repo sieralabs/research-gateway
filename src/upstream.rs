@@ -1,0 +1,719 @@
+//! Upstream HTTP clients: Keenable (public + keyed, search + fetch) and
+//! Firecrawl (v2 scrape, FALLBACK ONLY). No handler code here.
+//!
+//! Verified endpoint facts (docs.keenable.ai, verified by coordinator):
+//!   Public search:  POST https://api.keenable.ai/v1/search/public
+//!     header X-Keenable-Title: SIERA Research Gateway (no key)
+//!     JSON {"query", "site"?, "published_after"?, "max_results"}
+//!     response {"results":[{"title","url","snippet","published_at?",...}]}
+//!   Keyed search:   POST https://api.keenable.ai/v1/search  (X-API-Key)
+//!   Public fetch:   POST https://api.keenable.ai/v1/fetch/public
+//!     JSON {"urls":[url], "content":{"max_chars":N}}
+//!     response {"results":[{"url","title","content","truncated",
+//!                "total_chars", ...}]} (per-URL failure: {"url","error"})
+//!   Keyed fetch:    POST https://api.keenable.ai/v1/fetch   (X-API-Key)
+//!   Firecrawl:      POST https://api.firecrawl.dev/v2/scrape
+//!     Authorization: Bearer <one of the ROTATING Firecrawl keys
+//!     (FIRECRAWL_API_KEY, FIRECRAWL_API_KEY_2)>, JSON (see
+//!     FirecrawlScrapeBody — MAXIMAL
+//!     Free-tier settings so the fallback can open difficult JS-heavy
+//!     pages; verified against docs.firecrawl.dev scrape reference):
+//!     {url, formats:["markdown"], onlyMainContent:false, maxAge:0,
+//!      waitFor:5000, timeout:120000, blockAds:true,
+//!      removeBase64Images:true, proxy:"auto"}
+//!     All of these are plain scrape options with no credit surcharge
+//!     (scrape = 1 credit/page on every plan, incl. Free; enhanced/auto
+//!     proxies bill at the regular cost per the docs). NO `actions` —
+//!     read-only scraping, nothing is clicked, typed, or submitted.
+//!     402 when credits are exhausted (never retry after 402).
+//!
+//! Provider key values are held only by these clients; never logged, never
+//! returned, never forwarded from the agent's Bearer token.
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::time::Duration;
+
+pub const KEENABLE_SEARCH_PUBLIC_URL: &str = "https://api.keenable.ai/v1/search/public";
+pub const KEENABLE_SEARCH_KEYED_URL: &str = "https://api.keenable.ai/v1/search";
+pub const KEENABLE_FETCH_PUBLIC_URL: &str = "https://api.keenable.ai/v1/fetch/public";
+pub const KEENABLE_FETCH_KEYED_URL: &str = "https://api.keenable.ai/v1/fetch";
+pub const KEENABLE_TITLE: &str = "SIERA Research Gateway";
+pub const FIRECRAWL_SCRAPE_URL: &str = "https://api.firecrawl.dev/v2/scrape";
+
+/// Firecrawl-side scrape timeout in ms (API range 1,000–300,000).
+/// Long enough for slow, JS-heavy pages to fully render.
+pub const FIRECRAWL_SCRAPE_TIMEOUT_MS: u32 = 120_000;
+
+/// Extra wait after page load in ms, for JS/lazy-loaded content.
+/// This is on top of Firecrawl's built-in smart wait; API max is 60,000.
+pub const FIRECRAWL_WAIT_FOR_MS: u32 = 5_000;
+
+/// Local reqwest timeout for the Firecrawl client: the Firecrawl-side
+/// timeout (120 s) plus transfer margin, so the gateway never cuts the
+/// connection before Firecrawl answers.
+pub const FIRECRAWL_CLIENT_TIMEOUT_SECS: u64 = 150;
+
+/// Fetch markdown is capped at 20,000 characters (also the API contract).
+pub const MAX_MARKDOWN_CHARS: usize = 20_000;
+
+// ---------------------------------------------------------------------------
+// Call outcomes (shared by both clients)
+// ---------------------------------------------------------------------------
+
+/// The result of one upstream call, mapped from HTTP / transport reality.
+#[derive(Debug)]
+pub enum UpstreamOutcome<T> {
+    /// 2xx with a parsed body.
+    Ok(T),
+    /// HTTP 429. `retry_after_s` from the Retry-After header when present.
+    RateLimited { retry_after_s: Option<u64> },
+    /// HTTP 402 — upstream credit quota exhausted. NEVER retry after this.
+    QuotaExhausted,
+    /// Any other non-2xx status.
+    Status { status: u16 },
+    /// Network / protocol error (connection refused, TLS, invalid body...).
+    Transport(String),
+    /// The request timed out.
+    Timeout,
+}
+
+impl<T> UpstreamOutcome<T> {
+    /// Transform the Ok payload, passing failures through unchanged.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> UpstreamOutcome<U> {
+        match self {
+            UpstreamOutcome::Ok(v) => UpstreamOutcome::Ok(f(v)),
+            UpstreamOutcome::RateLimited { retry_after_s } => {
+                UpstreamOutcome::RateLimited { retry_after_s }
+            }
+            UpstreamOutcome::QuotaExhausted => UpstreamOutcome::QuotaExhausted,
+            UpstreamOutcome::Status { status } => UpstreamOutcome::Status { status },
+            UpstreamOutcome::Transport(e) => UpstreamOutcome::Transport(e),
+            UpstreamOutcome::Timeout => UpstreamOutcome::Timeout,
+        }
+    }
+}
+
+fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+/// Send one JSON POST and map HTTP/transport reality to an outcome.
+/// Shared by the Keenable, Firecrawl and Meta LLM clients; the request
+/// body (which can contain prompt content) is never logged.
+pub(crate) async fn send_json<T: DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    body: &impl Serialize,
+) -> UpstreamOutcome<T> {
+    let resp = match http.post(url).headers(headers).json(body).send().await {
+        Ok(r) => r,
+        Err(e) if e.is_timeout() => return UpstreamOutcome::Timeout,
+        Err(e) => return UpstreamOutcome::Transport(e.to_string()),
+    };
+    let status = resp.status().as_u16();
+    if status == 429 {
+        let retry_after_s = retry_after_secs(&resp);
+        return UpstreamOutcome::RateLimited { retry_after_s };
+    }
+    if status == 402 {
+        return UpstreamOutcome::QuotaExhausted;
+    }
+    if !(200..300).contains(&status) {
+        return UpstreamOutcome::Status { status };
+    }
+    match resp.json::<T>().await {
+        Ok(parsed) => UpstreamOutcome::Ok(parsed),
+        Err(e) if e.is_timeout() => UpstreamOutcome::Timeout,
+        Err(e) => UpstreamOutcome::Transport(format!("invalid upstream body: {}", e)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keenable wire types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct KeenableSearchBody {
+    pub query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_after: Option<String>,
+    pub max_results: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct KeenableFetchBody {
+    urls: Vec<String>,
+    content: KeenableFetchContent,
+}
+
+#[derive(Debug, Serialize)]
+struct KeenableFetchContent {
+    max_chars: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct KeenableSearchResponse {
+    #[serde(default)]
+    results: Vec<KeenableSearchItem>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct KeenableSearchItem {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub snippet: String,
+    #[serde(default)]
+    pub published_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KeenableFetchResponse {
+    #[serde(default)]
+    results: Vec<KeenableFetchItem>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct KeenableFetchItem {
+    /// The URL this item's content was actually fetched from (final URL
+    /// after redirects, when Keenable reports one).
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub truncated: bool,
+    /// Per-URL failure object ({"url":..., "error":{...}}) — the call itself
+    /// still returns 200 when a single page fails.
+    #[serde(default)]
+    pub error: Option<serde_json::Value>,
+}
+
+// ---------------------------------------------------------------------------
+// Keenable client
+// ---------------------------------------------------------------------------
+
+pub struct KeenableClient {
+    http: reqwest::Client,
+    /// Secret; never log. Empty = keyed endpoints unavailable.
+    api_key: String,
+}
+
+impl KeenableClient {
+    pub fn new(api_key: String) -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .expect("reqwest client"),
+            api_key,
+        }
+    }
+
+    /// True when the keyed retry path is available.
+    pub fn has_key(&self) -> bool {
+        !self.api_key.is_empty()
+    }
+
+    fn public_headers() -> reqwest::header::HeaderMap {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert(
+            "x-keenable-title",
+            reqwest::header::HeaderValue::from_static(KEENABLE_TITLE),
+        );
+        h
+    }
+
+    fn keyed_headers(&self) -> reqwest::header::HeaderMap {
+        let mut h = reqwest::header::HeaderMap::new();
+        // Key value never logged; HeaderValue::from_str cannot leak it.
+        if let Ok(v) = reqwest::header::HeaderValue::from_str(&self.api_key) {
+            h.insert("x-api-key", v);
+        }
+        h
+    }
+
+    pub async fn search_public(
+        &self,
+        body: &KeenableSearchBody,
+    ) -> UpstreamOutcome<Vec<KeenableSearchItem>> {
+        let out: UpstreamOutcome<KeenableSearchResponse> =
+            send_json(&self.http, KEENABLE_SEARCH_PUBLIC_URL, Self::public_headers(), body).await;
+        out.map(|r| r.results)
+    }
+
+    pub async fn search_keyed(
+        &self,
+        body: &KeenableSearchBody,
+    ) -> UpstreamOutcome<Vec<KeenableSearchItem>> {
+        let out: UpstreamOutcome<KeenableSearchResponse> =
+            send_json(&self.http, KEENABLE_SEARCH_KEYED_URL, self.keyed_headers(), body).await;
+        out.map(|r| r.results)
+    }
+
+    pub async fn fetch_public(
+        &self,
+        url: &str,
+        max_chars: u32,
+    ) -> UpstreamOutcome<Vec<KeenableFetchItem>> {
+        let body = KeenableFetchBody {
+            urls: vec![url.to_string()],
+            content: KeenableFetchContent { max_chars },
+        };
+        let out: UpstreamOutcome<KeenableFetchResponse> =
+            send_json(&self.http, KEENABLE_FETCH_PUBLIC_URL, Self::public_headers(), &body).await;
+        out.map(|r| r.results)
+    }
+
+    pub async fn fetch_keyed(
+        &self,
+        url: &str,
+        max_chars: u32,
+    ) -> UpstreamOutcome<Vec<KeenableFetchItem>> {
+        let body = KeenableFetchBody {
+            urls: vec![url.to_string()],
+            content: KeenableFetchContent { max_chars },
+        };
+        let out: UpstreamOutcome<KeenableFetchResponse> =
+            send_json(&self.http, KEENABLE_FETCH_KEYED_URL, self.keyed_headers(), &body).await;
+        out.map(|r| r.results)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Firecrawl client (FALLBACK ONLY; guarded on key presence)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct FirecrawlScrapeResponse {
+    #[serde(default)]
+    data: Option<FirecrawlScrapeData>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct FirecrawlScrapeData {
+    #[serde(default)]
+    markdown: String,
+    #[serde(default)]
+    metadata: Option<FirecrawlScrapeMetadata>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FirecrawlScrapeMetadata {
+    #[serde(default)]
+    title: Option<String>,
+    /// The URL the scraper actually landed on (after redirects).
+    #[serde(default, rename = "sourceURL")]
+    source_url: Option<String>,
+}
+
+pub struct FirecrawlScrapeResult {
+    pub markdown: String,
+    pub title: Option<String>,
+    /// Final URL after redirects, when Firecrawl reported one.
+    pub final_url: Option<String>,
+}
+
+pub struct FirecrawlClient {
+    http: reqwest::Client,
+    /// Non-empty API keys in rotation order (FIRECRAWL_API_KEY, then
+    /// FIRECRAWL_API_KEY_2). Secrets; never log values. Empty vec =
+    /// fallback disabled entirely.
+    keys: Vec<String>,
+    /// Rotation state (which key is active; which are 402-exhausted for
+    /// the current billing cycle). Cycle-scoped: a 402 key is never
+    /// retried within its cycle, and flags reset when the cycle (YYYY-MM)
+    /// changes or the process restarts.
+    state: std::sync::Mutex<FirecrawlKeyState>,
+}
+
+struct FirecrawlKeyState {
+    /// Billing cycle the exhausted flags belong to (YYYY-MM).
+    cycle: String,
+    /// Index of the key rotation prefers first.
+    active: usize,
+    /// Per-key 402-exhausted flags for `cycle`.
+    exhausted: Vec<bool>,
+}
+
+/// Request body for POST /v2/scrape. MAXIMAL Free-tier settings (verified
+/// against docs.firecrawl.dev, scrape endpoint reference):
+///   - formats: ["markdown"] ONLY (guardrail).
+///   - onlyMainContent: false — keep the full page, not just the main
+///     content region, so slow/lazy pages with content outside <main>
+///     still yield useful text.
+///   - maxAge: 0 — never serve a stale cached scrape; always fetch fresh.
+///   - waitFor: 5,000 ms — extra wait after load for JS/lazy content.
+///   - timeout: 120,000 ms — Firecrawl-side ceiling for slow pages.
+///   - blockAds / removeBase64Images: true — cut noise and payload size.
+///   - proxy: "auto" — basic first, automatic enhanced-proxy retry on
+///     anti-bot sites; the docs state enhanced carries NO credit
+///     surcharge (regular cost billed either way).
+/// None of these add credits on any plan. NO `actions` field: scraping
+/// is strictly read-only.
+#[derive(Debug, Serialize)]
+struct FirecrawlScrapeBody {
+    url: String,
+    formats: Vec<String>,
+    #[serde(rename = "onlyMainContent")]
+    only_main_content: bool,
+    /// Cache max-age in ms; 0 = always fresh scrape.
+    #[serde(rename = "maxAge")]
+    max_age: u32,
+    /// Extra post-load wait in ms.
+    #[serde(rename = "waitFor")]
+    wait_for: u32,
+    /// Firecrawl-side timeout in ms.
+    timeout: u32,
+    #[serde(rename = "blockAds")]
+    block_ads: bool,
+    /// NOTE: the API field is `removeBase64Images` (not "removeBase64").
+    #[serde(rename = "removeBase64Images")]
+    remove_base64_images: bool,
+    /// "basic" | "enhanced" | "auto" — see struct docs.
+    proxy: String,
+}
+
+impl FirecrawlScrapeBody {
+    /// The maximal body sent for every fallback scrape.
+    fn new(url: &str) -> Self {
+        Self {
+            url: url.to_string(),
+            formats: vec!["markdown".to_string()],
+            only_main_content: false,
+            max_age: 0,
+            wait_for: FIRECRAWL_WAIT_FOR_MS,
+            timeout: FIRECRAWL_SCRAPE_TIMEOUT_MS,
+            block_ads: true,
+            remove_base64_images: true,
+            proxy: "auto".to_string(),
+        }
+    }
+}
+
+impl FirecrawlClient {
+    /// `keys` may contain empty entries (unconfigured vars); they are
+    /// filtered out. Key order = rotation preference.
+    pub fn new(keys: Vec<String>) -> Self {
+        let keys: Vec<String> = keys
+            .into_iter()
+            .filter(|k| !k.trim().is_empty())
+            .collect();
+        let n = keys.len();
+        Self {
+            http: reqwest::Client::builder()
+                // Covers the 120 s Firecrawl-side timeout + margin; see
+                // FIRECRAWL_CLIENT_TIMEOUT_SECS.
+                .timeout(Duration::from_secs(FIRECRAWL_CLIENT_TIMEOUT_SECS))
+                .build()
+                .expect("reqwest client"),
+            keys,
+            state: std::sync::Mutex::new(FirecrawlKeyState {
+                cycle: String::new(),
+                active: 0,
+                exhausted: vec![false; n],
+            }),
+        }
+    }
+
+    /// True only when at least one Firecrawl key is configured. The
+    /// fallback path never fires when this is false; the Keenable result
+    /// is returned as-is instead.
+    pub fn is_configured(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
+    /// Rotation status for the metrics endpoint: (active key index when
+    /// configured, per-key 402-exhausted flags). Callers derive labels
+    /// (e.g. "firecrawl-1"); key VALUES never leave this client.
+    pub fn key_status(&self) -> (Option<usize>, Vec<bool>) {
+        if self.keys.is_empty() {
+            return (None, Vec::new());
+        }
+        self.with_state(|s| (Some(s.active), s.exhausted.clone()))
+    }
+
+    /// Access the rotation state, resetting 402-exhausted flags when the
+    /// billing cycle (YYYY-MM) changed since they were set.
+    fn with_state<R>(&self, f: impl FnOnce(&mut FirecrawlKeyState) -> R) -> R {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cycle = crate::auth::utc_year_month();
+        if st.cycle != cycle {
+            st.cycle = cycle;
+            for e in st.exhausted.iter_mut() {
+                *e = false;
+            }
+        }
+        f(&mut st)
+    }
+
+    /// Key rotation core (revised #2): run `attempt(key_index)` against
+    /// keys until one succeeds or no usable key remains, so agents never
+    /// stop while another key works.
+    /// - 402 (credits exhausted): the key is marked exhausted for the
+    ///   billing cycle and the NEXT key is tried. The SAME key is never
+    ///   retried after its 402 until the cycle changes (original
+    ///   "never retry a 402" guardrail, per key).
+    /// - 429 (rate limited): the next key is tried immediately (separate
+    ///   rate bucket). When ALL keys are rate limited, the FIRST
+    ///   observed Retry-After is returned — upstream Retry-After is
+    ///   always honored, never ignored.
+    /// - Timeout/transport/status errors are key-independent: returned
+    ///   as-is without rotating.
+    async fn rotate<T, F, Fut>(&self, attempt: F) -> UpstreamOutcome<T>
+    where
+        F: Fn(usize) -> Fut,
+        Fut: std::future::Future<Output = UpstreamOutcome<T>>,
+    {
+        let n = self.keys.len();
+        if n == 0 {
+            // Unconfigured; core never calls scrape in this state.
+            return UpstreamOutcome::QuotaExhausted;
+        }
+        let mut first_rate_limited: Option<Option<u64>> = None;
+        let mut tried = vec![false; n];
+        for _ in 0..n {
+            let idx = self.with_state(|s| {
+                for k in 0..n {
+                    let k = (s.active + k) % n;
+                    if !tried[k] && !s.exhausted[k] {
+                        s.active = k;
+                        return Some(k);
+                    }
+                }
+                None
+            });
+            let Some(idx) = idx else { break };
+            tried[idx] = true;
+            match attempt(idx).await {
+                UpstreamOutcome::Ok(v) => return UpstreamOutcome::Ok(v),
+                UpstreamOutcome::QuotaExhausted => {
+                    self.with_state(|s| s.exhausted[idx] = true);
+                }
+                UpstreamOutcome::RateLimited { retry_after_s } => {
+                    if first_rate_limited.is_none() {
+                        first_rate_limited = Some(retry_after_s);
+                    }
+                }
+                other => return other,
+            }
+        }
+        match first_rate_limited {
+            Some(retry_after_s) => UpstreamOutcome::RateLimited { retry_after_s },
+            None => UpstreamOutcome::QuotaExhausted,
+        }
+    }
+
+    pub async fn scrape(&self, url: &str) -> UpstreamOutcome<FirecrawlScrapeResult> {
+        let out: UpstreamOutcome<FirecrawlScrapeResponse> = self
+            .rotate(|idx| {
+                let mut headers = reqwest::header::HeaderMap::new();
+                if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!(
+                    "Bearer {}",
+                    self.keys[idx]
+                )) {
+                    headers.insert("authorization", v);
+                }
+                let body = FirecrawlScrapeBody::new(url);
+                async move { send_json(&self.http, FIRECRAWL_SCRAPE_URL, headers, &body).await }
+            })
+            .await;
+        out.map(|r| {
+            let data = r.data.unwrap_or_default();
+            let (title, final_url) = match data.metadata {
+                Some(m) => (m.title, m.source_url),
+                None => (None, None),
+            };
+            FirecrawlScrapeResult {
+                markdown: data.markdown,
+                title,
+                final_url,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// The maximal scrape body must serialize with the exact Firecrawl v2
+    /// field names, markdown-only formats, maximal Free-tier values, and
+    /// NO `actions` key (read-only scraping guardrail).
+    #[test]
+    fn firecrawl_scrape_body_is_maximal_and_read_only() {
+        let json = serde_json::to_value(FirecrawlScrapeBody::new("https://example.com/a"))
+            .expect("serialize scrape body");
+        let obj = json.as_object().expect("body is a JSON object");
+
+        // Exact field set — nothing extra (no actions, no steers, nothing).
+        let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "blockAds",
+                "formats",
+                "maxAge",
+                "onlyMainContent",
+                "proxy",
+                "removeBase64Images",
+                "timeout",
+                "url",
+                "waitFor",
+            ]
+        );
+
+        // Markdown ONLY — the gateway's format guardrail.
+        assert_eq!(json["formats"], serde_json::json!(["markdown"]));
+        // Full page (not main-content-only), fresh fetch, no cache reads.
+        assert_eq!(json["url"], serde_json::json!("https://example.com/a"));
+        assert_eq!(json["onlyMainContent"], serde_json::json!(false));
+        assert_eq!(json["maxAge"], serde_json::json!(0));
+        // Slow/JS-heavy pages: extra post-load wait + long Firecrawl-side
+        // timeout (API bounds: waitFor <= 60000, timeout <= 300000).
+        assert_eq!(json["waitFor"], serde_json::json!(FIRECRAWL_WAIT_FOR_MS));
+        assert_eq!(
+            json["timeout"],
+            serde_json::json!(FIRECRAWL_SCRAPE_TIMEOUT_MS)
+        );
+        assert!(json["waitFor"].as_u64().unwrap() <= 60_000);
+        assert!(json["timeout"].as_u64().unwrap() <= 300_000);
+        assert!(json["timeout"].as_u64().unwrap() >= 1_000);
+        // Noise/size reduction.
+        assert_eq!(json["blockAds"], serde_json::json!(true));
+        assert_eq!(json["removeBase64Images"], serde_json::json!(true));
+        // Proxy: documented as no-credit-surcharge ("auto" retries with
+        // enhanced proxies on anti-bot sites, regular cost either way).
+        assert_eq!(json["proxy"], serde_json::json!("auto"));
+    }
+
+    /// QA for revised #2 (rotation): key 1 returns 402 — the gateway
+    /// must switch to key 2 and the caller sees SUCCESS, no error.
+    #[tokio::test]
+    async fn rotation_switches_key_on_402_without_error() {
+        let c = FirecrawlClient::new(vec!["k-one".into(), "k-two".into()]);
+        assert!(c.is_configured());
+        let calls: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let out: UpstreamOutcome<u32> = c
+            .rotate(|idx| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(idx);
+                    if idx == 0 {
+                        UpstreamOutcome::QuotaExhausted
+                    } else {
+                        UpstreamOutcome::Ok(7)
+                    }
+                }
+            })
+            .await;
+        assert!(matches!(out, UpstreamOutcome::Ok(7)));
+        assert_eq!(*calls.lock().unwrap(), vec![0, 1]);
+        // Key 1 is now marked exhausted for the cycle; the next call goes
+        // straight to key 2, and key 1 is never retried after its 402.
+        let out2: UpstreamOutcome<u32> = c
+            .rotate(|idx| async move { UpstreamOutcome::Ok(idx as u32) })
+            .await;
+        assert!(matches!(out2, UpstreamOutcome::Ok(1)));
+        let (active, exhausted) = c.key_status();
+        assert_eq!(active, Some(1));
+        assert_eq!(exhausted, vec![true, false]);
+    }
+
+    /// All keys 402 -> QuotaExhausted (every key marked, agent told the
+    /// quota is gone — nothing is hammered afterwards).
+    #[tokio::test]
+    async fn rotation_all_keys_402_reports_quota_exhausted() {
+        let c = FirecrawlClient::new(vec!["k-one".into(), "k-two".into()]);
+        let out: UpstreamOutcome<u32> =
+            c.rotate(|_idx| async move { UpstreamOutcome::QuotaExhausted }).await;
+        assert!(matches!(out, UpstreamOutcome::QuotaExhausted));
+        assert_eq!(c.key_status().1, vec![true, true]);
+    }
+
+    /// 429 rotates to the next key; when ALL keys are rate limited the
+    /// FIRST observed Retry-After is returned (never ignored).
+    #[tokio::test]
+    async fn rotation_respects_retry_after_when_all_keys_rate_limited() {
+        let c = FirecrawlClient::new(vec!["k-one".into(), "k-two".into()]);
+        // Key 1 rate limited, key 2 fine -> success via key 2.
+        let out: UpstreamOutcome<u32> = c
+            .rotate(|idx| async move {
+                if idx == 0 {
+                    UpstreamOutcome::RateLimited { retry_after_s: Some(30) }
+                } else {
+                    UpstreamOutcome::Ok(1)
+                }
+            })
+            .await;
+        assert!(matches!(out, UpstreamOutcome::Ok(1)));
+
+        // Fresh client: both keys rate limited -> RateLimited with the
+        // first Retry-After (30), honoring upstream.
+        let c2 = FirecrawlClient::new(vec!["k-one".into(), "k-two".into()]);
+        let out2: UpstreamOutcome<u32> = c2
+            .rotate(|idx| async move {
+                UpstreamOutcome::RateLimited {
+                    retry_after_s: Some(if idx == 0 { 30 } else { 90 }),
+                }
+            })
+            .await;
+        assert!(matches!(out2, UpstreamOutcome::RateLimited { retry_after_s: Some(30) }));
+    }
+
+    /// Key-independent failures (transport/timeout/status) do NOT rotate:
+    /// the error is surfaced immediately, no key is burned.
+    #[tokio::test]
+    async fn rotation_does_not_rotate_on_transport_errors() {
+        let c = FirecrawlClient::new(vec!["k-one".into(), "k-two".into()]);
+        let calls: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let out: UpstreamOutcome<u32> = c
+            .rotate(|idx| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(idx);
+                    UpstreamOutcome::Transport("boom".into())
+                }
+            })
+            .await;
+        assert!(matches!(out, UpstreamOutcome::Transport(_)));
+        assert_eq!(*calls.lock().unwrap(), vec![0]);
+    }
+
+    /// No keys configured -> unconfigured (fallback never fires), and an
+    /// (unreachable-in-core) rotate reports QuotaExhausted, not a hang.
+    #[tokio::test]
+    async fn rotation_with_no_keys_is_unconfigured() {
+        let c = FirecrawlClient::new(vec![String::new(), "  ".into()]);
+        assert!(!c.is_configured());
+        assert_eq!(c.key_status(), (None, Vec::new()));
+        let out: UpstreamOutcome<u32> = c.rotate(|_idx| async move { UpstreamOutcome::Ok(1) }).await;
+        assert!(matches!(out, UpstreamOutcome::QuotaExhausted));
+    }
+
+    /// The local client timeout must cover the Firecrawl-side timeout
+    /// plus margin, so the gateway never times out first.
+    #[test]
+    fn firecrawl_client_timeout_covers_scrape_timeout() {
+        let scrape_secs = FIRECRAWL_SCRAPE_TIMEOUT_MS as u64 / 1_000;
+        assert!(FIRECRAWL_CLIENT_TIMEOUT_SECS > scrape_secs);
+        assert!(FIRECRAWL_CLIENT_TIMEOUT_SECS - scrape_secs >= 25);
+    }
+}

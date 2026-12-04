@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Research-gateway CLI for agents: search, fetch, metrics — without a key.
+
+The agent's key is read straight from the gateway's keys file (mode 600,
+root-only), used as the Bearer header, and never printed, echoed into
+shell history, or written anywhere. The agent only needs its own name.
+
+Agent identity comes from, in order:
+  1. --agent NAME
+  2. $GATEWAY_AGENT
+  3. the name the command was invoked as: gateway-<name>
+
+Examples:
+  gateway-vibe search "rust axum 0.8 release notes" --limit 5
+  gateway-mlai fetch https://example.com/article
+  GATEWAY_AGENT=sekar gateway metrics
+  gateway --agent hunter whoami
+
+Exit codes: 0 ok, 1 request failed (HTTP or network), 2 setup/usage.
+"""
+
+import json
+import os
+import stat
+import sys
+import urllib.error
+import urllib.request
+
+DEFAULT_KEYS_FILE = "/root/research-gateway-keys"
+DEFAULT_BASES = ["http://127.0.0.1:3100", "https://tool.sieralabs.com"]
+REQUEST_TIMEOUT_S = 60
+PROBE_TIMEOUT_S = 2
+
+USAGE = """\
+usage: gateway [--agent NAME] [--url BASE] [--raw] <command> [args]
+
+commands:
+  search <query words...> [--limit N] [--site DOMAIN] [--published-after DATE]
+  fetch <url> [--max-age-s N]
+  metrics                    Firecrawl credit usage for this agent
+  health                     gateway liveness (no key needed)
+  whoami                     which agent/key/base this command would use
+  agents                     agent names present in the keys file
+
+global options:
+  --agent NAME   agent name (else $GATEWAY_AGENT, else gateway-<name>)
+  --url BASE     gateway base URL (else $GATEWAY_URL, else auto)
+  --raw          print the response body exactly as received
+
+examples:
+  gateway-vibe search "solana hackathon" --limit 5
+  gateway --agent mlai fetch https://docs.rs/axum/latest/axum/
+  GATEWAY_AGENT=sekar gateway metrics
+"""
+
+
+class SetupError(Exception):
+    """Bad config or usage: exit 2."""
+
+
+def fail(message, code):
+    sys.stderr.write("gateway: %s\n" % message)
+    return code
+
+
+def invoked_agent():
+    name = os.path.basename(sys.argv[0])
+    prefix = "gateway-"
+    if name.startswith(prefix) and len(name) > len(prefix):
+        return name[len(prefix):]
+    return None
+
+
+def split_global(argv):
+    """Pull --agent/--url/--raw out of argv wherever they appear."""
+    opts = {"agent": None, "url": None, "raw": False}
+    rest = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--agent" or arg == "--url":
+            if i + 1 >= len(argv):
+                raise SetupError("%s needs a value" % arg)
+            opts[arg[2:]] = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--agent=") or arg.startswith("--url="):
+            name, _, value = arg.partition("=")
+            opts[name[2:]] = value
+            i += 1
+            continue
+        if arg == "--raw":
+            opts["raw"] = True
+            i += 1
+            continue
+        rest.append(arg)
+        i += 1
+    return opts, rest
+
+
+def split_flags(args, value_flags, bool_flags=()):
+    flags = {}
+    positional = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg.startswith("--"):
+            name, _, inline = arg.partition("=")
+            if name in value_flags:
+                if inline:
+                    flags[name] = inline
+                    i += 1
+                elif i + 1 < len(args):
+                    flags[name] = args[i + 1]
+                    i += 2
+                else:
+                    raise SetupError("%s needs a value" % name)
+                continue
+            if arg in bool_flags:
+                flags[arg] = True
+                i += 1
+                continue
+            raise SetupError("unknown option %s" % arg)
+        positional.append(arg)
+        i += 1
+    return flags, positional
+
+
+def flag(flags, *names):
+    for name in names:
+        if name in flags:
+            return flags[name]
+    return None
+
+
+def load_keys(path):
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        raise SetupError("keys file not found: %s" % path)
+    except PermissionError:
+        raise SetupError(
+            "cannot stat %s (run as root; the keys file is root-only)" % path
+        )
+    if info.st_mode & 0o077:
+        raise SetupError(
+            "keys file %s is %s; refusing to read a key file that is not 600"
+            % (path, stat.filemode(info.st_mode))
+        )
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except PermissionError:
+        raise SetupError("cannot read %s (run as root; the keys file is root-only)" % path)
+    keys = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, key = line.split("=", 1)
+        name, key = name.strip(), key.strip()
+        if name and key:
+            keys.setdefault(name, key)
+    if not keys:
+        raise SetupError("no agent keys found in %s" % path)
+    return keys
+
+
+def probe(base):
+    try:
+        with urllib.request.urlopen(base + "/healthz", timeout=PROBE_TIMEOUT_S) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def resolve_base(explicit):
+    base = explicit or os.environ.get("GATEWAY_URL")
+    if base:
+        return base.rstrip("/")
+    for candidate in DEFAULT_BASES:
+        if probe(candidate):
+            return candidate
+    return DEFAULT_BASES[0]
+
+
+def call(base, path, key=None, payload=None):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(
+        base + path,
+        data=data,
+        method="POST" if data is not None else "GET",
+    )
+    if key:
+        request.add_header("Authorization", "Bearer " + key)
+    request.add_header("Content-Type", "application/json")
+    request.add_header("User-Agent", "research-gateway-cli/1")
+    try:
+        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_S) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as err:
+        return err.code, err.read()
+
+
+def emit(body, raw):
+    text = body.decode("utf-8", "replace")
+    if raw:
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        return
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        return
+    sys.stdout.write(json.dumps(parsed, indent=2, ensure_ascii=False) + "\n")
+
+
+def request_id_of(body):
+    try:
+        parsed = json.loads(body.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    if isinstance(parsed, dict):
+        return parsed.get("request_id")
+    return None
+
+
+def run(opts, rest):
+    base = resolve_base(opts["url"])
+    command = rest[0] if rest else "help"
+    args = rest[1:]
+
+    if command in ("help", "-h", "--help"):
+        sys.stdout.write(USAGE)
+        return 0
+
+    keys_file = os.environ.get("GATEWAY_KEYS_FILE", DEFAULT_KEYS_FILE)
+
+    if command == "health":
+        status, body = call(base, "/healthz")
+        emit(body, opts["raw"])
+        if status != 200:
+            return fail("healthz returned HTTP %d" % status, 1)
+        return 0
+
+    if command == "agents":
+        for name in sorted(load_keys(keys_file)):
+            print(name)
+        return 0
+
+    agent = opts["agent"] or os.environ.get("GATEWAY_AGENT") or invoked_agent()
+    if not agent:
+        raise SetupError(
+            "no agent name: pass --agent NAME, set $GATEWAY_AGENT, "
+            "or run the gateway-<name> command (see: gateway agents)"
+        )
+    keys = load_keys(keys_file)
+    if agent not in keys:
+        raise SetupError(
+            "agent %r is not in %s (known: %s)"
+            % (agent, keys_file, ", ".join(sorted(keys)))
+        )
+
+    if command == "whoami":
+        info = stat.S_IMODE(os.stat(keys_file).st_mode)
+        print("agent: %s" % agent)
+        print("key:   %s (mode %o, %d agents)" % (keys_file, info, len(keys)))
+        print("base:  %s" % base)
+        return 0
+
+    if command == "search":
+        flags, words = split_flags(
+            args,
+            {"--limit", "--site", "--published-after", "--published_after"},
+        )
+        query = " ".join(words).strip()
+        if not query:
+            raise SetupError("search needs a query: gateway search <words...>")
+        payload = {"query": query}
+        limit = flag(flags, "--limit")
+        if limit is not None:
+            try:
+                payload["limit"] = int(limit)
+            except ValueError:
+                raise SetupError("--limit must be a number")
+        site = flag(flags, "--site")
+        if site:
+            payload["site"] = site
+        published = flag(flags, "--published-after", "--published_after")
+        if published:
+            payload["published_after"] = published
+        path = "/v1/research/search"
+    elif command == "fetch":
+        flags, positional = split_flags(args, {"--max-age-s", "--max_age_s"})
+        if len(positional) != 1:
+            raise SetupError("fetch needs exactly one URL: gateway fetch <url>")
+        payload = {"url": positional[0]}
+        max_age = flag(flags, "--max-age-s", "--max_age_s")
+        if max_age is not None:
+            try:
+                payload["max_age_s"] = int(max_age)
+            except ValueError:
+                raise SetupError("--max-age-s must be a number")
+        path = "/v1/research/fetch"
+    elif command == "metrics":
+        payload = None
+        path = "/v1/research/metrics"
+    else:
+        raise SetupError("unknown command %r (try: gateway help)" % command)
+
+    try:
+        status, body = call(base, path, keys[agent], payload)
+    except urllib.error.URLError as err:
+        return fail("cannot reach %s: %s" % (base, err.reason), 1)
+    except TimeoutError:
+        return fail("request to %s timed out after %ds" % (base, REQUEST_TIMEOUT_S), 1)
+
+    emit(body, opts["raw"])
+    if 200 <= status < 300:
+        return 0
+    request_id = request_id_of(body)
+    suffix = " (request_id=%s)" % request_id if request_id else ""
+    return fail("HTTP %d from %s%s" % (status, path, suffix), 1)
+
+
+def main(argv):
+    try:
+        opts, rest = split_global(argv)
+        return run(opts, rest)
+    except SetupError as err:
+        return fail(str(err), 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
