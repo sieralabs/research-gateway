@@ -1474,6 +1474,7 @@ pub async fn scope_snapshot(
         &FetchRequest {
             url: req.url.trim().to_string(),
             max_age_s: None,
+            links: None,
         },
     )
     .await?;
@@ -1633,6 +1634,7 @@ pub async fn policy_version_capture(
         &FetchRequest {
             url: req.source_url.trim().to_string(),
             max_age_s: req.max_age_s,
+            links: None,
         },
     )
     .await?;

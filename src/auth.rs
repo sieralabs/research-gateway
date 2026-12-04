@@ -196,11 +196,22 @@ impl UpstreamLimits {
         }
     }
 
-    /// Check-and-increment the search provider global caps (5/sec + 800/hour per
-    /// endpoint) BEFORE any upstream call. Returns Some(retry_after_s)
+    /// Check-and-increment the search provider global caps (5/sec + 800/hour
+    /// per endpoint) BEFORE any upstream call. Returns Some(retry_after_s)
     /// when the limit is hit; the caller returns 429 without calling
     /// the search provider.
     pub fn check_search_global(&self, endpoint: SearchEndpoint) -> Option<u64> {
+        self.charge_search_global(endpoint, 1)
+    }
+
+    /// Same check for a call that carries `n` URLs. A batch fetch is one
+    /// provider request but n pages, so it spends one slot of the per-second
+    /// request budget and `n` of the hourly page budget; the whole charge is
+    /// refused (and nothing is spent) when either window cannot pay for it.
+    pub fn charge_search_global(&self, endpoint: SearchEndpoint, n: u64) -> Option<u64> {
+        if n == 0 {
+            return None;
+        }
         let now = now_secs();
         let sec_window = now;
         let hour_window = now / 3600;
@@ -212,16 +223,17 @@ impl UpstreamLimits {
         };
         c.sec.retain(|(w, _), _| *w == sec_window);
         c.hour.retain(|(w, _), _| *w == hour_window);
-        let sec_count = *c.sec.entry((sec_window, endpoint)).or_insert(0);
-        if sec_count >= SEARCH_GLOBAL_PER_SEC {
+        let sec_count = u64::from(*c.sec.entry((sec_window, endpoint)).or_insert(0));
+        if sec_count.saturating_add(1) > u64::from(SEARCH_GLOBAL_PER_SEC) {
             return Some(sec_retry);
         }
-        let hour_count = *c.hour.entry((hour_window, endpoint)).or_insert(0);
-        if hour_count >= SEARCH_GLOBAL_PER_HOUR {
+        let hour_count = u64::from(*c.hour.entry((hour_window, endpoint)).or_insert(0));
+        if hour_count.saturating_add(n) > u64::from(SEARCH_GLOBAL_PER_HOUR) {
             return Some(hour_retry);
         }
+        let n32 = u32::try_from(n).unwrap_or(u32::MAX);
         *c.sec.entry((sec_window, endpoint)).or_insert(0) += 1;
-        *c.hour.entry((hour_window, endpoint)).or_insert(0) += 1;
+        *c.hour.entry((hour_window, endpoint)).or_insert(0) += n32;
         None
     }
 
@@ -300,6 +312,13 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
         .route(
             "/v1/research/fetch",
             axum::routing::post(crate::handle_fetch),
+        )
+        // Multi-URL fetch: one provider call for up to 10 URLs (20 with a
+        // provider key), per-URL cache reuse, and a per-URL error object
+        // when one page is dead — a single bad URL never fails the batch.
+        .route(
+            "/v1/research/fetch/batch",
+            axum::routing::post(crate::handle_fetch_batch),
         )
         // AIsa search provider (review/complaint discovery via AIsa's
         // search passthrough) — same auth middleware + request_id /
@@ -587,6 +606,31 @@ mod tests {
         assert!(retry >= 1);
         // Fetch is counted separately from search.
         assert!(limits.check_search_global(SearchEndpoint::Fetch).is_none());
+    }
+
+    /// A batch spends the hourly page budget once per URL (one request in
+    /// the per-second window), and a charge that does not fit is refused
+    /// without spending any of it.
+    #[test]
+    fn batch_charge_counts_every_url_against_the_hourly_budget() {
+        let limits = UpstreamLimits::new();
+        let hourly = u64::from(SEARCH_GLOBAL_PER_HOUR);
+        // One call carrying the whole hourly budget is allowed...
+        assert!(limits
+            .charge_search_global(SearchEndpoint::Fetch, hourly)
+            .is_none());
+        // ...and leaves nothing for the next call.
+        assert!(limits
+            .charge_search_global(SearchEndpoint::Fetch, 1)
+            .is_some());
+        // A refused charge spent nothing, so the same request still fails
+        // for the same reason and a zero-URL batch stays free.
+        assert!(limits
+            .charge_search_global(SearchEndpoint::Fetch, hourly)
+            .is_some());
+        assert!(limits
+            .charge_search_global(SearchEndpoint::Fetch, 0)
+            .is_none());
     }
 
     /// Per-agent per-route 10/min is a METRICS-ONLY reference rate
