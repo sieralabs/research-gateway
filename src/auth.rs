@@ -201,6 +201,16 @@ impl UpstreamLimits {
     /// when the limit is hit; the caller returns 429 without calling
     /// the search provider.
     pub fn check_search_global(&self, endpoint: SearchEndpoint) -> Option<u64> {
+        self.charge_search_global(endpoint, 1)
+    }
+
+    /// Same check for a call that spends `n` provider calls in one request (a
+    /// batch fetch is one upstream call carrying n URLs, so it is charged
+    /// n times and refused outright when the whole charge does not fit).
+    pub fn charge_search_global(&self, endpoint: SearchEndpoint, n: u64) -> Option<u64> {
+        if n == 0 {
+            return None;
+        }
         let now = now_secs();
         let sec_window = now;
         let hour_window = now / 3600;
@@ -212,16 +222,17 @@ impl UpstreamLimits {
         };
         c.sec.retain(|(w, _), _| *w == sec_window);
         c.hour.retain(|(w, _), _| *w == hour_window);
-        let sec_count = *c.sec.entry((sec_window, endpoint)).or_insert(0);
-        if sec_count >= SEARCH_GLOBAL_PER_SEC {
+        let sec_count = u64::from(*c.sec.entry((sec_window, endpoint)).or_insert(0));
+        if sec_count.saturating_add(n) > u64::from(SEARCH_GLOBAL_PER_SEC) {
             return Some(sec_retry);
         }
-        let hour_count = *c.hour.entry((hour_window, endpoint)).or_insert(0);
-        if hour_count >= SEARCH_GLOBAL_PER_HOUR {
+        let hour_count = u64::from(*c.hour.entry((hour_window, endpoint)).or_insert(0));
+        if hour_count.saturating_add(n) > u64::from(SEARCH_GLOBAL_PER_HOUR) {
             return Some(hour_retry);
         }
-        *c.sec.entry((sec_window, endpoint)).or_insert(0) += 1;
-        *c.hour.entry((hour_window, endpoint)).or_insert(0) += 1;
+        let n32 = u32::try_from(n).unwrap_or(u32::MAX);
+        *c.sec.entry((sec_window, endpoint)).or_insert(0) += n32;
+        *c.hour.entry((hour_window, endpoint)).or_insert(0) += n32;
         None
     }
 
@@ -594,6 +605,32 @@ mod tests {
         assert!(retry >= 1);
         // Fetch is counted separately from search.
         assert!(limits.check_search_global(SearchEndpoint::Fetch).is_none());
+    }
+
+    /// A batch spends the global fetch cap once per URL, and a charge that
+    /// does not fit the window is refused without spending any of it.
+    #[test]
+    fn batch_charge_counts_every_url_and_refuses_atomically() {
+        let limits = UpstreamLimits::new();
+        let cap = u64::from(SEARCH_GLOBAL_PER_SEC);
+        assert!(limits
+            .charge_search_global(SearchEndpoint::Fetch, cap)
+            .is_none());
+        // The window is now full: one more URL does not fit.
+        assert!(limits
+            .charge_search_global(SearchEndpoint::Fetch, 1)
+            .is_some());
+        // A refused charge spends nothing; the window stays exactly full.
+        assert!(limits
+            .charge_search_global(SearchEndpoint::Fetch, cap)
+            .is_some());
+        assert!(limits
+            .charge_search_global(SearchEndpoint::Fetch, 1)
+            .is_some());
+        // A zero-URL batch is free and never trips the cap.
+        assert!(limits
+            .charge_search_global(SearchEndpoint::Fetch, 0)
+            .is_none());
     }
 
     /// Per-agent per-route 10/min is a METRICS-ONLY reference rate

@@ -510,7 +510,7 @@ fn request_schemas() -> serde_json::Value {
             "required": ["query"],
             "properties": {
                 "query": { "type": "string", "description": "wajib, non-kosong — mis. \"<produk> complaints\" atau \"<layanan> user reviews\"" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 10, "default": 5, "description": "hasil per panggilan (sama seperti /v1/research/search)" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 10, "default": 5, "description": "results per call; this route caps at 10, unlike /v1/research/search which caps at 50" },
                 "topic": { "type": "string", "enum": ["general", "news"], "default": "general", "description": "news results carry published_at" },
                 "time_range": { "type": "string", "description": "day | week | month | year | d..d" },
                 "start_date": { "type": "string", "description": "YYYY-MM-DD" },
@@ -810,6 +810,23 @@ fn response_schemas_research() -> serde_json::Value {
                 "request_id": { "type": "string", "format": "uuid" }
             }
         },
+        "FetchPage": {
+            "type": "object",
+            "required": ["provider", "url", "markdown", "truncated", "cached"],
+            "properties": {
+                "provider": { "type": "string" },
+                "url": { "type": "string" },
+                "final_url": { "type": "string", "description": "URL akhir setelah redirect, bila upstream melaporkan" },
+                "title": { "type": "string" },
+                "markdown": { "type": "string" },
+                "truncated": { "type": "boolean", "nullable": true },
+                "cached": { "type": "boolean" },
+                "links": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "text": { "type": "string" } } }, "description": "the page's own links as the provider reported them; the key is absent on cache hits, so a caller that needs links sends max_age_s: 0" },
+                "total_chars": { "type": "integer", "description": "page length before max_chars; equal to the markdown length when nothing was cut; absent on cache hits" },
+                "published_at": { "type": "string", "nullable": true, "description": "absent on cache hits" },
+                "evidence_id": { "type": "string", "description": "evidence penuh yang otomatis tersimpan (absen bila tidak bisa disimpan)" }
+            }
+        },
         "FetchResponse": {
             "type": "object",
             "required": ["provider", "url", "markdown", "truncated", "cached", "request_id"],
@@ -821,9 +838,9 @@ fn response_schemas_research() -> serde_json::Value {
                 "markdown": { "type": "string" },
                 "truncated": { "type": "boolean", "nullable": true },
                 "cached": { "type": "boolean" },
-                "links": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "text": { "type": "string" } } }, "description": "the page's own links as the provider reported them (key absent on cache hits)" },
-                "total_chars": { "type": "integer", "description": "page length before max_chars; equal to the markdown length when nothing was cut" },
-                "published_at": { "type": "string", "nullable": true },
+                "links": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "text": { "type": "string" } } }, "description": "the page's own links as the provider reported them; the key is absent on cache hits, so a caller that needs links sends max_age_s: 0" },
+                "total_chars": { "type": "integer", "description": "page length before max_chars; equal to the markdown length when nothing was cut; absent on cache hits" },
+                "published_at": { "type": "string", "nullable": true, "description": "absent on cache hits" },
                 "evidence_id": { "type": "string", "description": "evidence penuh yang otomatis tersimpan (absen bila tidak bisa disimpan)" },
                 "request_id": { "type": "string", "format": "uuid" }
             }
@@ -840,7 +857,7 @@ fn response_schemas_research() -> serde_json::Value {
                         "required": ["url"],
                         "properties": {
                             "url": { "type": "string" },
-                            "page": { "$ref": "#/components/schemas/FetchResponse", "description": "present when the page was fetched" },
+                            "page": { "$ref": "#/components/schemas/FetchPage", "description": "present when the page was fetched; a batch item carries no request_id of its own" },
                             "error": { "type": "object", "properties": { "code": { "type": "string" }, "message": { "type": "string" } }, "description": "present when this URL failed; the rest of the batch still succeeded" }
                         }
                     }

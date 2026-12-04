@@ -334,11 +334,70 @@ fn valid_published_after(s: &str) -> bool {
         return false;
     }
     // Bare date is fine; otherwise require an ISO 8601 separator 'T'
-    // (optionally lowercase 't') before the time part.
+    // (optionally lowercase 't') before a well-formed time part, so
+    // "2025-01-01Tgarbage" is rejected instead of passed through.
     if bytes.len() == 10 {
         return true;
     }
-    bytes[10] == b'T' || bytes[10] == b't' || bytes[10] == b' '
+    if !matches!(bytes[10], b'T' | b't' | b' ') {
+        return false;
+    }
+    valid_time_part(&s[11..])
+}
+
+/// `HH:MM[:SS[.fff]]`, optionally followed by `Z`, `+HH:MM`, `+HHMM`,
+/// `-HH:MM` or `-HHMM`. Seconds may be 60 (leap second).
+fn valid_time_part(t: &str) -> bool {
+    let (core, offset) = match t.rfind(['Z', 'z', '+', '-']) {
+        Some(i) if i > 0 => (&t[..i], Some(&t[i..])),
+        // An offset with no time in front of it ("T-05:00").
+        Some(_) => return false,
+        None => (t, None),
+    };
+    if let Some(off) = offset {
+        if !off.eq_ignore_ascii_case("Z") && !valid_offset(off) {
+            return false;
+        }
+    }
+    let parts: Vec<&str> = core.split(':').collect();
+    match parts.as_slice() {
+        [hh, mm] => two_digits_under(hh, 24) && two_digits_under(mm, 60),
+        [hh, mm, ss] => {
+            two_digits_under(hh, 24)
+                && two_digits_under(mm, 60)
+                && match ss.split_once('.') {
+                    Some((secs, frac)) => {
+                        two_digits_under(secs, 61)
+                            && !frac.is_empty()
+                            && frac.len() <= 9
+                            && frac.bytes().all(|b| b.is_ascii_digit())
+                    }
+                    None => two_digits_under(ss, 61),
+                }
+        }
+        _ => false,
+    }
+}
+
+/// `+HH:MM`, `+HHMM`, `-HH:MM` or `-HHMM`.
+fn valid_offset(off: &str) -> bool {
+    let rest = match off.as_bytes().first() {
+        Some(b'+') | Some(b'-') => &off[1..],
+        _ => return false,
+    };
+    match rest.split_once(':') {
+        Some((hh, mm)) => two_digits_under(hh, 24) && two_digits_under(mm, 60),
+        None if rest.len() == 4 => {
+            two_digits_under(&rest[..2], 24) && two_digits_under(&rest[2..], 60)
+        }
+        None => false,
+    }
+}
+
+fn two_digits_under(s: &str, max_exclusive: u32) -> bool {
+    s.len() == 2
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u32>().map(|v| v < max_exclusive).unwrap_or(false)
 }
 
 /// A "bare domain": non-empty, no scheme, path, port, userinfo, or spaces.
@@ -359,7 +418,6 @@ fn valid_site_or_path(s: &str) -> bool {
     let s = s.trim();
     if s.is_empty()
         || s.contains("://")
-        || s.contains('@')
         || s.contains('?')
         || s.contains('#')
         || s.contains(char::is_whitespace)
@@ -370,7 +428,9 @@ fn valid_site_or_path(s: &str) -> bool {
         Some((host, path)) => (host, Some(path)),
         None => (s, None),
     };
-    if host.is_empty() || host.contains(':') {
+    // '@' only means userinfo inside the host part; a path such as
+    // medium.com/@alice is a legitimate site filter.
+    if host.is_empty() || host.contains(':') || host.contains('@') {
         return false;
     }
     path.map(|p| !p.contains("//")).unwrap_or(true)
@@ -713,7 +773,10 @@ struct Page {
 /// What went wrong on the search provider leg (used to build the final error
 /// when no page data and no fallback are available).
 struct Failure {
-    rate_limited: Option<u64>,
+    /// `Some(retry)` when the provider throttled us: the outer option marks
+    /// the throttle (a 429 without a `Retry-After` still counts), the inner
+    /// one carries the provider's hint when it sent one.
+    rate_limited: Option<Option<u64>>,
     timeout: bool,
     message: String,
 }
@@ -721,7 +784,7 @@ struct Failure {
 fn fetch_failure<T>(outcome: UpstreamOutcome<T>, what: &str) -> Failure {
     match outcome {
         UpstreamOutcome::RateLimited { retry_after_s } => Failure {
-            rate_limited: retry_after_s,
+            rate_limited: Some(retry_after_s),
             timeout: false,
             message: format!("search provider {} rate limited", what),
         },
@@ -751,7 +814,7 @@ fn fetch_failure<T>(outcome: UpstreamOutcome<T>, what: &str) -> Failure {
 
 fn failure_to_core_error(f: Failure) -> CoreError {
     if let Some(retry) = f.rate_limited {
-        CoreError::rate_limited(f.message, Some(retry))
+        CoreError::rate_limited(f.message, retry)
     } else {
         upstream_error(None, f.timeout, f.message)
     }
@@ -858,8 +921,9 @@ fn page_is_adequate(page: &Page) -> bool {
     }
     match page.total_chars {
         // total_chars counts the whole page; content was not cut when it
-        // is no longer than the content we hold.
-        Some(total) => (total as usize) <= page.content.chars().count() + 1,
+        // is no longer than the content we hold and the provider did not
+        // mark the item truncated.
+        Some(total) => !page.truncated && (total as usize) <= page.content.chars().count(),
         None => false,
     }
 }
@@ -881,6 +945,19 @@ pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, 
         }
     }
     let url = parsed.url.clone();
+
+    // Input validation happens before the cache lookup, so a bad `links`
+    // value is rejected the same way whether the URL is cached or not.
+    let links = match req.links {
+        None => Some(crate::upstream::FETCH_LINKS_PER_PAGE),
+        Some(0) => None,
+        Some(n) if n <= 1_000 => Some(n),
+        Some(_) => {
+            return Err(CoreError::BadInput(
+                "links must be between 0 and 1000".into(),
+            ))
+        }
+    };
 
     // 1. SQLite cache (bounded by the 24h TTL, narrowed by max_age_s).
     let hash = Store::url_hash(&url);
@@ -927,16 +1004,6 @@ pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, 
     }
     deps.metrics.record_cache(ROUTE_FETCH, false);
 
-    let links = match req.links {
-        None => Some(crate::upstream::FETCH_LINKS_PER_PAGE),
-        Some(0) => None,
-        Some(n) if n <= 1_000 => Some(n),
-        Some(_) => {
-            return Err(CoreError::BadInput(
-                "links must be between 0 and 1000".into(),
-            ))
-        }
-    };
     // max_age_s=0 is a promise of freshness: the provider is told to read
     // the page live (retrieval.max_age_hours=0) instead of serving its
     // indexed copy whatever its age.
@@ -944,8 +1011,15 @@ pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, 
 
     // 2+. One upstream fetch per URL at a time: concurrent identical
     // fetches (even across agents) are coalesced by the singleflight and
-    // share the leader's result.
-    let flight_key = hash.clone();
+    // share the leader's result. The key carries the response-shaping
+    // options, so a caller asking for `links: 0` (or a live read) never
+    // receives a leader's page built with different options.
+    let flight_key = format!(
+        "{}|links={}|live={}",
+        hash,
+        links.map(|n| n.to_string()).unwrap_or_else(|| "off".into()),
+        u8::from(live)
+    );
     let result = deps
         .singleflight
         .run(
@@ -1308,7 +1382,9 @@ pub async fn fetch_batch(
     let live = req.max_age_s == Some(0);
     let effective_max_age = req.max_age_s.unwrap_or(CACHE_TTL_SECS);
 
-    // Per URL: parse, SSRF check, cache. Only misses reach the provider.
+    // Per URL: parse, cache, SSRF check. Only misses reach the provider.
+    // The cache is read before the SSRF check, exactly as the single-URL
+    // route does, so a cached page never needs a DNS lookup to be served.
     let mut results: Vec<Option<BatchFetchItem>> = Vec::with_capacity(req.urls.len());
     let mut misses: Vec<(usize, String)> = Vec::new();
     for raw in &req.urls {
@@ -1324,14 +1400,6 @@ pub async fn fetch_batch(
             }));
             continue;
         };
-        if let Err(e) = ssrf_check(&parsed).await {
-            results.push(Some(BatchFetchItem {
-                url: parsed.url,
-                page: None,
-                error: Some(batch_error(&e)),
-            }));
-            continue;
-        }
         if effective_max_age > 0 {
             let hash = Store::url_hash(&parsed.url);
             if let Some(hit) = deps.store.cache_get(&hash, effective_max_age) {
@@ -1370,6 +1438,14 @@ pub async fn fetch_batch(
                 continue;
             }
         }
+        if let Err(e) = ssrf_check(&parsed).await {
+            results.push(Some(BatchFetchItem {
+                url: parsed.url,
+                page: None,
+                error: Some(batch_error(&e)),
+            }));
+            continue;
+        }
         results.push(None);
         misses.push((index, parsed.url));
     }
@@ -1378,14 +1454,50 @@ pub async fn fetch_batch(
     // keyed retry included. Nothing here fails the whole batch.
     let mut fetched: Vec<crate::upstream::ProviderFetchItem> = Vec::new();
     let mut batch_failure: Option<CoreError> = None;
+    let mut provider_label = "search-public";
     if !misses.is_empty() {
-        let urls: Vec<String> = misses.iter().map(|(_, u)| u.clone()).collect();
-        if let Some(retry_s) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
-            batch_failure = Some(CoreError::rate_limited(
-                "search provider global rate limit exceeded, try again shortly",
-                Some(retry_s),
-            ));
+        // The single provider call carries every URL, so it is charged once
+        // per uncached URL: a batch spends the same global budget as a
+        // call-per-URL loop. URLs the window can no longer pay for come
+        // back with their own rate_limited error and the rest still run.
+        let mut pending: Vec<(usize, String)> = Vec::new();
+        let mut throttled: Vec<(usize, String, u64)> = Vec::new();
+        if deps
+            .limits
+            .charge_search_global(SearchEndpoint::Fetch, misses.len() as u64)
+            .is_none()
+        {
+            pending = misses;
         } else {
+            let mut retry: Option<u64> = None;
+            for (index, url) in misses {
+                match retry {
+                    Some(r) => throttled.push((index, url, r)),
+                    None => match deps.limits.charge_search_global(SearchEndpoint::Fetch, 1) {
+                        None => pending.push((index, url)),
+                        Some(r) => {
+                            retry = Some(r);
+                            throttled.push((index, url, r));
+                        }
+                    },
+                }
+            }
+        }
+        for (index, url, retry_s) in throttled {
+            results[index] = Some(BatchFetchItem {
+                url,
+                page: None,
+                error: Some(BatchFetchError {
+                    code: "rate_limited".into(),
+                    message: format!(
+                        "search provider global rate limit exceeded, retry in {}s",
+                        retry_s
+                    ),
+                }),
+            });
+        }
+        if !pending.is_empty() {
+            let urls: Vec<String> = pending.iter().map(|(_, u)| u.clone()).collect();
             let opts = ProviderFetchOptions {
                 max_chars: MAX_MARKDOWN_CHARS as u32,
                 max_age_hours: if live { Some(0) } else { None },
@@ -1398,7 +1510,10 @@ pub async fn fetch_batch(
             if (!matches!(&outcome, UpstreamOutcome::Ok(_)) || empty_or_error)
                 && deps.search.has_key()
             {
-                if let Some(retry_s) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
+                if let Some(retry_s) = deps
+                    .limits
+                    .charge_search_global(SearchEndpoint::Fetch, urls.len() as u64)
+                {
                     batch_failure = Some(CoreError::rate_limited(
                         "search provider global rate limit exceeded, try again shortly",
                         Some(retry_s),
@@ -1408,6 +1523,7 @@ pub async fn fetch_batch(
                     let keyed = deps.search.fetch_keyed(&urls, opts).await;
                     record_upstream_failure(deps.metrics, ROUTE_FETCH, &keyed);
                     outcome = keyed;
+                    provider_label = "search-keyed";
                 }
             }
             match outcome {
@@ -1417,21 +1533,37 @@ pub async fn fetch_batch(
                 }
             }
         }
+        misses = pending;
     }
 
-    for (index, url) in misses {
-        // The provider returns items in any order; match on the URL it
-        // echoes back, and fall back to positional matching when it
-        // returns none.
-        let item = fetched
+    // Reserve every exact URL match before pairing anything else. Without
+    // that reservation a provider that resolves redirects (it echoes the
+    // final URL, e.g. /index.html -> /axum/) could hand one URL's page to
+    // another's slot. Only when the leftovers are 1:1 is positional pairing
+    // safe, and then the order is the provider's request order.
+    let mut assigned: Vec<Option<crate::upstream::ProviderFetchItem>> = Vec::new();
+    assigned.resize_with(misses.len(), || None);
+    for (slot, (_, url)) in misses.iter().enumerate() {
+        let exact = fetched
             .iter()
-            .position(|it| it.url.as_deref().map(|u| u == url).unwrap_or(false))
-            .map(|i| fetched.remove(i));
-        let item = match item {
-            item @ Some(_) => item,
-            None if !fetched.is_empty() => fetched.pop(),
-            None => None,
-        };
+            .position(|it| it.url.as_deref() == Some(url.as_str()));
+        if let Some(pos) = exact {
+            assigned[slot] = Some(fetched.remove(pos));
+        }
+    }
+    let unmatched: Vec<usize> = assigned
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| slot.is_none())
+        .map(|(i, _)| i)
+        .collect();
+    if !fetched.is_empty() && fetched.len() == unmatched.len() {
+        for (slot, item) in unmatched.into_iter().zip(fetched.drain(..)) {
+            assigned[slot] = Some(item);
+        }
+    }
+
+    for ((index, url), item) in misses.into_iter().zip(assigned) {
         let Some(item) = item else {
             let err = batch_failure
                 .as_ref()
@@ -1458,7 +1590,7 @@ pub async fn fetch_batch(
             });
             continue;
         }
-        let Some(page) = provider_page(vec![item], "search-public") else {
+        let Some(page) = provider_page(vec![item], provider_label) else {
             results[index] = Some(BatchFetchItem {
                 url,
                 page: None,
@@ -3089,6 +3221,54 @@ mod tests {
             links: Vec::new(),
         };
         assert!(!page_is_adequate(&page));
+    }
+
+    /// A page the provider cut short is incomplete even when its own length
+    /// count looks consistent, so it still goes to the Firecrawl fallback.
+    #[test]
+    fn truncated_page_is_not_adequate() {
+        let page = Page {
+            provider: "search-public".into(),
+            final_url: None,
+            title: None,
+            content: "26 bounties".into(),
+            truncated: true,
+            total_chars: Some(11),
+            published_at: None,
+            links: Vec::new(),
+        };
+        assert!(!page_is_adequate(&page));
+    }
+
+    #[test]
+    fn published_after_accepts_dates_and_real_timestamps() {
+        for ok in [
+            "2025-01-01",
+            "2025-01-01T10:30",
+            "2025-01-01T10:30:45Z",
+            "2025-01-01t10:30:45.123+07:00",
+            "2025-01-01 10:30:45-0700",
+        ] {
+            assert!(valid_published_after(ok), "{} should be accepted", ok);
+        }
+        for bad in [
+            "2025-01-01Tgarbage",
+            "2025-01-01T25:00",
+            "2025-01-01T10:70",
+            "2025-01-01T10:30:45.",
+            "2025-02-30",
+            "2025-13-01",
+        ] {
+            assert!(!valid_published_after(bad), "{} should be rejected", bad);
+        }
+    }
+
+    #[test]
+    fn site_filter_allows_at_sign_in_the_path_only() {
+        assert!(valid_site_or_path("medium.com/@alice"));
+        assert!(valid_site_or_path("arxiv.org/list/cs.AI"));
+        assert!(!valid_site_or_path("alice@medium.com"));
+        assert!(!valid_site_or_path("https://medium.com/@alice"));
     }
 
     /// The provider labels links sometimes and sends `text: null` for
