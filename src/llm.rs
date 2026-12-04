@@ -982,6 +982,7 @@ mod tests {
     use crate::core::{Deps, FetchFlight};
     use crate::metrics::Metrics;
     use crate::store::Store;
+    use crate::store::EVIDENCE_VISIBILITY_PRIVATE;
     use crate::upstream::{FirecrawlClient, SearchProviderClient};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1417,6 +1418,8 @@ mod tests {
             truncated: Some(false),
             served_at: None,
             program: None,
+            visibility: EVIDENCE_VISIBILITY_PRIVATE.into(),
+            entity: None,
             markdown,
         };
         let prompt = build_prompt(TASK_RINGKAS, &[], std::slice::from_ref(&ev));

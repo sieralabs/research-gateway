@@ -47,6 +47,48 @@ pub const SEARCH_KEYED_FETCH_PATH: &str = "/v1/fetch";
 /// NAME comes from SEARCH_API_TITLE_HEADER).
 pub const SEARCH_PROVIDER_TITLE: &str = "SIERA Research Gateway";
 pub const FIRECRAWL_SCRAPE_URL: &str = "https://api.firecrawl.dev/v2/scrape";
+/// Site map endpoint (Item 7). Same key rotation and billing as scrape.
+pub const FIRECRAWL_MAP_URL: &str = "https://api.firecrawl.dev/v2/map";
+/// Firecrawl-side map timeout in ms (API range 1,000–300,000). A map
+/// walk is cheaper than a scrape, so it gets a shorter bound.
+pub const FIRECRAWL_MAP_TIMEOUT_MS: u32 = 60_000;
+
+/// Firecrawl map request body (v2 map reference). `sitemap` is "include"
+/// (default walk) or "only" (sitemap URLs only), which is the sitemap-only
+/// variant of POST /v1/research/map.
+#[derive(Serialize)]
+struct FirecrawlMapBody {
+    url: String,
+    limit: u32,
+    #[serde(rename = "includeSubdomains")]
+    include_subdomains: bool,
+    #[serde(rename = "ignoreQueryParameters")]
+    ignore_query_parameters: bool,
+    sitemap: String,
+    /// Firecrawl-side timeout in ms.
+    timeout: u32,
+}
+
+/// Map response. `links` holds strings on older deployments and
+/// {url, title, description} objects on newer ones; both are accepted.
+#[derive(Deserialize)]
+struct FirecrawlMapResponse {
+    #[serde(default)]
+    links: Vec<serde_json::Value>,
+    #[serde(default)]
+    success: Option<bool>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Result of one map call: absolute URLs, deduped, in upstream order.
+#[derive(Debug, Clone, Default)]
+pub struct FirecrawlMapResult {
+    pub links: Vec<String>,
+    /// True when the upstream returned at least `limit` links, i.e. the
+    /// list may be cut short by the limit we sent.
+    pub hit_limit: bool,
+}
 
 /// Firecrawl-side scrape timeout in ms (API range 1,000–300,000).
 /// Long enough for slow, JS-heavy pages to fully render.
@@ -662,6 +704,63 @@ impl FirecrawlClient {
                 markdown: data.markdown,
                 title,
                 final_url,
+            }
+        })
+    }
+
+    /// Map one site (Item 7): every URL Firecrawl's crawler/sitemap walk
+    /// reports, with the same rotation, 402 and 429 handling as scrape.
+    /// `limit` is bounded by the caller; `sitemap_only` selects the
+    /// sitemap-only variant.
+    pub async fn map(
+        &self,
+        url: &str,
+        limit: u32,
+        sitemap_only: bool,
+    ) -> UpstreamOutcome<FirecrawlMapResult> {
+        let out: UpstreamOutcome<FirecrawlMapResponse> = self
+            .rotate(|idx| {
+                let mut headers = reqwest::header::HeaderMap::new();
+                if let Ok(v) =
+                    reqwest::header::HeaderValue::from_str(&format!("Bearer {}", self.keys[idx]))
+                {
+                    headers.insert("authorization", v);
+                }
+                let body = FirecrawlMapBody {
+                    url: url.to_string(),
+                    limit,
+                    include_subdomains: false,
+                    ignore_query_parameters: true,
+                    sitemap: if sitemap_only { "only" } else { "include" }.to_string(),
+                    timeout: FIRECRAWL_MAP_TIMEOUT_MS,
+                };
+                async move { send_json(&self.http, FIRECRAWL_MAP_URL, headers, &body).await }
+            })
+            .await;
+        out.map(|r| {
+            if r.success == Some(false) {
+                if let Some(err) = &r.error {
+                    tracing::warn!(event = "firecrawl_map_rejected", detail = %err, "map");
+                }
+            }
+            let mut seen = std::collections::HashSet::new();
+            let links: Vec<String> = r
+                .links
+                .into_iter()
+                .filter_map(|l| match l {
+                    serde_json::Value::String(s) => Some(s),
+                    serde_json::Value::Object(o) => {
+                        o.get("url").and_then(|v| v.as_str()).map(str::to_string)
+                    }
+                    _ => None,
+                })
+                .map(|s| s.trim().to_string())
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .filter(|s| seen.insert(s.clone()))
+                .collect();
+            FirecrawlMapResult {
+                hit_limit: links.len() >= limit as usize,
+                links,
             }
         })
     }

@@ -14,7 +14,10 @@
 //! sub-millisecond, so calling them from async handlers is acceptable at
 //! this gateway's volume.
 
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, params_from_iter, types::Value, Connection, OptionalExtension, Transaction,
+    TransactionBehavior,
+};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -96,6 +99,16 @@ pub struct Evidence {
     /// was captured for. None = untagged (never purged by retention).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
+    /// Who may read this row: "private" (author workspace only, the
+    /// default) or "team" (readable by every valid agent key). The
+    /// author workspace stays the OWNER either way — sharing never
+    /// changes the id and never widens write access.
+    pub visibility: String,
+    /// Optional normalized entity tag (usually the apex domain, or the
+    /// canonical/organization name) used by the entity rollup and the
+    /// entity filter on evidence search.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
     pub markdown: String,
 }
 
@@ -103,6 +116,18 @@ pub struct Evidence {
 /// WHICH evidence version and WHEN — never any evidence content.
 pub const AUDIT_ACTION_ACCESS: &str = "access";
 pub const AUDIT_ACTION_EXPORT: &str = "export";
+
+/// Evidence visibility (shared intel, Item 6). "private" is the default
+/// and the only value that existed before sharing shipped; "team" makes
+/// a row readable by every valid agent key while the author workspace
+/// stays the owner.
+pub const EVIDENCE_VISIBILITY_PRIVATE: &str = "private";
+pub const EVIDENCE_VISIBILITY_TEAM: &str = "team";
+
+/// Read scopes accepted by the evidence list/search endpoints.
+pub const EVIDENCE_SCOPE_OWN: &str = "own";
+pub const EVIDENCE_SCOPE_TEAM: &str = "team";
+pub const EVIDENCE_SCOPE_ALL: &str = "all";
 pub const AUDIT_ACTION_RETENTION_PURGE: &str = "retention_purge";
 
 /// Default backup grace period recorded at case close: backups must be
@@ -317,11 +342,15 @@ impl Store {
                  fetched_at   INTEGER NOT NULL,
                  published_at TEXT,
                  source       TEXT,
+                 visibility   TEXT NOT NULL DEFAULT 'private',
+                 entity       TEXT,
                  markdown     TEXT NOT NULL DEFAULT '',
                  UNIQUE(content_hash, workspace)
              );
              CREATE INDEX IF NOT EXISTS idx_evidence_ws_fetched
                  ON evidence(workspace, fetched_at);
+             CREATE INDEX IF NOT EXISTS idx_evidence_visible
+                 ON evidence(visibility, fetched_at);
              CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(
                  title, snippet, markdown,
                  content='evidence', content_rowid='rowid'
@@ -533,6 +562,32 @@ impl Store {
         // retention policy of the program it was captured for. Additive;
         // existing rows keep NULL (untagged -> never purged by retention).
         let _ = conn.execute("ALTER TABLE evidence ADD COLUMN program TEXT", []);
+        // Migration "shared-intel" for DBs created before the
+        // evidence.visibility / evidence.entity columns (Item 6): rows
+        // existing before the upgrade stay PRIVATE (the default and the
+        // safe answer — sharing is opt-in per row) and untagged.
+        let _ = conn.execute(
+            "ALTER TABLE evidence ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE evidence ADD COLUMN entity TEXT", []);
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_evidence_visible ON evidence(visibility, fetched_at)",
+            [],
+        );
+        // Entity aliases (Item 6): a per-workspace alias -> canonical map
+        // so "ACME Inc" and "acme.com" roll up to one entity. Additive
+        // table; nothing existing is rewritten.
+        let _ = conn.execute(
+            "CREATE TABLE IF NOT EXISTS entity_aliases (
+                 workspace TEXT NOT NULL,
+                 alias     TEXT NOT NULL,
+                 canonical TEXT NOT NULL,
+                 added_at  INTEGER NOT NULL,
+                 PRIMARY KEY (workspace, alias)
+             )",
+            [],
+        );
         let store = Store {
             conn: Mutex::new(conn),
         };
@@ -1094,7 +1149,8 @@ impl Store {
         };
         conn.query_row(
             "SELECT id, workspace, url, final_url, title, snippet, content_hash,
-                    fetched_at, published_at, source, markdown, truncated, served_at, program
+                    fetched_at, published_at, source, markdown, truncated, served_at, program,
+                    visibility, entity
              FROM evidence WHERE id = ?1",
             params![id],
             map_evidence_row,
@@ -1113,9 +1169,32 @@ impl Store {
         };
         conn.query_row(
             "SELECT id, workspace, url, final_url, title, snippet, content_hash,
-                    fetched_at, published_at, source, markdown, truncated, served_at, program
+                    fetched_at, published_at, source, markdown, truncated, served_at, program,
+                    visibility, entity
              FROM evidence WHERE id = ?1 AND workspace = ?2",
             params![id, workspace],
+            map_evidence_row,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Full evidence record by id, readable by `agent`: the row belongs
+    /// to the agent's workspace OR it was shared with the team
+    /// (visibility = 'team'). Unknown ids and rows the agent may not
+    /// read are indistinguishable (None for both), as everywhere else.
+    pub fn evidence_get_visible(&self, agent: &str, id: &str) -> Option<Evidence> {
+        let Ok(conn) = self.conn.lock() else {
+            return None;
+        };
+        conn.query_row(
+            "SELECT id, workspace, url, final_url, title, snippet, content_hash,
+                    fetched_at, published_at, source, markdown, truncated, served_at, program,
+                    visibility, entity
+             FROM evidence
+             WHERE id = ?1 AND (workspace = ?2 OR visibility = 'team')",
+            params![id, agent],
             map_evidence_row,
         )
         .optional()
@@ -3768,6 +3847,10 @@ fn map_evidence_row(r: &rusqlite::Row) -> rusqlite::Result<Evidence> {
         truncated: r.get::<_, Option<i64>>(11)?.map(|v| v != 0),
         served_at: r.get(12)?,
         program: r.get(13)?,
+        visibility: r
+            .get::<_, Option<String>>(14)?
+            .unwrap_or_else(|| EVIDENCE_VISIBILITY_PRIVATE.to_string()),
+        entity: r.get(15)?,
     })
 }
 
@@ -3833,6 +3916,669 @@ fn map_finding_row(r: &rusqlite::Row) -> rusqlite::Result<Finding> {
         updated_at: r.get(8)?,
         merged_from: r.get(9)?,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Shared intel (Item 6): team-visible evidence reads, exact-URL lookup, word
+// search with filters, and entity aliases / rollup / merge.
+// ---------------------------------------------------------------------------
+
+/// One evidence row returned by the shared-intel endpoints. Unlike
+/// `EvidenceSummary` it names the OWNER workspace and the sharing state,
+/// which is what makes a team hit citable (and auditable) rather than
+/// anonymous.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IntelHit {
+    pub id: String,
+    pub workspace: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    pub fetched_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub visibility: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
+    /// Relevance score, higher is better (FTS5 -bm25, or a match count on
+    /// the LIKE fallback). Present only on search results, so the plain
+    /// list keeps its old shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    /// Snippet with the matched words wrapped in <em>…</em>. Present only
+    /// on search results.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<String>,
+}
+
+/// Entity rollup counts that the evidence query cannot produce on its own.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct EntityCounts {
+    /// Monitors whose label equals the entity or whose URL contains it.
+    /// Monitors are NOT shared, so this counts the caller's workspace only.
+    pub monitors: i64,
+    /// Findings of the caller's workspace that cite evidence tagged with
+    /// the entity (findings key on advisories, not entities).
+    pub findings: i64,
+}
+
+const INTEL_COLUMNS: &str = "SELECT e.id, e.workspace, e.url, e.title, e.snippet, e.fetched_at, \
+     e.published_at, e.source, e.visibility, e.entity FROM evidence e";
+
+fn intel_scope_sql(scope: &str) -> &'static str {
+    match scope {
+        EVIDENCE_SCOPE_OWN => " AND e.workspace = ?",
+        EVIDENCE_SCOPE_TEAM => " AND e.visibility = 'team' AND e.workspace <> ?",
+        _ => " AND (e.workspace = ? OR e.visibility = 'team')",
+    }
+}
+
+fn map_intel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IntelHit> {
+    Ok(IntelHit {
+        id: r.get(0)?,
+        workspace: r.get(1)?,
+        url: r.get(2)?,
+        title: r.get(3)?,
+        snippet: r.get(4)?,
+        fetched_at: r.get(5)?,
+        published_at: r.get(6)?,
+        source: r.get(7)?,
+        visibility: r
+            .get::<_, Option<String>>(8)?
+            .unwrap_or_else(|| EVIDENCE_VISIBILITY_PRIVATE.to_string()),
+        entity: r.get(9)?,
+        score: None,
+        highlight: None,
+    })
+}
+
+/// Run one intel page: total count for the filter plus at most `limit`
+/// rows, newest first. `join` carries the FTS join when one is used; all
+/// placeholders are positional and come from `vals` in SQL text order.
+fn intel_page(
+    conn: &Connection,
+    join: &str,
+    where_sql: &str,
+    vals: Vec<Value>,
+    limit: u32,
+) -> Result<(Vec<IntelHit>, usize), String> {
+    let total: i64 = conn
+        .query_row(
+            &format!("SELECT count(*) FROM evidence e{}{}", join, where_sql),
+            params_from_iter(vals.iter().cloned()),
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("intel count failed: {}", e))?;
+    let mut vals = vals;
+    vals.push(Value::Integer(limit as i64));
+    let mut stmt = conn
+        .prepare(&format!(
+            "{}{}{} ORDER BY e.fetched_at DESC, e.id DESC LIMIT ?",
+            INTEL_COLUMNS, join, where_sql
+        ))
+        .map_err(|e| format!("intel prepare failed: {}", e))?;
+    let rows = stmt
+        .query_map(params_from_iter(vals), map_intel_row)
+        .map_err(|e| format!("intel query failed: {}", e))?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok((rows, total as usize))
+}
+
+fn intel_filters(
+    scope: &str,
+    agent: &str,
+    since: Option<i64>,
+    entity: Option<&str>,
+    source: Option<&str>,
+    host: Option<&str>,
+    url: Option<&str>,
+) -> (String, Vec<Value>) {
+    let mut sql = String::from(" WHERE 1=1");
+    sql.push_str(intel_scope_sql(scope));
+    let mut vals = vec![Value::Text(agent.to_string())];
+    if let Some(since) = since {
+        sql.push_str(" AND e.fetched_at > ?");
+        vals.push(Value::Integer(since));
+    }
+    if let Some(entity) = entity {
+        sql.push_str(" AND lower(e.entity) = lower(?)");
+        vals.push(Value::Text(entity.to_string()));
+    }
+    if let Some(source) = source {
+        sql.push_str(" AND e.source = ?");
+        vals.push(Value::Text(source.to_string()));
+    }
+    if let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) {
+        // Exact host, no subdomain wildcard: the four shapes of one host.
+        sql.push_str(
+            " AND (lower(e.url) = 'http://' || lower(?) \
+                OR lower(e.url) = 'https://' || lower(?) \
+                OR lower(e.url) LIKE 'http://' || lower(?) || '/%' \
+                OR lower(e.url) LIKE 'https://' || lower(?) || '/%')",
+        );
+        for _ in 0..4 {
+            vals.push(Value::Text(host.to_string()));
+        }
+    }
+    if let Some(url) = url.map(str::trim).filter(|u| !u.is_empty()) {
+        // URL filter is a case-insensitive substring, which covers both
+        // "this page" (exact url=) and "this section" (path fragment).
+        sql.push_str(" AND lower(e.url) LIKE '%' || lower(?) || '%'");
+        vals.push(Value::Text(url.to_string()));
+    }
+    (sql, vals)
+}
+
+/// Split a search query into at most eight whitespace-delimited terms.
+/// Every term must match (AND), which is what "word search" means here:
+/// a bare phrase match made `acme pricing complaint` find nothing unless
+/// the exact phrase existed.
+fn intel_terms(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .take(8)
+        .map(|t| t.to_string())
+        .collect()
+}
+
+/// Escape HTML metacharacters so stored page text can never inject markup
+/// into a response that a client renders.
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Highlight helper for the LIKE fallback: the first occurrence of every
+/// term wrapped in <em>…</em>, text HTML-escaped first.
+fn highlight_terms(text: &str, terms: &[String]) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let escaped = escape_html(text);
+    let hay = escaped.to_ascii_lowercase();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for term in terms {
+        let needle = term.to_ascii_lowercase();
+        if needle.is_empty() {
+            continue;
+        }
+        if let Some(pos) = hay.find(&needle) {
+            let end = pos + needle.len();
+            if spans.iter().all(|(s, e)| end <= *s || pos >= *e) {
+                spans.push((pos, end));
+            }
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_unstable();
+    let mut out = String::with_capacity(escaped.len() + spans.len() * 9);
+    let mut last = 0;
+    for (s, e) in spans {
+        out.push_str(&escaped[last..s]);
+        out.push_str("<em>");
+        out.push_str(&escaped[s..e]);
+        out.push_str("</em>");
+        last = e;
+    }
+    out.push_str(&escaped[last..]);
+    Some(out)
+}
+
+/// The filter set shared by every intel read: the read scope plus the
+/// optional `since` cut and the entity/source/host/url narrowing. Grouped
+/// into one value so a new filter is added in one place and neither store
+/// read becomes a wall of positional arguments.
+#[derive(Debug, Clone)]
+pub struct IntelFilter<'a> {
+    /// "own", "team" or "all".
+    pub scope: &'a str,
+    pub since: Option<i64>,
+    pub entity: Option<&'a str>,
+    pub source: Option<&'a str>,
+    /// Exact host, no subdomain wildcard.
+    pub host: Option<&'a str>,
+    /// Case-insensitive URL/path substring.
+    pub url: Option<&'a str>,
+}
+
+impl<'a> IntelFilter<'a> {
+    pub fn new(scope: &'a str) -> Self {
+        Self {
+            scope,
+            since: None,
+            entity: None,
+            source: None,
+            host: None,
+            url: None,
+        }
+    }
+
+    fn where_sql(&self, agent: &str) -> (String, Vec<Value>) {
+        intel_filters(
+            self.scope,
+            agent,
+            self.since,
+            self.entity,
+            self.source,
+            self.host,
+            self.url,
+        )
+    }
+}
+
+impl Store {
+    /// Change how one evidence row is shared. Scoped to the owner, so a
+    /// teammate can never re-share (or un-share) someone else's row;
+    /// `None` means the id is unknown or not owned by this workspace.
+    pub fn evidence_set_visibility(
+        &self,
+        workspace: &str,
+        id: &str,
+        visibility: &str,
+    ) -> Result<Option<String>, String> {
+        if visibility != EVIDENCE_VISIBILITY_PRIVATE && visibility != EVIDENCE_VISIBILITY_TEAM {
+            return Err(format!(
+                "visibility must be \"{}\" or \"{}\"",
+                EVIDENCE_VISIBILITY_PRIVATE, EVIDENCE_VISIBILITY_TEAM
+            ));
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        let n = conn
+            .execute(
+                "UPDATE evidence SET visibility = ?3 WHERE id = ?1 AND workspace = ?2",
+                params![id, workspace, visibility],
+            )
+            .map_err(|e| format!("visibility update failed: {}", e))?;
+        Ok(if n == 0 {
+            None
+        } else {
+            Some(visibility.to_string())
+        })
+    }
+
+    /// Tag one owned evidence row with an entity (None clears the tag).
+    /// Returns false when the id is unknown or owned by another workspace.
+    pub fn evidence_set_entity(
+        &self,
+        workspace: &str,
+        id: &str,
+        entity: Option<&str>,
+    ) -> Result<bool, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        let n = conn
+            .execute(
+                "UPDATE evidence SET entity = ?3 WHERE id = ?1 AND workspace = ?2",
+                params![id, workspace, entity],
+            )
+            .map_err(|e| format!("entity update failed: {}", e))?;
+        Ok(n > 0)
+    }
+
+    /// Evidence list under a read scope ("own", "team", "all") with the
+    /// optional entity/source filters. `team` means rows OTHER agents
+    /// shared; `all` is the caller's own rows plus every shared row.
+    pub fn evidence_list_visible(
+        &self,
+        agent: &str,
+        filter: &IntelFilter<'_>,
+        limit: u32,
+    ) -> Result<(Vec<IntelHit>, usize), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        let (where_sql, vals) = filter.where_sql(agent);
+        intel_page(&conn, "", &where_sql, vals, limit)
+    }
+
+    /// Word search, ranked by relevance instead of recency (Item 6 #2).
+    /// Terms are ANDed; FTS5 is tried first (`-bm25` with title weighted
+    /// 10x, snippet 5x, body 1x) and each hit carries a `<em>`-wrapped
+    /// snippet. A LIKE scan keeps the endpoint answering on a DB without
+    /// the FTS index, scoring by term hits instead. Returns
+    /// (rows, total, engine) with engine "fts" or "like".
+    pub fn evidence_search_ranked(
+        &self,
+        agent: &str,
+        filter: &IntelFilter<'_>,
+        query: &str,
+        limit: u32,
+    ) -> Result<(Vec<IntelHit>, usize, &'static str), String> {
+        let terms = intel_terms(query);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        let (base_sql, base_vals) = filter.where_sql(agent);
+        if terms.is_empty() {
+            let (rows, total) = intel_page(&conn, "", &base_sql, base_vals, limit)?;
+            return Ok((rows, total, "like"));
+        }
+
+        // FTS5: each term quoted (embedded quotes doubled) and ANDed.
+        let expr = terms
+            .iter()
+            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let join = " JOIN evidence_fts f ON e.rowid = f.rowid";
+        let mut fts_vals = base_vals.clone();
+        fts_vals.push(Value::Text(expr.clone()));
+
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT e.id, e.workspace, e.url, e.title, e.snippet, e.fetched_at,
+                        e.published_at, e.source, e.visibility, e.entity,
+                        -bm25(evidence_fts, 10.0, 5.0, 1.0) AS rank,
+                        snippet(evidence_fts, 1, '<em>', '</em>', '…', 16) AS hl
+                 FROM evidence e{}{} AND evidence_fts MATCH ?
+                 ORDER BY rank DESC, e.fetched_at DESC, e.id DESC LIMIT ?",
+                join, base_sql
+            ))
+            .map_err(|e| format!("intel search prepare failed: {}", e))?;
+        let mut args = fts_vals.clone();
+        args.push(Value::Integer(limit as i64));
+        let ranked: rusqlite::Result<Vec<IntelHit>> = stmt
+            .query_map(params_from_iter(args), |r| {
+                Ok(IntelHit {
+                    id: r.get(0)?,
+                    workspace: r.get(1)?,
+                    url: r.get(2)?,
+                    title: r.get(3)?,
+                    snippet: r.get(4)?,
+                    fetched_at: r.get(5)?,
+                    published_at: r.get(6)?,
+                    source: r.get(7)?,
+                    visibility: r
+                        .get::<_, Option<String>>(8)?
+                        .unwrap_or_else(|| EVIDENCE_VISIBILITY_PRIVATE.to_string()),
+                    entity: r.get(9)?,
+                    score: r
+                        .get::<_, Option<f64>>(10)?
+                        .map(|s| (s * 1000.0).round() / 1000.0),
+                    highlight: r.get::<_, Option<String>>(11)?,
+                })
+            })
+            .and_then(|rows| rows.collect());
+        if let Ok(mut rows) = ranked {
+            let total: i64 = conn
+                .query_row(
+                    &format!(
+                        "SELECT count(*) FROM evidence e{}{} AND evidence_fts MATCH ?",
+                        join, base_sql
+                    ),
+                    params_from_iter(fts_vals),
+                    |r| r.get(0),
+                )
+                .unwrap_or(rows.len() as i64);
+            // The FTS table may be present but empty (DB created before
+            // the index was built): fall through to LIKE in that case.
+            if !rows.is_empty() || total == 0 {
+                rows.truncate(limit as usize);
+                return Ok((rows, total as usize, "fts"));
+            }
+        }
+
+        // LIKE fallback: same terms, case-insensitive substring AND.
+        let mut like_sql = base_sql;
+        let mut like_vals = base_vals;
+        for term in &terms {
+            like_sql.push_str(
+                " AND (lower(coalesce(e.title,'')) LIKE ? \
+                   OR lower(coalesce(e.snippet,'')) LIKE ? \
+                   OR lower(coalesce(e.markdown,'')) LIKE ?)",
+            );
+            let needle = format!("%{}%", term.to_lowercase());
+            for _ in 0..3 {
+                like_vals.push(Value::Text(needle.clone()));
+            }
+        }
+        let total: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM evidence e{}", like_sql),
+                params_from_iter(like_vals.iter().cloned()),
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        // Rank a bounded window (limit * 10, max 500) before cutting.
+        let window = (limit.saturating_mul(10)).min(500);
+        let mut window_vals = like_vals;
+        window_vals.push(Value::Integer(window as i64));
+        let mut stmt = conn
+            .prepare(&format!(
+                "{} {} ORDER BY e.fetched_at DESC LIMIT ?",
+                INTEL_COLUMNS, like_sql
+            ))
+            .map_err(|e| format!("intel search prepare failed: {}", e))?;
+        let mut rows: Vec<IntelHit> = stmt
+            .query_map(params_from_iter(window_vals), map_intel_row)
+            .map_err(|e| format!("intel search failed: {}", e))?
+            .filter_map(|r| r.ok())
+            .collect();
+        for row in rows.iter_mut() {
+            let hay = format!(
+                "{} {}",
+                row.title.as_deref().unwrap_or(""),
+                row.snippet.as_deref().unwrap_or("")
+            )
+            .to_lowercase();
+            let score = terms
+                .iter()
+                .filter(|t| hay.contains(&t.to_lowercase()))
+                .count();
+            row.score = Some(score as f64);
+            row.highlight = highlight_terms(
+                row.snippet
+                    .as_deref()
+                    .or(row.title.as_deref())
+                    .unwrap_or(""),
+                &terms,
+            );
+        }
+        rows.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.fetched_at.cmp(&a.fetched_at))
+        });
+        rows.truncate(limit as usize);
+        Ok((rows, total as usize, "like"))
+    }
+
+    /// Every stored version of one page (Item 6 #4). Unlike
+    /// `evidence_by_urls` this does NOT dedupe by content: two captures of
+    /// the same URL with different content are two versions, and the
+    /// point of the endpoint is to see all of them. Newest first.
+    pub fn evidence_versions_by_url(
+        &self,
+        agent: &str,
+        scope: &str,
+        url: &str,
+        limit: u32,
+    ) -> Result<Vec<IntelHit>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        let mut sql = String::from(
+            "SELECT e.id, e.workspace, e.url, e.title, e.snippet, e.fetched_at,
+                    e.published_at, e.source, e.visibility, e.entity
+             FROM evidence e WHERE 1=1",
+        );
+        sql.push_str(intel_scope_sql(scope));
+        sql.push_str(" AND (lower(e.url) = ? OR lower(coalesce(e.final_url,'')) = ?)");
+        let mut args = vec![Value::Text(agent.to_string())];
+        let needle = url.trim().to_lowercase();
+        args.push(Value::Text(needle.clone()));
+        args.push(Value::Text(needle));
+        args.push(Value::Integer(limit as i64));
+        let mut stmt = conn
+            .prepare(&format!(
+                "{} ORDER BY e.fetched_at DESC, e.id DESC LIMIT ?",
+                sql
+            ))
+            .map_err(|e| format!("versions prepare failed: {}", e))?;
+        let rows = stmt
+            .query_map(params_from_iter(args), map_intel_row)
+            .map_err(|e| format!("versions query failed: {}", e))?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
+    }
+
+    /// Single-URL variant of `evidence_by_urls`, returning the newest
+    /// visible evidence id for that URL. Used to make degraded answers
+    /// citable without re-saving evidence.
+    pub fn evidence_by_url_single(&self, agent: &str, url: &str) -> Result<Option<String>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        conn.query_row(
+            "SELECT id FROM evidence e
+             WHERE (lower(e.url) = ?2 OR lower(coalesce(e.final_url,'')) = ?2)
+               AND (e.workspace = ?1 OR e.visibility = 'team')
+             ORDER BY e.fetched_at DESC, e.id DESC LIMIT 1",
+            params![agent, url.trim().to_lowercase()],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| format!("evidence url lookup failed: {}", e))
+    }
+
+    /// Resolve an entity name through the workspace's alias map. An
+    /// unknown name resolves to itself (lowercased, trimmed), so callers
+    /// can tag evidence with whatever they were given.
+    pub fn entity_resolve(&self, workspace: &str, name: &str) -> String {
+        let fallback = name.trim().to_lowercase();
+        let Ok(conn) = self.conn.lock() else {
+            return fallback;
+        };
+        conn.query_row(
+            "SELECT canonical FROM entity_aliases WHERE workspace = ?1 AND alias = ?2",
+            params![workspace, fallback],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(fallback)
+    }
+
+    /// Merge one entity into another inside a workspace: re-tags evidence,
+    /// repoints aliases, and records `from` as an alias of `into`.
+    /// Returns (evidence rows re-tagged, alias rows repointed).
+    pub fn entity_merge(
+        &self,
+        workspace: &str,
+        from: &str,
+        into: &str,
+    ) -> Result<(usize, usize), String> {
+        if from.trim().eq_ignore_ascii_case(into.trim()) {
+            return Err("from and into must differ".to_string());
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("entity merge begin failed: {}", e))?;
+        let moved = tx
+            .execute(
+                "UPDATE evidence SET entity = ?3
+                 WHERE workspace = ?1 AND lower(entity) = ?2",
+                params![
+                    workspace,
+                    from.trim().to_lowercase(),
+                    into.trim().to_lowercase()
+                ],
+            )
+            .map_err(|e| format!("entity merge evidence failed: {}", e))?;
+        let aliases = tx
+            .execute(
+                "UPDATE entity_aliases SET canonical = ?3
+                 WHERE workspace = ?1 AND (canonical = ?2 OR alias = ?2)",
+                params![
+                    workspace,
+                    from.trim().to_lowercase(),
+                    into.trim().to_lowercase()
+                ],
+            )
+            .map_err(|e| format!("entity merge aliases failed: {}", e))?;
+        tx.execute(
+            "INSERT INTO entity_aliases (workspace, alias, canonical, added_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(workspace, alias) DO UPDATE SET canonical = excluded.canonical",
+            params![
+                workspace,
+                from.trim().to_lowercase(),
+                into.trim().to_lowercase(),
+                now_secs() as i64
+            ],
+        )
+        .map_err(|e| format!("entity merge alias insert failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("entity merge commit failed: {}", e))?;
+        Ok((moved, aliases))
+    }
+
+    /// Count the caller's monitors and findings that belong to `entity`
+    /// (findings through the evidence they cite).
+    pub fn entity_counts(&self, agent: &str, entity: &str) -> Result<EntityCounts, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        let entity = entity.trim().to_lowercase();
+        let monitors: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM monitors
+                 WHERE workspace = ?1
+                   AND (lower(coalesce(label,'')) = ?2
+                        OR lower(url) LIKE '%' || ?2 || '%')",
+                params![agent, entity],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let findings: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM findings f
+                 WHERE f.workspace = ?1
+                   AND EXISTS (
+                       SELECT 1 FROM evidence e
+                       WHERE lower(e.entity) = ?2 AND instr(f.evidence_ids, e.id) > 0
+                   )",
+                params![agent, entity],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok(EntityCounts { monitors, findings })
+    }
 }
 
 #[cfg(test)]
@@ -4647,5 +5393,280 @@ mod tests {
             "purged on the retry"
         );
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod intel_tests {
+    use super::*;
+
+    fn store(tag: &str) -> Store {
+        let path =
+            std::env::temp_dir().join(format!("rgw-intel-test-{}-{}.db", std::process::id(), tag));
+        let _ = std::fs::remove_file(&path);
+        Store::open(path.to_str().unwrap()).unwrap()
+    }
+
+    fn save(store: &Store, ws: &str, url: &str, title: &str, body: &str) -> String {
+        store
+            .evidence_put(
+                ws,
+                title,
+                url,
+                None,
+                Some(title),
+                Some(body),
+                None,
+                "manual",
+                body,
+                None,
+            )
+            .expect("evidence saved")
+    }
+
+    /// An intel filter with one read scope cut and nothing else.
+    fn intel_scope(scope: &str) -> IntelFilter<'_> {
+        IntelFilter::new(scope)
+    }
+
+    /// Privacy guarantee 1: evidence saved by one agent is invisible to
+    /// another under every read path (get, list, search) until shared.
+    #[test]
+    fn private_evidence_is_invisible_to_other_agents() {
+        let store = store("private");
+        let id = save(
+            &store,
+            "alpha",
+            "https://acme.example/pricing",
+            "Acme pricing",
+            "acme pricing page",
+        );
+
+        assert!(store.evidence_get_visible("beta", &id).is_none());
+        assert!(store.evidence_get_visible("alpha", &id).is_some());
+        let (rows, total) = store
+            .evidence_list_visible("beta", &intel_scope(EVIDENCE_SCOPE_ALL), 10)
+            .unwrap();
+        assert_eq!(total, 0, "another agent's private row is not listed");
+        assert!(rows.is_empty());
+        let (hits, _, _) = store
+            .evidence_search_ranked("beta", &intel_scope(EVIDENCE_SCOPE_ALL), "acme pricing", 10)
+            .unwrap();
+        assert!(
+            hits.is_empty(),
+            "another agent's private row is not searchable"
+        );
+    }
+
+    /// Privacy guarantee 2: sharing is a read widening only. The owning
+    /// workspace keeps write control, so a reader cannot re-share,
+    /// re-tag or un-share someone else's row.
+    #[test]
+    fn team_share_is_readable_but_never_writable_by_others() {
+        let store = store("shared");
+        let id = save(
+            &store,
+            "alpha",
+            "https://acme.example/docs",
+            "Acme docs",
+            "shared intel body",
+        );
+        assert_eq!(
+            store
+                .evidence_set_visibility("alpha", &id, EVIDENCE_VISIBILITY_TEAM)
+                .unwrap()
+                .as_deref(),
+            Some(EVIDENCE_VISIBILITY_TEAM)
+        );
+
+        // The reader sees it, named as the OWNER's row.
+        let seen = store
+            .evidence_get_visible("beta", &id)
+            .expect("shared row readable");
+        assert_eq!(seen.workspace, "alpha");
+        assert_eq!(seen.visibility, EVIDENCE_VISIBILITY_TEAM);
+
+        // …but every write is scoped to the owner and silently absent.
+        assert!(store
+            .evidence_set_visibility("beta", &id, EVIDENCE_VISIBILITY_PRIVATE)
+            .unwrap()
+            .is_none());
+        assert!(!store
+            .evidence_set_entity("beta", &id, Some("acme"))
+            .unwrap());
+        assert_eq!(
+            store.evidence_get_visible("alpha", &id).unwrap().visibility,
+            EVIDENCE_VISIBILITY_TEAM,
+            "the reader's attempt to un-share changed nothing"
+        );
+    }
+
+    /// Scope semantics: own excludes shared rows, team is other agents'
+    /// shared rows only, all is both.
+    #[test]
+    fn scopes_split_own_and_team_rows() {
+        let store = store("scopes");
+        save(
+            &store,
+            "alpha",
+            "https://a.example/1",
+            "alpha one",
+            "alpha body",
+        );
+        let shared = save(
+            &store,
+            "alpha",
+            "https://a.example/2",
+            "alpha two",
+            "alpha body two",
+        );
+        store
+            .evidence_set_visibility("alpha", &shared, EVIDENCE_VISIBILITY_TEAM)
+            .unwrap();
+
+        let count = |scope: &str| {
+            store
+                .evidence_list_visible("alpha", &intel_scope(scope), 10)
+                .unwrap()
+                .1
+        };
+        assert_eq!(count(EVIDENCE_SCOPE_OWN), 2);
+        assert_eq!(count(EVIDENCE_SCOPE_TEAM), 0, "own rows are not team rows");
+        assert_eq!(count(EVIDENCE_SCOPE_ALL), 2);
+        let beta_all = store
+            .evidence_list_visible("beta", &intel_scope(EVIDENCE_SCOPE_ALL), 10)
+            .unwrap()
+            .1;
+        assert_eq!(beta_all, 1, "only the shared row crosses workspaces");
+        let beta_own = store
+            .evidence_list_visible("beta", &intel_scope(EVIDENCE_SCOPE_OWN), 10)
+            .unwrap()
+            .1;
+        assert_eq!(beta_own, 0);
+    }
+
+    /// Version listing: every capture of one URL comes back, newest
+    /// first, without content dedupe.
+    #[test]
+    fn url_lookup_returns_every_version() {
+        let store = store("versions");
+        let url = "https://acme.example/pricing";
+        let a = save(&store, "alpha", url, "Pricing v1", "old price");
+        let b = save(&store, "alpha", url, "Pricing v2", "new price");
+        assert_ne!(a, b);
+        let versions = store
+            .evidence_versions_by_url("alpha", EVIDENCE_SCOPE_ALL, url, 10)
+            .unwrap();
+        assert_eq!(versions.len(), 2);
+        assert!(versions[0].fetched_at >= versions[1].fetched_at);
+
+        // A trailing-slash variant is a different URL, not a version.
+        let other = store
+            .evidence_versions_by_url(
+                "alpha",
+                EVIDENCE_SCOPE_ALL,
+                "https://acme.example/pricing/",
+                10,
+            )
+            .unwrap();
+        assert!(other.is_empty());
+    }
+
+    /// Word search: AND across terms, title-weighted ranking, filter
+    /// support and a highlight on every hit.
+    #[test]
+    fn word_search_ands_terms_and_ranks_title_hits_first() {
+        let store = store("search");
+        save(
+            &store,
+            "alpha",
+            "https://acme.example/a",
+            "Acme pricing complaint thread",
+            "pricing changed twice",
+        );
+        save(
+            &store,
+            "alpha",
+            "https://acme.example/b",
+            "Unrelated post",
+            "a pricing note mentions complaint only in the body",
+        );
+        save(
+            &store,
+            "alpha",
+            "https://acme.example/c",
+            "Pricing only",
+            "no second term here",
+        );
+
+        let (hits, total, engine) = store
+            .evidence_search_ranked(
+                "alpha",
+                &intel_scope(EVIDENCE_SCOPE_ALL),
+                "acme complaint",
+                10,
+            )
+            .unwrap();
+        assert_eq!(engine, "fts");
+        assert_eq!(total, 1, "\"pricing\" does not match, so /c is out");
+        assert_eq!(hits[0].url, "https://acme.example/a");
+        assert!(hits[0].score.is_some(), "a ranked hit carries a score");
+
+        // Host filter narrows to that exact host.
+        let (host_hits, _, _) = store
+            .evidence_search_ranked(
+                "alpha",
+                &IntelFilter {
+                    host: Some("other.example"),
+                    ..intel_scope(EVIDENCE_SCOPE_ALL)
+                },
+                "pricing",
+                10,
+            )
+            .unwrap();
+        assert!(host_hits.is_empty());
+    }
+
+    /// Entity merge: one transaction re-tags evidence, repoints aliases
+    /// and records the alias, and the rollup then resolves both names.
+    #[test]
+    fn entity_merge_retags_and_resolves_aliases() {
+        let store = store("entity");
+        let id = save(&store, "alpha", "https://acme.example/x", "Acme", "body");
+        store
+            .evidence_set_entity("alpha", &id, Some("acme inc"))
+            .unwrap();
+        store.entity_merge("alpha", "acme inc", "acme.com").unwrap();
+
+        assert_eq!(
+            store.evidence_get_visible("alpha", &id).map(|e| e.entity),
+            Some(Some("acme.com".to_string()))
+        );
+        assert_eq!(store.entity_resolve("alpha", "ACME Inc"), "acme.com");
+        assert_eq!(store.entity_resolve("alpha", "acme.com"), "acme.com");
+        let (rows, total) = store
+            .evidence_list_visible(
+                "alpha",
+                &IntelFilter {
+                    entity: Some("acme.com"),
+                    ..intel_scope(EVIDENCE_SCOPE_ALL)
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].id, id);
+    }
+
+    /// Highlight helper escapes markup so stored page text cannot inject
+    /// HTML into a client that renders the snippet.
+    #[test]
+    fn highlight_escapes_and_wraps_terms() {
+        let terms = vec!["acme".to_string(), "price".to_string()];
+        let out = highlight_terms("<script>acme price</script>", &terms).expect("highlight");
+        assert!(out.contains("<em>acme</em>"));
+        assert!(out.contains("<em>price</em>"));
+        assert!(!out.contains("<script>"), "raw markup is escaped: {}", out);
+        assert!(out.contains("&lt;script&gt;"));
     }
 }

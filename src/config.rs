@@ -66,6 +66,14 @@ pub struct Config {
     /// Per-agent daily AIsa lookup cap (AISA_AGENT_DAILY_CAP) —
     /// enforced, durable in SQLite, resets at UTC midnight. Default 50.
     pub aisa_agent_daily_cap: i64,
+    /// AIsa X (Twitter) search route path (AISA_X_PATH; not a secret).
+    /// No default: the operator sets it to the X route documented by the
+    /// AIsa API. When empty /v1/research/social/x answers from provider
+    /// search and marks the response degraded.
+    pub aisa_x_path: String,
+    /// Wayback CDX endpoint (WAYBACK_CDX_URL; not a secret). Default is
+    /// the public Internet Archive one; overridable for tests.
+    pub wayback_cdx_url: String,
 }
 
 /// Parse a KEY=VALUE env file. Ignores blank lines, comments (#), and
@@ -147,6 +155,15 @@ impl Config {
                 .and_then(|v| v.trim().parse::<i64>().ok())
                 .filter(|v| *v > 0)
                 .unwrap_or(crate::aisa::AISA_DEFAULT_AGENT_DAILY_CAP),
+            aisa_x_path: get("AISA_X_PATH"),
+            wayback_cdx_url: {
+                let v = get("WAYBACK_CDX_URL");
+                if v.trim().is_empty() {
+                    crate::history::DEFAULT_WAYBACK_CDX_URL.to_string()
+                } else {
+                    v
+                }
+            },
         }
     }
 }

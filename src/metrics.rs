@@ -21,6 +21,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const ROUTE_SEARCH: &str = "/v1/research/search";
 pub const ROUTE_FETCH: &str = "/v1/research/fetch";
 pub const ROUTE_AISA_SEARCH: &str = "/v1/research/aisa/search";
+/// X (Twitter) coverage endpoint (Item 5).
+pub const ROUTE_SOCIAL_X: &str = "/v1/research/social/x";
+/// Web history endpoint (Item 7).
+pub const ROUTE_HISTORY: &str = "/v1/research/history";
+/// Site map endpoint (Item 7).
+pub const ROUTE_MAP: &str = "/v1/research/map";
+/// Shared-intel reads (Item 6): evidence list/search/lookup and entity
+/// rollup all share one route tag so per-route latency stays comparable.
+pub const ROUTE_EVIDENCE_INTEL: &str = "/v1/research/evidence";
 
 /// How many recent latency samples to keep per route for percentiles.
 const LATENCY_SAMPLES: usize = 1024;

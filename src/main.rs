@@ -25,9 +25,12 @@ mod auth;
 mod config;
 mod core;
 mod docs;
+mod history;
+mod intel;
 mod llm;
 mod metrics;
 mod singleflight;
+mod social;
 mod store;
 mod triage;
 mod upstream;
@@ -65,6 +68,9 @@ pub(crate) struct AppState {
     /// endpoint answers 503 aisa_not_configured. The key never leaves
     /// this client.
     aisa: Arc<aisa::AisaClient>,
+    /// Wayback CDX endpoint for /v1/research/history (WAYBACK_CDX_URL).
+    /// A public read-only archive endpoint: no key, nothing to leak.
+    wayback_cdx_url: String,
 }
 
 fn build_app(auth_state: Arc<auth::AuthState>, app_state: Arc<AppState>) -> Router {
@@ -131,13 +137,17 @@ async fn main() {
         osv: Arc::new(triage::OsvClient::new()),
         kev: Arc::new(triage::KevClient::new()),
         llm: Arc::new(llm::MetaMuseClient::new(cfg.meta_api_key.clone())),
-        aisa: Arc::new(aisa::AisaClient::new(
-            cfg.aisa_api_key.clone(),
-            cfg.aisa_base_url.clone(),
-            cfg.aisa_search_path.clone(),
-            cfg.aisa_max_call_usd,
-            cfg.aisa_agent_daily_cap,
-        )),
+        aisa: Arc::new(
+            aisa::AisaClient::new(
+                cfg.aisa_api_key.clone(),
+                cfg.aisa_base_url.clone(),
+                cfg.aisa_search_path.clone(),
+                cfg.aisa_max_call_usd,
+                cfg.aisa_agent_daily_cap,
+            )
+            .with_x_path(&cfg.aisa_x_path),
+        ),
+        wayback_cdx_url: cfg.wayback_cdx_url.clone(),
     });
 
     let app = build_app(auth_state, app_state);
@@ -514,6 +524,192 @@ pub(crate) async fn handle_aisa_search(
     }
 }
 
+/// POST /v1/research/social/x — X coverage (Item 5): posts for a query
+/// with engagement counts, one AIsa call (caps + price ceiling), light
+/// evidence per post, and an explicit degraded answer when the X route
+/// is unset or fails.
+pub(crate) async fn handle_social_x(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let wire = match parse_json_body::<social::XSearchRequest>(&ctx.request_id, req).await {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
+    let deps = core::Deps {
+        search: &state.search,
+        firecrawl: &state.firecrawl,
+        store: &state.store,
+        limits: &state.limits,
+        metrics: &state.metrics,
+        singleflight: &state.singleflight,
+        agent: &ctx.agent,
+    };
+    let started = std::time::Instant::now();
+    let result = social::x_search(&state.aisa, &deps, &wire).await;
+    state.metrics.record_latency(
+        metrics::ROUTE_SOCIAL_X,
+        started.elapsed().as_micros() as u64,
+    );
+    match result {
+        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Err(e) => aisa_error_response(&ctx.request_id, e),
+    }
+}
+
+/// GET or POST /v1/research/history — Wayback CDX snapshots (Item 7).
+/// GET reads the same fields from the query string; POST from a JSON
+/// body. Both answer the same shape.
+pub(crate) async fn handle_history(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let is_get = req.method().as_str() == "GET";
+    let uri = req.uri().clone();
+    let wire = if is_get {
+        let parse_limit = |raw: Option<String>| -> Result<Option<u32>, Response> {
+            match raw {
+                None => Ok(None),
+                Some(v) => v
+                    .parse::<u32>()
+                    .map(Some)
+                    .map_err(|_| bad_query(&ctx.request_id, "limit must be a positive integer")),
+            }
+        };
+        let limit = match parse_limit(query_param_decoded(&uri, "limit")) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        history::HistoryRequest {
+            url: query_param_decoded(&uri, "url").unwrap_or_default(),
+            limit,
+            from: query_param_decoded(&uri, "from"),
+            to: query_param_decoded(&uri, "to"),
+            collapse: query_param_decoded(&uri, "collapse"),
+            nearest_to: query_param_decoded(&uri, "nearest_to"),
+        }
+    } else {
+        match parse_json_body::<history::HistoryRequest>(&ctx.request_id, req).await {
+            Ok(w) => w,
+            Err(resp) => return resp,
+        }
+    };
+    let deps = core::Deps {
+        search: &state.search,
+        firecrawl: &state.firecrawl,
+        store: &state.store,
+        limits: &state.limits,
+        metrics: &state.metrics,
+        singleflight: &state.singleflight,
+        agent: &ctx.agent,
+    };
+    let started = std::time::Instant::now();
+    let result = history::history(&deps, &wire, &state.wayback_cdx_url).await;
+    state
+        .metrics
+        .record_latency(metrics::ROUTE_HISTORY, started.elapsed().as_micros() as u64);
+    match result {
+        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Err(e) => core_error_response(&ctx.request_id, e),
+    }
+}
+
+/// POST /v1/research/map — Firecrawl site map with counts (Item 7).
+pub(crate) async fn handle_map(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let wire = match parse_json_body::<history::MapRequest>(&ctx.request_id, req).await {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
+    let deps = core::Deps {
+        search: &state.search,
+        firecrawl: &state.firecrawl,
+        store: &state.store,
+        limits: &state.limits,
+        metrics: &state.metrics,
+        singleflight: &state.singleflight,
+        agent: &ctx.agent,
+    };
+    let started = std::time::Instant::now();
+    let result = history::map(&deps, &wire).await;
+    state
+        .metrics
+        .record_latency(metrics::ROUTE_MAP, started.elapsed().as_micros() as u64);
+    match result {
+        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Err(e) => core_error_response(&ctx.request_id, e),
+    }
+}
+
+/// GET /v1/research/entity/{name}?limit=&scope= — alias-resolved entity
+/// rollup (Item 6): evidence tagged with the entity under the read scope,
+/// plus the caller's own monitor/finding counts.
+pub(crate) async fn handle_entity_get(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let limit = match query_param(req.uri(), "limit") {
+        None => None,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) => Some(n),
+            Err(_) => return bad_query(&ctx.request_id, "limit must be a positive integer"),
+        },
+    };
+    let scope = query_param_decoded(req.uri(), "scope");
+    let deps = core::Deps {
+        search: &state.search,
+        firecrawl: &state.firecrawl,
+        store: &state.store,
+        limits: &state.limits,
+        metrics: &state.metrics,
+        singleflight: &state.singleflight,
+        agent: &ctx.agent,
+    };
+    match intel::entity_rollup(&deps, &name, limit, scope.as_deref()) {
+        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Err(e) => core_error_response(&ctx.request_id, e),
+    }
+}
+
+/// POST /v1/research/entities/merge — fold one entity into another in one
+/// transaction and record the alias (Item 6).
+pub(crate) async fn handle_entity_merge(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let wire = match parse_json_body::<intel::EntityMergeRequest>(&ctx.request_id, req).await {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
+    let deps = core::Deps {
+        search: &state.search,
+        firecrawl: &state.firecrawl,
+        store: &state.store,
+        limits: &state.limits,
+        metrics: &state.metrics,
+        singleflight: &state.singleflight,
+        agent: &ctx.agent,
+    };
+    match intel::entity_merge(&deps, &wire) {
+        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Err(e) => core_error_response(&ctx.request_id, e),
+    }
+}
+
 /// GET /v1/research/metrics (any valid agent key): in-memory per-route
 /// metrics (last 7 UTC days) + remaining Firecrawl credits for the
 /// current billing cycle. Read-only; counts toward the per-agent route
@@ -701,6 +897,39 @@ pub(crate) async fn handle_evidence_list(
         singleflight: &state.singleflight,
         agent: &ctx.agent,
     };
+    // Shared intel (Item 6): q/host/url/entity/source/scope switch this
+    // endpoint to the ranked search / version-lookup / scoped list. With
+    // none of them the old response shape is returned untouched, so
+    // existing callers see no change.
+    let q = query_param_decoded(req.uri(), "q");
+    let url_q = query_param_decoded(req.uri(), "url");
+    let host = query_param_decoded(req.uri(), "host");
+    let entity = query_param_decoded(req.uri(), "entity");
+    let source = query_param_decoded(req.uri(), "source");
+    let scope = query_param_decoded(req.uri(), "scope");
+    if q.is_some()
+        || url_q.is_some()
+        || host.is_some()
+        || entity.is_some()
+        || source.is_some()
+        || scope.is_some()
+    {
+        let params = intel::IntelParams {
+            limit,
+            since,
+            scope,
+            entity,
+            source,
+            host,
+            url_filter: query_param_decoded(req.uri(), "url_contains"),
+            q,
+            url: url_q,
+        };
+        return match intel::intel_read(&deps, &params) {
+            Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+            Err(e) => core_error_response(&ctx.request_id, e),
+        };
+    }
     match core::evidence_list(&deps, workspace.as_deref(), limit, since) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
         Err(e) => core_error_response(&ctx.request_id, e),
@@ -716,7 +945,7 @@ pub(crate) async fn handle_evidence_create(
         Some(c) => c.clone(),
         None => return missing_ctx_response(),
     };
-    let wire = match parse_json_body::<core::EvidenceManualRequest>(&ctx.request_id, req).await {
+    let wire = match parse_json_body::<intel::EvidenceCreateExt>(&ctx.request_id, req).await {
         Ok(w) => w,
         Err(resp) => return resp,
     };
@@ -729,8 +958,23 @@ pub(crate) async fn handle_evidence_create(
         singleflight: &state.singleflight,
         agent: &ctx.agent,
     };
-    match core::evidence_save_manual(&deps, &wire) {
-        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+    // Share is validated before anything is stored: a typo must never
+    // half-save a row, and the default stays private.
+    if let Err(e) = intel::parse_share(wire.share.as_deref()) {
+        return core_error_response(&ctx.request_id, e);
+    }
+    match core::evidence_save_manual(&deps, &wire.base) {
+        Ok(outcome) => {
+            if let Err(e) = intel::apply_intel_meta(
+                &deps,
+                &outcome.id,
+                wire.share.as_deref(),
+                wire.entity.as_deref(),
+            ) {
+                return core_error_response(&ctx.request_id, e);
+            }
+            ok_with_request_id(&ctx.request_id, &outcome)
+        }
         Err(e) => core_error_response(&ctx.request_id, e),
     }
 }
@@ -806,7 +1050,7 @@ pub(crate) async fn handle_evidence_patch(
         Some(c) => c.clone(),
         None => return missing_ctx_response(),
     };
-    let wire = match parse_json_body::<core::EvidencePatchRequest>(&ctx.request_id, req).await {
+    let wire = match parse_json_body::<intel::EvidencePatchExt>(&ctx.request_id, req).await {
         Ok(w) => w,
         Err(resp) => return resp,
     };
@@ -819,7 +1063,7 @@ pub(crate) async fn handle_evidence_patch(
         singleflight: &state.singleflight,
         agent: &ctx.agent,
     };
-    match core::evidence_patch(&deps, &id, &wire) {
+    match intel::patch_with_intel(&deps, &id, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
         Err(e) => core_error_response(&ctx.request_id, e),
     }
@@ -1935,6 +2179,7 @@ mod tests {
             kev: Arc::new(triage::KevClient::new()),
             llm: Arc::new(llm::MetaMuseClient::new(String::new())),
             aisa,
+            wayback_cdx_url: "https://web.archive.org/cdx/search/cdx".to_string(),
         });
         (build_app(auth_state, app_state.clone()), app_state, key)
     }

@@ -275,6 +275,24 @@ pub struct AisaClient {
     max_call_usd: f64,
     /// Enforced per-agent daily lookup cap.
     agent_daily_cap: i64,
+    /// X (Twitter) search route path (AISA_X_PATH; operator set, no
+    /// default in this repo). Empty = /v1/research/social/x degrades to
+    /// the provider-search fallback instead of calling AIsa.
+    x_path: String,
+}
+
+/// One raw call to an AIsa JSON route, transport truth only: callers map
+/// it to their own domain errors. The body is kept as `Value` because the
+/// X route's shape is operator-documented, not schema-checked here.
+#[derive(Debug)]
+pub(crate) struct RawCall {
+    pub status: u16,
+    pub body: Option<serde_json::Value>,
+    pub cost_micros: Option<u64>,
+    /// Transport/timing failure detail (never contains the key).
+    pub error: Option<String>,
+    pub timeout: bool,
+    pub retry_after_s: Option<u64>,
 }
 
 impl AisaClient {
@@ -309,6 +327,115 @@ impl AisaClient {
                 agent_daily_cap
             } else {
                 AISA_DEFAULT_AGENT_DAILY_CAP
+            },
+            x_path: String::new(),
+        }
+    }
+
+    /// Set the X (Twitter) route path (AISA_X_PATH). Builder form so the
+    /// existing five-argument constructor and its tests stay unchanged.
+    pub fn with_x_path(mut self, path: &str) -> Self {
+        let p = path.trim();
+        self.x_path = if p.is_empty() {
+            String::new()
+        } else if p.starts_with('/') {
+            p.to_string()
+        } else {
+            format!("/{}", p)
+        };
+        self
+    }
+
+    /// True when AISA_API_KEY and AISA_X_PATH are configured: the
+    /// endpoint calls AIsa. Otherwise it answers with the degraded
+    /// provider-search fallback.
+    pub fn x_configured(&self) -> bool {
+        !self.api_key.is_empty() && !self.x_path.is_empty()
+    }
+
+    /// One POST to the X route, no retries (a retry would bill twice).
+    pub(crate) async fn call_x(&self, body: &serde_json::Value) -> RawCall {
+        self.post_raw(&self.x_path, body).await
+    }
+
+    async fn post_raw(&self, path: &str, body: &serde_json::Value) -> RawCall {
+        let url = format!("{}{}", self.base_url, path);
+        let resp = match self
+            .http
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .header("x-aisa-max-price-usd", format!("{:.2}", self.max_call_usd))
+            .json(body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) if e.is_timeout() => {
+                return RawCall {
+                    status: 0,
+                    body: None,
+                    cost_micros: None,
+                    error: None,
+                    timeout: true,
+                    retry_after_s: None,
+                }
+            }
+            Err(e) => {
+                return RawCall {
+                    status: 0,
+                    body: None,
+                    cost_micros: None,
+                    error: Some(e.to_string()),
+                    timeout: false,
+                    retry_after_s: None,
+                }
+            }
+        };
+        let status = resp.status().as_u16();
+        let cost_micros = resp
+            .headers()
+            .get(AISA_COST_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let retry_after_s = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        if !(200..300).contains(&status) {
+            return RawCall {
+                status,
+                body: None,
+                cost_micros,
+                error: None,
+                timeout: false,
+                retry_after_s,
+            };
+        }
+        match resp.json::<serde_json::Value>().await {
+            Ok(body) => RawCall {
+                status,
+                body: Some(body),
+                cost_micros,
+                error: None,
+                timeout: false,
+                retry_after_s,
+            },
+            Err(e) if e.is_timeout() => RawCall {
+                status: 0,
+                body: None,
+                cost_micros,
+                error: None,
+                timeout: true,
+                retry_after_s: None,
+            },
+            Err(e) => RawCall {
+                status: 0,
+                body: None,
+                cost_micros,
+                error: Some(format!("invalid upstream body: {}", e)),
+                timeout: false,
+                retry_after_s: None,
             },
         }
     }

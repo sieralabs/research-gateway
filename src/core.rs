@@ -1890,7 +1890,7 @@ pub fn evidence_save_manual(
 pub fn evidence_get(deps: &Deps<'_>, id: &str) -> Result<crate::store::Evidence, CoreError> {
     let evidence = deps
         .store
-        .evidence_get_scoped(deps.agent, id)
+        .evidence_get_visible(deps.agent, id)
         .ok_or_else(|| CoreError::NotFound(format!("evidence {} not found", id)))?;
     deps.store
         .audit_event_put(
