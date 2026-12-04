@@ -164,15 +164,10 @@ Operational consequences:
 - To drop the 24h fetch cache without touching evidence (e.g. upstream
   changed a page and agents keep reading the old copy):
   ```bash
+  systemctl stop research-gateway        # no in-flight fetch can rewrite the rows
   # the sqlite3 CLI is not installed on the droplet; python3 is.
-  python3 - <<'PY'
-import sqlite3
-c = sqlite3.connect('/var/lib/research-gateway/gateway.db')
-c.execute('DELETE FROM fetch_cache')
-c.commit()
-c.close()
-PY
-  systemctl restart research-gateway   # clears the in-memory singleflight map
+  python3 -c "import sqlite3; c = sqlite3.connect('/var/lib/research-gateway/gateway.db'); c.execute('DELETE FROM fetch_cache'); c.commit(); c.close()"
+  systemctl start research-gateway       # also clears the in-memory singleflight map
   ```
   Evidence rows live in `evidence` and are not affected. A restart alone
   does NOT clear the cache — only the DELETE does.
