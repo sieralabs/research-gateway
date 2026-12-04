@@ -155,15 +155,23 @@ or env change is required for any of them.
   `start_date`, `end_date`, `include_domains`, `exclude_domains`; results
   carry `published_at`.
 - A cache hit (entry younger than 24h) returns the stored markdown only:
-  `links: []`, `total_chars: null`, `published_at: null`. A caller that
-  needs the links must send `max_age_s: 0`.
+  the `links`, `total_chars` and `published_at` keys are absent from the
+  JSON (not empty, not null). A caller that needs the links must send
+  `max_age_s: 0`.
 
 Operational consequences:
 
 - To drop the 24h fetch cache without touching evidence (e.g. upstream
   changed a page and agents keep reading the old copy):
   ```bash
-  sqlite3 /var/lib/research-gateway/gateway.db "DELETE FROM fetch_cache;"
+  # the sqlite3 CLI is not installed on the droplet; python3 is.
+  python3 - <<'PY'
+import sqlite3
+c = sqlite3.connect('/var/lib/research-gateway/gateway.db')
+c.execute('DELETE FROM fetch_cache')
+c.commit()
+c.close()
+PY
   systemctl restart research-gateway   # clears the in-memory singleflight map
   ```
   Evidence rows live in `evidence` and are not affected. A restart alone

@@ -821,7 +821,7 @@ fn response_schemas_research() -> serde_json::Value {
                 "markdown": { "type": "string" },
                 "truncated": { "type": "boolean", "nullable": true },
                 "cached": { "type": "boolean" },
-                "links": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "text": { "type": "string" } } }, "description": "the page's own links as the provider reported them (empty on cache hits)" },
+                "links": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "text": { "type": "string" } } }, "description": "the page's own links as the provider reported them (key absent on cache hits)" },
                 "total_chars": { "type": "integer", "description": "page length before max_chars; equal to the markdown length when nothing was cut" },
                 "published_at": { "type": "string", "nullable": true },
                 "evidence_id": { "type": "string", "description": "evidence penuh yang otomatis tersimpan (absen bila tidak bisa disimpan)" },
