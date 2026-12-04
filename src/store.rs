@@ -6588,6 +6588,65 @@ mod intel_tests {
         assert!(rows[0].score > rows[1].score, "weighted order holds");
     }
 
+    /// A database without the FTS table still answers, through the escaped
+    /// LIKE scan — and there `%`, `_` and `\` match only themselves.
+    #[test]
+    fn search_falls_back_to_like_when_the_index_is_missing() {
+        let store = store("noindex");
+        save(
+            &store,
+            "alpha",
+            "https://acme.example/limits",
+            "Limits page",
+            "the rateXlimit ceiling, 50% headroom",
+        );
+        save(
+            &store,
+            "alpha",
+            "https://acme.example/real",
+            "Real page",
+            "the rate_limit ceiling, 50% headroom",
+        );
+        save(
+            &store,
+            "alpha",
+            "https://acme.example/path",
+            "Path page",
+            "a windows path c:\\temp\\out and 500 units",
+        );
+        // No index at all: MATCH cannot run, so the LIKE scan answers.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE evidence_fts")
+            .unwrap();
+
+        let search = |q: &str| -> (Vec<String>, &'static str) {
+            let (rows, _, engine) = store
+                .evidence_search_ranked("alpha", &intel_scope(EVIDENCE_SCOPE_ALL), q, 5)
+                .unwrap();
+            (rows.into_iter().map(|r| r.url).collect(), engine)
+        };
+
+        let (underscore, engine) = search("rate_limit");
+        assert_eq!(engine, "like", "the fallback scan answers");
+        assert_eq!(
+            underscore,
+            vec!["https://acme.example/real"],
+            "an escaped `_` matches only itself"
+        );
+
+        let (percent, _) = search("50%");
+        assert_eq!(percent.len(), 2, "`%` matches itself, not every page");
+
+        let (backslash, _) = search("c:\\temp");
+        assert_eq!(backslash, vec!["https://acme.example/path"]);
+
+        let (ordinary, _) = search("ceiling");
+        assert_eq!(ordinary.len(), 2, "an ordinary term still matches");
+    }
+
     /// Entity merge: one transaction re-tags evidence, repoints aliases
     /// and records the alias, and the rollup then resolves both names.
     #[test]
