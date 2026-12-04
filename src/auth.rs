@@ -196,17 +196,18 @@ impl UpstreamLimits {
         }
     }
 
-    /// Check-and-increment the search provider global caps (5/sec + 800/hour per
-    /// endpoint) BEFORE any upstream call. Returns Some(retry_after_s)
+    /// Check-and-increment the search provider global caps (5/sec + 800/hour
+    /// per endpoint) BEFORE any upstream call. Returns Some(retry_after_s)
     /// when the limit is hit; the caller returns 429 without calling
     /// the search provider.
     pub fn check_search_global(&self, endpoint: SearchEndpoint) -> Option<u64> {
         self.charge_search_global(endpoint, 1)
     }
 
-    /// Same check for a call that spends `n` provider calls in one request (a
-    /// batch fetch is one upstream call carrying n URLs, so it is charged
-    /// n times and refused outright when the whole charge does not fit).
+    /// Same check for a call that carries `n` URLs. A batch fetch is one
+    /// provider request but n pages, so it spends one slot of the per-second
+    /// request budget and `n` of the hourly page budget; the whole charge is
+    /// refused (and nothing is spent) when either window cannot pay for it.
     pub fn charge_search_global(&self, endpoint: SearchEndpoint, n: u64) -> Option<u64> {
         if n == 0 {
             return None;
@@ -223,7 +224,7 @@ impl UpstreamLimits {
         c.sec.retain(|(w, _), _| *w == sec_window);
         c.hour.retain(|(w, _), _| *w == hour_window);
         let sec_count = u64::from(*c.sec.entry((sec_window, endpoint)).or_insert(0));
-        if sec_count.saturating_add(n) > u64::from(SEARCH_GLOBAL_PER_SEC) {
+        if sec_count.saturating_add(1) > u64::from(SEARCH_GLOBAL_PER_SEC) {
             return Some(sec_retry);
         }
         let hour_count = u64::from(*c.hour.entry((hour_window, endpoint)).or_insert(0));
@@ -231,7 +232,7 @@ impl UpstreamLimits {
             return Some(hour_retry);
         }
         let n32 = u32::try_from(n).unwrap_or(u32::MAX);
-        *c.sec.entry((sec_window, endpoint)).or_insert(0) += n32;
+        *c.sec.entry((sec_window, endpoint)).or_insert(0) += 1;
         *c.hour.entry((hour_window, endpoint)).or_insert(0) += n32;
         None
     }
@@ -607,27 +608,26 @@ mod tests {
         assert!(limits.check_search_global(SearchEndpoint::Fetch).is_none());
     }
 
-    /// A batch spends the global fetch cap once per URL, and a charge that
-    /// does not fit the window is refused without spending any of it.
+    /// A batch spends the hourly page budget once per URL (one request in
+    /// the per-second window), and a charge that does not fit is refused
+    /// without spending any of it.
     #[test]
-    fn batch_charge_counts_every_url_and_refuses_atomically() {
+    fn batch_charge_counts_every_url_against_the_hourly_budget() {
         let limits = UpstreamLimits::new();
-        let cap = u64::from(SEARCH_GLOBAL_PER_SEC);
+        let hourly = u64::from(SEARCH_GLOBAL_PER_HOUR);
+        // One call carrying the whole hourly budget is allowed...
         assert!(limits
-            .charge_search_global(SearchEndpoint::Fetch, cap)
+            .charge_search_global(SearchEndpoint::Fetch, hourly)
             .is_none());
-        // The window is now full: one more URL does not fit.
+        // ...and leaves nothing for the next call.
         assert!(limits
             .charge_search_global(SearchEndpoint::Fetch, 1)
             .is_some());
-        // A refused charge spends nothing; the window stays exactly full.
+        // A refused charge spent nothing, so the same request still fails
+        // for the same reason and a zero-URL batch stays free.
         assert!(limits
-            .charge_search_global(SearchEndpoint::Fetch, cap)
+            .charge_search_global(SearchEndpoint::Fetch, hourly)
             .is_some());
-        assert!(limits
-            .charge_search_global(SearchEndpoint::Fetch, 1)
-            .is_some());
-        // A zero-URL batch is free and never trips the cap.
         assert!(limits
             .charge_search_global(SearchEndpoint::Fetch, 0)
             .is_none());

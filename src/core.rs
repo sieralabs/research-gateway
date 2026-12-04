@@ -1456,48 +1456,24 @@ pub async fn fetch_batch(
     let mut batch_failure: Option<CoreError> = None;
     let mut provider_label = "search-public";
     if !misses.is_empty() {
-        // The single provider call carries every URL, so it is charged once
-        // per uncached URL: a batch spends the same global budget as a
-        // call-per-URL loop. URLs the window can no longer pay for come
-        // back with their own rate_limited error and the rest still run.
-        let mut pending: Vec<(usize, String)> = Vec::new();
-        let mut throttled: Vec<(usize, String, u64)> = Vec::new();
-        if deps
+        // The single provider request carries every URL, so it is charged
+        // once per uncached URL against the hourly page budget (and once
+        // against the per-second request budget). A charge that does not fit
+        // is refused whole: the batch then skips the provider call and every
+        // pending URL is answered with a rate_limited error below.
+        let mut call_provider = true;
+        if let Some(retry_s) = deps
             .limits
             .charge_search_global(SearchEndpoint::Fetch, misses.len() as u64)
-            .is_none()
         {
-            pending = misses;
-        } else {
-            let mut retry: Option<u64> = None;
-            for (index, url) in misses {
-                match retry {
-                    Some(r) => throttled.push((index, url, r)),
-                    None => match deps.limits.charge_search_global(SearchEndpoint::Fetch, 1) {
-                        None => pending.push((index, url)),
-                        Some(r) => {
-                            retry = Some(r);
-                            throttled.push((index, url, r));
-                        }
-                    },
-                }
-            }
+            batch_failure = Some(CoreError::rate_limited(
+                "search provider global rate limit exceeded, try again shortly",
+                Some(retry_s),
+            ));
+            call_provider = false;
         }
-        for (index, url, retry_s) in throttled {
-            results[index] = Some(BatchFetchItem {
-                url,
-                page: None,
-                error: Some(BatchFetchError {
-                    code: "rate_limited".into(),
-                    message: format!(
-                        "search provider global rate limit exceeded, retry in {}s",
-                        retry_s
-                    ),
-                }),
-            });
-        }
-        if !pending.is_empty() {
-            let urls: Vec<String> = pending.iter().map(|(_, u)| u.clone()).collect();
+        if call_provider {
+            let urls: Vec<String> = misses.iter().map(|(_, u)| u.clone()).collect();
             let opts = ProviderFetchOptions {
                 max_chars: MAX_MARKDOWN_CHARS as u32,
                 max_age_hours: if live { Some(0) } else { None },
@@ -1533,7 +1509,6 @@ pub async fn fetch_batch(
                 }
             }
         }
-        misses = pending;
     }
 
     // Reserve every exact URL match before pairing anything else. Without
