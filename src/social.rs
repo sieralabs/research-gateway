@@ -503,6 +503,7 @@ async fn fallback_search(
         limit: Some(fallback_limit(limit)),
         site: Some("x.com".to_string()),
         published_after: filters.since.clone(),
+        ..Default::default()
     };
     let outcome = crate::core::search(deps, &req).await.map_err(|e| {
         tracing::warn!(event = "xtwitter_fallback_failed", detail = ?e, "x");
@@ -742,9 +743,14 @@ mod tests {
     fn validates_query_limit_and_dates() {
         assert!(matches!(validate(&req("  ")), Err(AisaError::BadInput(_))));
         assert_eq!(
-            fallback_limit(X_MAX_LIMIT),
+            fallback_limit(crate::core::SEARCH_MAX_LIMIT + 1),
             crate::core::SEARCH_MAX_LIMIT,
             "the degraded search fallback caps the request instead of 502ing"
+        );
+        assert_eq!(
+            fallback_limit(X_MAX_LIMIT),
+            X_MAX_LIMIT,
+            "the X max passes through under the search cap"
         );
         assert_eq!(fallback_limit(3), 3, "a small limit is passed through");
         assert!(matches!(
