@@ -565,8 +565,6 @@ fn profile_error(code: &str, message: impl Into<String>) -> FieldError {
     }
 }
 
-/// Compare two URLs the way a redirect-tolerant matcher should: case and
-/// a trailing slash are not meaningful differences for this lookup.
 /// Normalize a URL for matching: scheme and host are case-insensitive, the
 /// path is not, so only those two are lowercased and a trailing slash is
 /// dropped. Two pages that differ only in path case therefore never
