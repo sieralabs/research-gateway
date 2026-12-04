@@ -248,16 +248,20 @@ fn engagement(item: &Value, keys: &[&str]) -> Option<u64> {
 }
 
 /// Items array inside any documented envelope.
-pub(crate) fn items_of(body: &Value) -> Vec<Value> {
+/// Items of a recognised envelope, or `None` when the body does not look like
+/// any envelope we know. `None` is a route failure, not "no posts found": the
+/// caller must degrade instead of answering with a silent empty success.
+pub(crate) fn envelope_items(body: &Value) -> Option<Vec<Value>> {
     for key in ["results", "tweets", "posts", "data", "items"] {
         if let Some(arr) = body.get(key).and_then(|v| v.as_array()) {
-            return arr.clone();
+            return Some(arr.clone());
         }
     }
-    if let Some(arr) = body.as_array() {
-        return arr.clone();
-    }
-    Vec::new()
+    body.as_array().cloned()
+}
+
+pub(crate) fn items_of(body: &Value) -> Vec<Value> {
+    envelope_items(body).unwrap_or_default()
 }
 
 /// Map one upstream item onto XPost. Unknown/malformed items are skipped
@@ -649,6 +653,21 @@ pub async fn x_search(
     }
 
     let body = call.body.unwrap_or(Value::Null);
+    if envelope_items(&body).is_none() {
+        // A 200 with an envelope we do not recognise is a route failure;
+        // answering "0 posts" would silently claim the topic has no posts.
+        tracing::warn!(event = "x_envelope_unrecognised", "x");
+        return fallback_search(
+            deps,
+            &query,
+            limit,
+            &filters,
+            "x route returned an unrecognised response envelope; answered from provider search",
+            used_today,
+            client.daily_cap(),
+        )
+        .await;
+    }
     if let Some(micros) = call.cost_micros {
         if let Err(e) = deps.store.aisa_add_cost(deps.agent, &day, micros as i64) {
             tracing::warn!(event = "aisa_cost_record_failed", error = %e, "x");
@@ -694,6 +713,16 @@ mod tests {
             query: query.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn unrecognised_envelope_is_not_an_empty_success() {
+        assert!(envelope_items(&json!({ "results": [] })).is_some());
+        assert!(envelope_items(&json!([])).is_some());
+        assert!(
+            envelope_items(&json!({ "err": "nope" })).is_none(),
+            "an unknown envelope must degrade instead of answering with 0 posts"
+        );
     }
 
     #[test]
