@@ -582,15 +582,19 @@ fn profile_error(code: &str, message: impl Into<String>) -> FieldError {
 }
 
 /// Normalize a URL for matching: scheme and host are case-insensitive, the
-/// path is not, so only those two are lowercased and a trailing slash is
-/// dropped. Two pages that differ only in path case therefore never
+/// path and query are not, so only those two are lowercased and a trailing
+/// slash is dropped. Two pages that differ only in path case therefore never
 /// collapse into one key.
 fn normalize_url(url: &str) -> String {
     let t = url.trim();
     let Some((scheme, rest)) = t.split_once("://") else {
         return t.trim_end_matches('/').to_string();
     };
-    let (authority, path) = match rest.find('/') {
+    let split_at = [rest.find('/'), rest.find('?')]
+        .into_iter()
+        .flatten()
+        .min();
+    let (authority, path) = match split_at {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };

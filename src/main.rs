@@ -5065,9 +5065,10 @@ mod tests {
                                 unsupported.push("search.include_domains");
                             }
                         }
-                        // A topic watch cannot work without the domain filter
+                        // A domain-filtered watch goes out as a search
+                        // monitor and cannot work without the domain filter
                         // the live provider requires, so the mock refuses it.
-                        if body["type"] == serde_json::json!("topic")
+                        if body["type"] == serde_json::json!("search")
                             && !body["search"]["include_domains"].is_array()
                         {
                             unsupported.push("search.include_domains (required for topic watches)");

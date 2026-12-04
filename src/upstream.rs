@@ -841,14 +841,17 @@ async fn monitor_json<T: serde::de::DeserializeOwned>(
         } else {
             provider_code
         };
+        // The provider's own sentence survives whenever it actually said
+        // something; the fixed quota line is only the no-message fallback.
+        let message = if provider_message != "provider rejected the request" {
+            provider_message
+        } else {
+            "provider credits are exhausted for this organization".to_string()
+        };
         return MonitorCall::Rejected {
             status,
             code,
-            message: if generic {
-                "provider credits are exhausted for this organization".to_string()
-            } else {
-                provider_message
-            },
+            message,
         };
     }
     if !(200..300).contains(&status) {

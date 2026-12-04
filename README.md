@@ -266,7 +266,8 @@ characters, which is the provider's documented limit.
 Every field value carries the `evidence_id` of the capture it came from.
 A field the extractor could not fill on a capture that was saved still
 comes back as `{"value": null, "empty": true}` **with** that capture's
-`evidence_id`: the capture is the proof the field is absent. A URL that
+`evidence_id`: it cites the saved capture the extractor worked from
+when it reported the field empty. A URL that
 fails to fetch has no capture at all, so it is one row with
 `status: "failed"`, an error code, every field empty and
 `"evidence_id": null`; the other URLs in the call still return.
