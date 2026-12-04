@@ -863,8 +863,10 @@ impl Store {
 
     /// Give one reserved lookup back (the upstream call failed). Never
     /// drops below zero; the day must match (a reservation from a
-    /// previous day is not refunded into today's counter).
-    pub fn aisa_refund_lookup(&self, agent: &str, day: &str) -> Result<(), String> {
+    /// previous day is not refunded into today's counter). Returns the
+    /// post-refund count for this agent/day, so a caller reporting usage in
+    /// the same answer does not quote the pre-refund value.
+    pub fn aisa_refund_lookup(&self, agent: &str, day: &str) -> Result<i64, String> {
         let conn = self
             .conn
             .lock()
@@ -876,7 +878,14 @@ impl Store {
             params![agent, day],
         )
         .map_err(|e| format!("aisa usage refund failed: {}", e))?;
-        Ok(())
+        conn.query_row(
+            "SELECT lookups FROM aisa_usage WHERE agent = ?1 AND day = ?2",
+            params![agent, day],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|e| format!("aisa usage read failed: {}", e))
+        .map(|v| v.unwrap_or(0))
     }
 
     /// Add a settled cost (micro-USD) to `agent`'s ledger for `day`.
@@ -4034,6 +4043,40 @@ pub struct EntityCounts {
 const INTEL_COLUMNS: &str = "SELECT e.id, e.workspace, e.url, e.title, e.snippet, e.fetched_at, \
      e.published_at, e.source, e.visibility, e.entity FROM evidence e";
 
+/// SQL expression yielding the lowercased host of a URL column: the
+/// authority up to the first '/', '?' or '#', userinfo stripped, port
+/// stripped. Comparing this with the requested host keeps
+/// "https://acme.example:8080/x" and "https://acme.example?q=1" in while
+/// keeping "https://acme.example:pw@evil.example/x" out.
+fn url_host_sql(col: &str) -> String {
+    let auth = format!("substr({c}, instr({c}, '://') + 3)", c = col);
+    let no_scheme = format!(
+        "CASE WHEN instr({c}, '://') = 0 THEN '' ELSE {a} END",
+        c = col,
+        a = auth
+    );
+    let end = format!(
+        "min(coalesce(nullif(instr({a}, '/'), 0), 2147483647), \
+             coalesce(nullif(instr({a}, '?'), 0), 2147483647), \
+             coalesce(nullif(instr({a}, '#'), 0), 2147483647))",
+        a = no_scheme
+    );
+    let authority = format!(
+        "CASE WHEN {e} = 2147483647 THEN {a} ELSE substr({a}, 1, {e} - 1) END",
+        e = end,
+        a = no_scheme
+    );
+    let hostport = format!(
+        "CASE WHEN instr({a}, '@') > 0 THEN substr({a}, instr({a}, '@') + 1) ELSE {a} END",
+        a = authority
+    );
+    let host = format!(
+        "CASE WHEN instr({h}, ':') > 0 THEN substr({h}, 1, instr({h}, ':') - 1) ELSE {h} END",
+        h = hostport
+    );
+    format!("lower({})", host)
+}
+
 fn intel_scope_sql(scope: &str) -> &'static str {
     match scope {
         EVIDENCE_SCOPE_OWN => " AND e.workspace = ?",
@@ -4119,28 +4162,11 @@ fn intel_filters(
         vals.push(Value::Text(source.to_string()));
     }
     if let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) {
-        // Exact host, no subdomain wildcard: every shape one host can take
-        // in a stored URL — bare, '/path', '?query', '#fragment', ':port'.
-        // Missing the query/fragment shapes hid the root page of a site
-        // whose evidence URL carried one.
-        let shapes = ["", "/%", "?%", "#%", ":%"];
-        let mut clauses: Vec<String> = Vec::with_capacity(shapes.len() * 2);
-        for scheme in ["http://", "https://"] {
-            for shape in shapes {
-                // '%' is a LIKE wildcard here on purpose; the host itself
-                // is bound as a parameter, never spliced into the SQL.
-                clauses.push(format!(
-                    "lower(e.url) LIKE '{}' || lower(?) || '{}'",
-                    scheme, shape
-                ));
-            }
-        }
-        sql.push_str(" AND (");
-        sql.push_str(&clauses.join(" OR "));
-        sql.push(')');
-        for _ in 0..clauses.len() {
-            vals.push(Value::Text(host.to_string()));
-        }
+        // Compare the parsed authority host, not a pattern: a LIKE shape
+        // such as ':%' also accepts userinfo ("host:pw@evil.example"), which
+        // belongs to a different host. No subdomain wildcard either.
+        sql.push_str(&format!(" AND {} = lower(?)", url_host_sql("e.url")));
+        vals.push(Value::Text(host.to_string()));
     }
     if let Some(url) = url.map(str::trim).filter(|u| !u.is_empty()) {
         // URL filter is a case-insensitive substring, which covers both
@@ -4166,16 +4192,46 @@ fn intel_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// True when the FTS index actually holds rows. A database created before
-/// the index existed has the virtual table but no rows: `MATCH` then answers
-/// "nothing" for every query, so an empty result must fall through to LIKE
-/// instead of answering a false empty page.
-fn fts_index_populated(conn: &Connection) -> bool {
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM evidence_fts)", [], |r| {
-        r.get::<_, i64>(0)
+/// Number of documents actually present in the FTS index. `evidence_fts` is
+/// an external-content table (`content='evidence'`), so a plain SELECT reads
+/// the content table and answers "populated" even when the index was never
+/// filled. The shadow table `evidence_fts_docsize` holds one row per INDEXED
+/// document, which is the count that decides whether MATCH can find anything.
+fn fts_indexed_docs(conn: &Connection) -> Option<i64> {
+    conn.query_row("SELECT count(*) FROM evidence_fts_docsize", [], |r| {
+        r.get(0)
     })
-    .map(|v| v != 0)
-    .unwrap_or(true)
+    .ok()
+}
+
+fn fts_index_populated(conn: &Connection) -> bool {
+    match fts_indexed_docs(conn) {
+        Some(n) if n > 0 => true,
+        Some(_) => false,
+        // No shadow table (unusual build): assume the index is fine rather
+        // than rebuilding on every search.
+        None => true,
+    }
+}
+
+/// Fill the index for rows written before it existed (or before an insert
+/// failed): without this, every search of a legacy database misses.
+fn rebuild_fts_if_empty(conn: &Connection) -> Result<(), String> {
+    if fts_index_populated(conn) {
+        return Ok(());
+    }
+    let content: i64 = conn
+        .query_row("SELECT count(*) FROM evidence", [], |r| r.get(0))
+        .map_err(|e| format!("fts content count failed: {}", e))?;
+    if content == 0 {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO evidence_fts(evidence_fts) VALUES('rebuild')",
+        [],
+    )
+    .map_err(|e| format!("fts rebuild failed: {}", e))?;
+    Ok(())
 }
 
 /// Escape HTML metacharacters so stored page text can never inject markup
@@ -4522,6 +4578,9 @@ impl Store {
             .conn
             .lock()
             .map_err(|_| "store lock poisoned".to_string())?;
+        // A database whose evidence rows predate the FTS index answers every
+        // MATCH with nothing; build the index once so the ranked path works.
+        rebuild_fts_if_empty(&conn)?;
         let (base_sql, base_vals) = filter.where_sql(agent);
         if terms.is_empty() {
             let (rows, total) = intel_page(&conn, "", &base_sql, base_vals, limit)?;
@@ -5647,6 +5706,37 @@ mod tests {
 mod intel_tests {
     use super::*;
 
+    /// A database written before the FTS index existed (or whose index was
+    /// never filled) must rebuild once, not answer every query with an
+    /// empty page: the ranked engine reports `fts` and finds the rows.
+    #[test]
+    fn search_rebuilds_an_unpopulated_fts_index() {
+        let store = store("ftslegacy");
+        save(
+            &store,
+            "alpha",
+            "https://acme.example/x",
+            "Policy page",
+            "pricing policy written before the index",
+        );
+        // Simulate the legacy database: empty the index behind the store's
+        // back, keeping the content row.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO evidence_fts(evidence_fts) VALUES('delete-all')",
+                [],
+            )
+            .unwrap();
+        }
+        let (rows, total, engine) = store
+            .evidence_search_ranked("alpha", &intel_scope(EVIDENCE_SCOPE_ALL), "pricing", 5)
+            .unwrap();
+        assert_eq!(engine, "fts", "the rebuilt index serves the ranked path");
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].url, "https://acme.example/x");
+    }
+
     fn store(tag: &str) -> Store {
         let path =
             std::env::temp_dir().join(format!("rgw-intel-test-{}-{}.db", std::process::id(), tag));
@@ -6240,6 +6330,50 @@ mod intel_tests {
         assert_eq!(
             literal,
             vec!["https://acme.example/sale-100%off".to_string()]
+        );
+    }
+
+    /// Host filter compares the parsed authority: a URL that hides another
+    /// host in the userinfo ("acme.example:pw@evil.example") is not a match
+    /// for acme.example, while a port suffix is.
+    #[test]
+    fn host_filter_rejects_userinfo_and_accepts_ports() {
+        let store = store("hostauth");
+        for (i, url) in [
+            "https://acme.example/x",
+            "https://acme.example:8080/x",
+            "https://acme.example:pw@evil.example/x",
+            "https://evil.example/x",
+        ]
+        .iter()
+        .enumerate()
+        {
+            // Distinct titles: the content hash (first argument) dedupes
+            // identical saves into one row.
+            save(
+                &store,
+                "alpha",
+                url,
+                &format!("Policy {}", i),
+                "pricing policy body",
+            );
+        }
+        let filter = IntelFilter {
+            host: Some("acme.example"),
+            ..intel_scope(EVIDENCE_SCOPE_ALL)
+        };
+        let (rows, _, _) = store
+            .evidence_search_ranked("alpha", &filter, "policy", 20)
+            .unwrap();
+        let mut urls: Vec<String> = rows.into_iter().map(|r| r.url).collect();
+        urls.sort();
+        assert_eq!(
+            urls,
+            vec![
+                "https://acme.example/x".to_string(),
+                "https://acme.example:8080/x".to_string(),
+            ],
+            "userinfo smuggling and a foreign host stay out"
         );
     }
 

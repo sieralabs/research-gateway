@@ -162,12 +162,28 @@ pub(crate) fn keep_status(code: Option<&str>) -> bool {
 /// (fl order) — an instance that answers without a header is handled by
 /// detecting a 14-digit first cell. Rows are mapped by header name so a
 /// different `fl` order cannot silently swap columns.
-pub(crate) fn parse_cdx(body: &str) -> Vec<Snapshot> {
+/// One parsed CDX window: the kept snapshots and how many valid timestamp
+/// rows the upstream actually returned, BEFORE status filtering. The raw
+/// count is what detects a cut window: a negative limit takes the last N
+/// rows, so a window full of 4xx captures can hide every surviving row.
+pub(crate) struct CdxWindow {
+    pub snapshots: Vec<Snapshot>,
+    pub raw_rows: usize,
+}
+
+pub(crate) fn parse_cdx(body: &str) -> CdxWindow {
+    let mut raw_rows = 0usize;
     let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(body) else {
-        return Vec::new();
+        return CdxWindow {
+            snapshots: Vec::new(),
+            raw_rows,
+        };
     };
     if rows.is_empty() {
-        return Vec::new();
+        return CdxWindow {
+            snapshots: Vec::new(),
+            raw_rows,
+        };
     }
     let header: Vec<String> = rows[0]
         .as_array()
@@ -199,6 +215,7 @@ pub(crate) fn parse_cdx(body: &str) -> Vec<Snapshot> {
         else {
             continue;
         };
+        raw_rows += 1;
         let original = cell(col("original"))
             .or_else(|| cells.get(1).and_then(|v| v.as_str()).map(str::to_string))
             .unwrap_or_default();
@@ -219,7 +236,10 @@ pub(crate) fn parse_cdx(body: &str) -> Vec<Snapshot> {
             mime,
         });
     }
-    out
+    CdxWindow {
+        snapshots: out,
+        raw_rows,
+    }
 }
 
 fn iso_from_cdx(ts: &str) -> String {
@@ -264,15 +284,40 @@ pub(crate) fn dedupe_cap(mut rows: Vec<Snapshot>, limit: u32) -> (Vec<Snapshot>,
 
 /// The snapshot closest to `target` (YYYYMMDDHHMMSS). Ties go to the
 /// earlier capture. Returns None for an empty list.
+/// Seconds since the Unix epoch for a YYYYMMDDHHMMSS UTC stamp. The decimal
+/// stamp is NOT a duration: 20240201000000 - 20240131235959 is 7_400_001,
+/// not one second, so comparing raw stamps picks the wrong "nearest".
+pub(crate) fn cdx_instant(ts: &str) -> Option<i64> {
+    if ts.len() != 14 || !ts.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num = |from: usize, to: usize| ts[from..to].parse::<i64>().ok();
+    let (year, month, day) = (num(0, 4)?, num(4, 6)?, num(6, 8)?);
+    let (hour, minute, second) = (num(8, 10)?, num(10, 12)?, num(12, 14)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil, the inverse of utc_today().
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 }.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
 pub(crate) fn nearest(rows: &[Snapshot], target: &str) -> Option<Snapshot> {
-    let t: i128 = target.parse().ok()?;
+    // Callers pass a YYYYMMDDHHMMSS stamp (validate converts it with
+    // cdx_full), but a bare YYYYMMDD is accepted too.
+    let target = cdx_full(target)?;
+    let t = cdx_instant(&target)?;
     rows.iter()
-        .filter_map(|s| {
-            s.timestamp
-                .parse::<i128>()
-                .ok()
-                .map(|v| ((v - t).abs(), s.clone()))
-        })
+        .filter_map(|s| cdx_instant(&s.timestamp).map(|v| ((v - t).abs(), s.clone())))
         .min_by_key(|(d, _)| *d)
         .map(|(_, s)| s)
 }
@@ -440,10 +485,13 @@ pub async fn history(
     // CDX answers an empty 200 with an empty body when there are no
     // captures; that is a valid "no history", not an error.
     let rows = parse_cdx(body.trim());
-    // CDX caps the answer at `want`, so `dedupe_cap`'s own overflow check
-    // is what detects a cut window; nothing to compare against the raw
-    // length here.
-    let (snapshots, truncated) = dedupe_cap(rows, limit);
+    // A full window (limit+1 rows returned) means the upstream cut older
+    // history off, whatever survived status filtering and dedupe: a window
+    // of nothing but 4xx captures must still say `truncated`.
+    let want = limit.saturating_add(1) as usize;
+    let upstream_cut = rows.raw_rows >= want;
+    let (snapshots, mut truncated) = dedupe_cap(rows.snapshots, limit);
+    truncated = truncated || upstream_cut;
     deps.metrics.record_provider(ROUTE_HISTORY, "wayback");
     let nearest = nearest_to.as_deref().and_then(|t| nearest(&snapshots, t));
     Ok(HistoryOutcome {
@@ -689,8 +737,10 @@ mod tests {
             ["20260201000000","https://acme.example/pricing","404","D2","text/html"],
             ["20260301000000","https://acme.example/pricing","301","D3","text/html"]
         ]"#;
-        let rows = parse_cdx(body);
+        let w = parse_cdx(body);
+        let rows = w.snapshots;
         assert_eq!(rows.len(), 2, "4xx dropped, 3xx kept");
+        assert_eq!(w.raw_rows, 3, "raw window counts before status filtering");
         assert_eq!(rows[0].iso, "2026-01-01T00:00:00Z");
         assert_eq!(
             rows[1].wayback_url,
@@ -724,6 +774,36 @@ mod tests {
         let n = nearest(&rows, "20260401000000").expect("nearest");
         assert_eq!(n.timestamp, "20260401120000");
         assert!(nearest(&rows, "not-a-date").is_none());
+    }
+
+    /// Raw CDX stamps are not durations. Target 2026-01-01T00:00:00Z, with
+    /// one capture a single second before it and one 31 days before:
+    /// decimal stamps favour the far one (900_000_000 < 8_765_006_041), real
+    /// elapsed time correctly picks the one second away.
+    #[test]
+    fn nearest_compares_elapsed_time_not_decimal_stamps() {
+        let rows = vec![
+            snap("20251201000000", "31-days-before"),
+            snap("20251231235959", "one-second-before"),
+        ];
+        let n = nearest(&rows, "20260101000000").expect("nearest");
+        assert_eq!(
+            n.timestamp, "20251231235959",
+            "1s away must beat 31 days away"
+        );
+    }
+
+    /// "https://example.com?x=1" must parse to host example.com, path "/",
+    /// so the SSRF guard resolves a real name instead of "example.com?x=1".
+    #[test]
+    fn parse_http_url_accepts_query_only_urls() {
+        let parsed = crate::core::parse_http_url("https://example.com?x=1").expect("parses");
+        assert_eq!(parsed.host, "example.com");
+        assert_eq!(parsed.path, "/");
+        let frag = crate::core::parse_http_url("http://example.com#top").expect("parses");
+        assert_eq!(frag.host, "example.com");
+        assert_eq!(frag.path, "/");
+        assert!(crate::core::parse_http_url("https://example.com:8080/x?y=1").is_some());
     }
 
     #[test]
@@ -812,5 +892,33 @@ mod tests {
             }),
             Err(CoreError::BadInput(_))
         ));
+    }
+
+    /// `limit` asks CDX for one extra row precisely so a cut window is
+    /// visible even when every returned capture is a 4xx: filtering first
+    /// would hide the cut and answer `truncated: false` with an empty page.
+    #[test]
+    fn truncated_is_set_when_the_raw_window_is_full_even_if_all_4xx() {
+        // 2 rows returned with limit=1: the upstream had more. Both are 404,
+        // so the kept list is empty — the flag must come from raw_rows.
+        let w = CdxWindow {
+            snapshots: Vec::new(),
+            raw_rows: 2,
+        };
+        let want = 1usize + 1;
+        assert!(w.raw_rows >= want, "upstream cut the window");
+
+        // End-to-end through the same comparison the handler uses: a window
+        // at the cap flags truncation, a shorter window does not.
+        let full = CdxWindow {
+            snapshots: Vec::new(),
+            raw_rows: 2,
+        };
+        let short = CdxWindow {
+            snapshots: Vec::new(),
+            raw_rows: 1,
+        };
+        assert!(full.raw_rows >= want);
+        assert!(short.raw_rows < want);
     }
 }

@@ -461,8 +461,11 @@ pub(crate) fn parse_http_url(raw: &str) -> Option<ParsedUrl> {
     if scheme != "http" && scheme != "https" {
         return None;
     }
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], rest[i..].to_string()),
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(i) if rest.as_bytes()[i] == b'/' => (&rest[..i], rest[i..].to_string()),
+        // A query or fragment with no path is still the site root; keeping
+        // "example.com?x=1" as the host would make the DNS lookup fail.
+        Some(i) => (&rest[..i], "/".to_string()),
         None => (rest, "/".to_string()),
     };
     // Strip userinfo if present (host is what matters for SSRF).

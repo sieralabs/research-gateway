@@ -666,17 +666,22 @@ pub async fn x_search(
         // answering "0 posts" would silently claim the topic has no posts.
         tracing::warn!(event = "x_envelope_unrecognised", "x");
         // No usable result came back, so the daily lookup is refunded; the
-        // monetary cost above stays because the upstream did the work.
-        if let Err(e) = deps.store.aisa_refund_lookup(deps.agent, &day) {
-            tracing::warn!(event = "aisa_usage_refund_failed", error = %e, "x");
-        }
+        // monetary cost above stays because the upstream did the work. The
+        // answer quotes the post-refund count, not the pre-refund one.
+        let lookups_today = match deps.store.aisa_refund_lookup(deps.agent, &day) {
+            Ok(after) => after,
+            Err(e) => {
+                tracing::warn!(event = "aisa_usage_refund_failed", error = %e, "x");
+                used_today
+            }
+        };
         return fallback_search(
             deps,
             &query,
             limit,
             &filters,
             "x route returned an unrecognised response envelope; answered from provider search",
-            used_today,
+            lookups_today,
             client.daily_cap(),
         )
         .await;
