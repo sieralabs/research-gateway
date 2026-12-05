@@ -1051,7 +1051,9 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
             if !deps.search.has_key() {
                 return Err(public_failure(public));
             }
-            if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Search) {
+            if let Some(retry) =
+                charge_search_budget_with_short_wait(deps.limits, SearchEndpoint::Search, 1).await
+            {
                 return Err(CoreError::rate_limited(
                     "search provider global rate limit exceeded, try again shortly",
                     Some(retry),
@@ -1854,7 +1856,9 @@ async fn fetch_uncached(
             }
         };
     if page.is_none() && !terminal_target_failure && deps.search.has_key() {
-        if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
+        if let Some(retry) =
+            charge_search_budget_with_short_wait(deps.limits, SearchEndpoint::Fetch, 1).await
+        {
             return Err(CoreError::rate_limited(
                 "search provider global rate limit exceeded, try again shortly",
                 Some(retry),
@@ -2274,9 +2278,12 @@ pub async fn fetch_batch(
             if (!matches!(&outcome, UpstreamOutcome::Ok(_)) || empty_or_error)
                 && deps.search.has_key()
             {
-                if let Some(retry_s) = deps
-                    .limits
-                    .charge_search_global(SearchEndpoint::Fetch, urls.len() as u64)
+                if let Some(retry_s) = charge_search_budget_with_short_wait(
+                    deps.limits,
+                    SearchEndpoint::Fetch,
+                    urls.len() as u64,
+                )
+                .await
                 {
                     batch_failure = Some(CoreError::rate_limited(
                         "search provider global rate limit exceeded, try again shortly",
@@ -2406,6 +2413,29 @@ struct BatchDefaults {
     raw: bool,
     offset: u64,
     max_chars: Option<u32>,
+}
+
+/// Charge provider budget for a fallback leg that is already committed to
+/// running (for example after the public endpoint failed). A short
+/// per-second wait is worth paying inside the same logical operation;
+/// retrying the whole operation would repeat the public call and can
+/// starve the keyed fallback forever behind its own retries. Long hourly
+/// waits still fail immediately.
+async fn charge_search_budget_with_short_wait(
+    limits: &UpstreamLimits,
+    endpoint: SearchEndpoint,
+    pages: u64,
+) -> Option<u64> {
+    for _ in 0..3 {
+        match limits.charge_search_global(endpoint, pages) {
+            None => return None,
+            Some(retry) if retry <= 2 => {
+                tokio::time::sleep(std::time::Duration::from_secs(retry.max(1))).await;
+            }
+            Some(retry) => return Some(retry),
+        }
+    }
+    limits.charge_search_global(endpoint, pages)
 }
 
 /// A mixed batch should not consume the whole per-second provider budget
