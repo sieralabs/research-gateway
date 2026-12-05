@@ -573,6 +573,12 @@ impl Store {
                  workspace  TEXT NOT NULL,
                  created_at INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS watch_pause_pending (
+                 monitor_id TEXT PRIMARY KEY,
+                 workspace  TEXT NOT NULL,
+                 watch_id   TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS watch_pending_creates (
                  idempotency_key TEXT PRIMARY KEY,
                  workspace       TEXT NOT NULL,
@@ -600,10 +606,10 @@ impl Store {
         // Move duplicate rows created by early versions onto legacy keys.
         // Keeping them visible preserves each monitor's distinct history and
         // never hides provider capacity; owners can retire them explicitly.
-        let duplicate_rows: Vec<(String, String, String)> = {
+        let duplicate_rows: Vec<(String, String, String, String)> = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, workspace, logical_key FROM watches
+                    "SELECT id, workspace, logical_key, monitor_id FROM watches
                      WHERE logical_key <> ''
                      ORDER BY workspace, logical_key, created_at, id",
                 )
@@ -614,6 +620,7 @@ impl Store {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
                     ))
                 })
                 .map_err(|e| format!("watch duplicate scan failed: {}", e))?;
@@ -621,8 +628,11 @@ impl Store {
                 .map_err(|e| format!("watch duplicate scan failed: {}", e))?
         };
         let mut kept = std::collections::HashMap::new();
-        for (watch_id, workspace, logical_key) in duplicate_rows {
-            if kept.insert((workspace, logical_key.clone()), ()).is_none() {
+        for (watch_id, workspace, logical_key, monitor_id) in duplicate_rows {
+            if kept
+                .insert((workspace.clone(), logical_key.clone()), ())
+                .is_none()
+            {
                 continue;
             }
             conn.execute(
@@ -630,6 +640,11 @@ impl Store {
                 params![watch_id, format!("{}-legacy-{}", logical_key, watch_id)],
             )
             .map_err(|e| format!("watch duplicate legacy migration failed: {}", e))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO watch_pause_pending (monitor_id, workspace, watch_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![monitor_id, workspace, watch_id, now_secs() as i64],
+            )
+            .map_err(|e| format!("watch duplicate pause migration failed: {}", e))?;
         }
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_watches_logical ON watches(workspace, logical_key) WHERE logical_key <> ''",
@@ -5151,6 +5166,13 @@ pub enum WatchCreateReservation {
 }
 
 #[derive(Debug, Clone)]
+pub struct WatchPausePending {
+    pub monitor_id: String,
+    pub workspace: String,
+    pub watch_id: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct WatchPendingCreate {
     pub idempotency_key: String,
     pub logical_key: String,
@@ -5486,6 +5508,51 @@ impl Store {
             params![monitor_id],
         )
         .map_err(|e| format!("watch orphan delete failed: {}", e))?;
+        Ok(())
+    }
+
+    pub fn watch_pause_pending_list(&self) -> Vec<WatchPausePending> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT monitor_id, workspace, watch_id FROM watch_pause_pending ORDER BY created_at",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(WatchPausePending {
+                monitor_id: r.get(0)?,
+                workspace: r.get(1)?,
+                watch_id: r.get(2)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    #[cfg(test)]
+    pub fn watch_pause_pending_put(
+        &self,
+        workspace: &str,
+        watch_id: &str,
+        monitor_id: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT OR REPLACE INTO watch_pause_pending (monitor_id, workspace, watch_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![monitor_id, workspace, watch_id, now_secs() as i64],
+        )
+        .map_err(|e| format!("watch pause pending insert failed: {}", e))?;
+        Ok(())
+    }
+
+    pub fn watch_pause_pending_drop(&self, monitor_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM watch_pause_pending WHERE monitor_id = ?1",
+            params![monitor_id],
+        )
+        .map_err(|e| format!("watch pause pending delete failed: {}", e))?;
         Ok(())
     }
 
@@ -6669,6 +6736,10 @@ mod tests {
         assert_eq!(old.logical_key, "dup-key");
         assert_eq!(dup.logical_key, "dup-key-legacy-watch-dup");
         assert!(store.watch_orphan_list("tester").is_empty());
+        let pauses = store.watch_pause_pending_list();
+        assert_eq!(pauses.len(), 1);
+        assert_eq!(pauses[0].monitor_id, "mon-dup");
+        assert_eq!(pauses[0].watch_id, "watch-dup");
         assert!(store.watch_delete("tester", "watch-old").unwrap());
         let dup = store.watch_get("tester", "watch-dup").unwrap();
         assert_eq!(dup.logical_key, "dup-key");

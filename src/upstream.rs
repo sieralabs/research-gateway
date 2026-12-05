@@ -765,6 +765,22 @@ impl SearchProviderClient {
         monitor_json(req).await
     }
 
+    /// Pause a monitor without deleting its accumulated provider history.
+    /// Keenable documents PATCH /v1/monitors/{id} with {"status":"paused"}.
+    pub async fn monitor_pause(&self, id: &str) -> MonitorCall<MonitorWire> {
+        if !self.has_key() {
+            return MonitorCall::Unavailable {
+                message: WATCH_NEEDS_KEY.to_string(),
+            };
+        }
+        let req = self
+            .http_keyed
+            .patch(self.monitor_url(&format!("/{}", encode_seg(id))))
+            .headers(self.keyed_headers())
+            .json(&serde_json::json!({"status": "paused"}));
+        monitor_json(req).await
+    }
+
     pub async fn monitor_delete(&self, id: &str) -> MonitorCall<()> {
         if !self.has_key() {
             return MonitorCall::Unavailable {

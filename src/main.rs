@@ -155,6 +155,18 @@ async fn main() {
         enforce_public_targets: true,
     });
 
+    let maintenance_state = app_state.clone();
+    tokio::spawn(async move {
+        loop {
+            compare::sweep_legacy_watch_pauses(
+                maintenance_state.search.as_ref(),
+                maintenance_state.store.as_ref(),
+            )
+            .await;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+
     let app = build_app(auth_state, app_state);
 
     let listener = match tokio::net::TcpListener::bind(&cfg.bind).await {
@@ -4968,7 +4980,7 @@ mod tests {
     /// The mock plus its captured `/v1/monitors` create bodies.
     async fn spawn_mock_compare_provider_capturing_creates(
     ) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
-        let (base, _, creates) = spawn_mock_compare_provider_counting_deletes().await;
+        let (base, _, creates, _) = spawn_mock_compare_provider_counting_deletes().await;
         (base, creates)
     }
 
@@ -4978,11 +4990,14 @@ mod tests {
         String,
         Arc<std::sync::atomic::AtomicU64>,
         Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        Arc<std::sync::atomic::AtomicU64>,
     ) {
         use std::sync::atomic::{AtomicU64, Ordering};
         let counter = Arc::new(AtomicU64::new(0));
         let deletes = Arc::new(AtomicU64::new(0));
         let delete_counter = deletes.clone();
+        let pauses = Arc::new(AtomicU64::new(0));
+        let pause_counter = pauses.clone();
         // Create bodies, so a test can prove the domain filter really was
         // serialized rather than dropped on the way to the provider.
         let creates: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
@@ -4991,6 +5006,7 @@ mod tests {
         let monitors: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let monitor_rows = monitors.clone();
+        let monitor_rows_for_patch = monitors.clone();
         let idempotent_ids: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let create_keys = idempotent_ids.clone();
@@ -5297,7 +5313,32 @@ Both redirect destinations serve these words.",
                         deletes.fetch_add(1, Ordering::SeqCst);
                         axum::http::StatusCode::NO_CONTENT
                     }
-                }),
+                })
+                .patch(
+                    move |axum::extract::Path(id): axum::extract::Path<String>,
+                          axum::Json(body): axum::Json<serde_json::Value>| {
+                        let pauses = pause_counter.clone();
+                        let monitors = monitor_rows_for_patch.clone();
+                        async move {
+                            if body["status"] != serde_json::json!("paused") {
+                                return (
+                                    axum::http::StatusCode::BAD_REQUEST,
+                                    axum::Json(serde_json::json!({"message":"unsupported status"})),
+                                );
+                            }
+                            pauses.fetch_add(1, Ordering::SeqCst);
+                            let mut rows = monitors.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(row) = rows.iter_mut().find(|m| m["id"] == serde_json::json!(id)) {
+                                row["status"] = serde_json::json!("paused");
+                                return (axum::http::StatusCode::OK, axum::Json(row.clone()));
+                            }
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(serde_json::json!({"id": id, "status": "paused"})),
+                            )
+                        }
+                    },
+                ),
             )
             .route(
                 "/v1/monitors/{id}/versions",
@@ -5313,7 +5354,7 @@ Both redirect destinations serve these words.",
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        (format!("http://{}", addr), deletes, creates)
+        (format!("http://{}", addr), deletes, creates, pauses)
     }
 
     async fn spawn_test_app_with_provider(
@@ -5723,7 +5764,8 @@ Both redirect destinations serve these words.",
 
     #[tokio::test]
     async fn watch_create_cleans_up_the_monitor_when_the_store_refuses() {
-        let (provider, deletes, _creates) = spawn_mock_compare_provider_counting_deletes().await;
+        let (provider, deletes, _creates, _pauses) =
+            spawn_mock_compare_provider_counting_deletes().await;
         let (base, key, state) = spawn_test_app_with_provider(provider).await;
         for i in 0..store::WATCH_CAP_PER_WORKSPACE {
             state
@@ -6027,6 +6069,43 @@ Both redirect destinations serve these words.",
         assert_eq!(sent.len(), 4);
         let recreated_key = sent[3]["_received_idempotency_key"].as_str().unwrap();
         assert_ne!(recreated_key, first_key);
+    }
+
+    /// Migration-paused legacy monitors are paused upstream, not deleted:
+    /// their provider-side history remains available while duplicate polling stops.
+    #[tokio::test]
+    async fn legacy_pause_sweeper_pauses_without_deleting() {
+        let (provider, deletes, _creates, pauses) =
+            spawn_mock_compare_provider_counting_deletes().await;
+        let store = store::Store::open(":memory:").unwrap();
+        let row = store
+            .watch_put(
+                "tester",
+                "page",
+                "https://rival.example/pricing",
+                "dup-key-legacy-watch-dup",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon_legacy",
+                "active",
+            )
+            .unwrap();
+        store
+            .watch_pause_pending_put("tester", &row.id, "mon_legacy")
+            .unwrap();
+        let client = upstream::SearchProviderClient::new(
+            provider,
+            String::new(),
+            "test-provider-key".to_string(),
+        );
+        compare::sweep_legacy_watch_pauses(&client, &store).await;
+        assert_eq!(pauses.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(deletes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(store.watch_pause_pending_list().is_empty());
+        assert_eq!(store.watch_get("tester", &row.id).unwrap().status, "paused");
     }
 
     #[tokio::test]

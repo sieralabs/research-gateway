@@ -40,8 +40,8 @@ use crate::core::{guard_public_target, CoreError, Deps};
 use crate::store::{ProfileRow, Store, WatchCreateReservation, WatchPendingCreate, WatchRow};
 use crate::upstream::{
     MonitorCall, MonitorCreateBody, MonitorPageTarget, MonitorSchedule, MonitorSearchTarget,
-    MonitorWire, ProviderAnswerError, ProviderFetchItem, UpstreamOutcome, MAX_MARKDOWN_CHARS,
-    WATCH_NEEDS_KEY,
+    MonitorWire, ProviderAnswerError, ProviderFetchItem, SearchProviderClient, UpstreamOutcome,
+    MAX_MARKDOWN_CHARS, WATCH_NEEDS_KEY,
 };
 
 /// Routes as they appear in metrics (one label per endpoint).
@@ -1614,6 +1614,48 @@ async fn sweep_orphan_monitors(deps: &Deps<'_>) {
                     tracing::warn!(
                         event = "watch_orphan_cleanup_still_failing",
                         error = ?err,
+                        "watch"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Pause legacy duplicate monitors without deleting their provider-side
+/// history. Migration leaves the local watch rows visible and queues their
+/// monitor IDs here; the runtime retries failures instead of forgetting them.
+pub async fn sweep_legacy_watch_pauses(search: &SearchProviderClient, store: &Store) {
+    for pending in store.watch_pause_pending_list() {
+        match search.monitor_pause(&pending.monitor_id).await {
+            MonitorCall::Ok(_) => {
+                if let Err(e) =
+                    store.watch_status_set(&pending.workspace, &pending.watch_id, "paused")
+                {
+                    tracing::warn!(event = "legacy_watch_pause_status_failed", error = %e, "watch");
+                    continue;
+                }
+                if let Err(e) = store.watch_pause_pending_drop(&pending.monitor_id) {
+                    tracing::warn!(event = "legacy_watch_pause_drop_failed", error = %e, "watch");
+                }
+            }
+            MonitorCall::Rejected { status: 404, .. } => {
+                if let Err(e) =
+                    store.watch_status_set(&pending.workspace, &pending.watch_id, "disabled")
+                {
+                    tracing::warn!(event = "legacy_watch_missing_status_failed", error = %e, "watch");
+                }
+                if let Err(e) = store.watch_pause_pending_drop(&pending.monitor_id) {
+                    tracing::warn!(event = "legacy_watch_pause_drop_failed", error = %e, "watch");
+                }
+            }
+            MonitorCall::RateLimited { .. } => break,
+            other => {
+                if let Err(err) = monitor_result(other, "legacy watch pause") {
+                    tracing::warn!(
+                        event = "legacy_watch_pause_failed",
+                        error = ?err,
+                        monitor_id = %pending.monitor_id,
                         "watch"
                     );
                 }
