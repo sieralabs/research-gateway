@@ -1583,6 +1583,7 @@ pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, 
                 hit.truncated,
                 None,
                 Some(hit.fetched_at),
+                Some(0),
             );
             return Ok(FetchOutcome {
                 provider: "cache".into(),
@@ -1654,6 +1655,7 @@ pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, 
             outcome.truncated,
             outcome.published_at.as_deref(),
             None,
+            Some(outcome.offset),
         );
         outcome.served_at = now_secs();
     }
@@ -2073,6 +2075,7 @@ pub async fn fetch_batch(
                     hit.truncated,
                     None,
                     Some(hit.fetched_at),
+                    Some(0),
                 );
                 results.push(Some(BatchFetchItem {
                     url: hit.url.clone(),
@@ -2259,6 +2262,7 @@ pub async fn fetch_batch(
             outcome.truncated,
             outcome.published_at.as_deref(),
             None,
+            Some(outcome.offset),
         );
         outcome.served_at = now_secs();
         results[index] = Some(BatchFetchItem {
@@ -2457,10 +2461,25 @@ fn save_fetch_evidence(
     truncated: Option<bool>,
     published_at: Option<&str>,
     origin_fetched_at: Option<i64>,
+    partial_offset: Option<u64>,
 ) -> Option<String> {
     if markdown.trim().is_empty() {
         return None;
     }
+    let partial_offset = partial_offset.filter(|offset| *offset > 0);
+    let snippet = partial_offset.map(|offset| {
+        format!(
+            "Partial capture starting at character offset {} of the source page",
+            offset
+        )
+    });
+    // A nonzero-offset suffix is never complete evidence for the page,
+    // even when it is the final window of that page.
+    let evidence_truncated = if partial_offset.is_some() {
+        Some(true)
+    } else {
+        truncated
+    };
     let result = match origin_fetched_at {
         None => deps.store.evidence_put(
             deps.agent,
@@ -2468,11 +2487,11 @@ fn save_fetch_evidence(
             url,
             final_url,
             title,
-            None,
+            snippet.as_deref(),
             published_at,
             source,
             markdown,
-            truncated,
+            evidence_truncated,
         ),
         Some(origin) => deps.store.evidence_put_preserving_fetch_time(
             deps.agent,
@@ -2480,11 +2499,11 @@ fn save_fetch_evidence(
             url,
             final_url,
             title,
-            None,
+            snippet.as_deref(),
             published_at,
             source,
             markdown,
-            truncated,
+            evidence_truncated,
             origin,
         ),
     };
@@ -5169,6 +5188,7 @@ mod tests {
             Some(false),
             None,
             None,
+            Some(0),
         );
         FetchOutcome {
             provider: "test".into(),
