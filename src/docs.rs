@@ -1016,7 +1016,15 @@ fn response_schemas_research() -> serde_json::Value {
                             "kind": { "type": "string", "enum": ["search", "fetch", "invalid"] },
                             "url": { "type": "string" },
                             "query": { "type": "string" },
-                            "search": { "$ref": "#/components/schemas/SearchResponse" },
+                            "search": {
+                                "type": "object",
+                                "required": ["provider", "results"],
+                                "properties": {
+                                    "provider": { "type": "string" },
+                                    "results": { "type": "array", "items": { "$ref": "#/components/schemas/SearchResultItem" } }
+                                },
+                                "description": "search result for a query item; unlike the standalone endpoint it carries no request_id of its own"
+                            },
                             "page": { "$ref": "#/components/schemas/FetchPage" },
                             "error": { "type": "object", "properties": { "code": { "type": "string" }, "message": { "type": "string" } } }
                         }
