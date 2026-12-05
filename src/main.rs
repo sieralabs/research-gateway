@@ -5340,12 +5340,12 @@ Both redirect destinations serve these words.",
                             return axum::http::StatusCode::NOT_FOUND;
                         };
                         deletes.fetch_add(1, Ordering::SeqCst);
-                        if rows[position]["name"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .contains("delete-error")
-                        {
+                        let name = rows[position]["name"].as_str().unwrap_or_default();
+                        if name.contains("delete-error") {
                             return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+                        }
+                        if name.contains("delete-rate") {
+                            return axum::http::StatusCode::TOO_MANY_REQUESTS;
                         }
                         rows.remove(position);
                         axum::http::StatusCode::NO_CONTENT
@@ -5730,7 +5730,7 @@ Both redirect destinations serve these words.",
             .bearer_auth(&key)
             .json(&serde_json::json!({
                 "kind": "page",
-                "url": "https://example.com/"
+                "url": "https://93.184.216.34/"
             }))
             .send()
             .await
@@ -5785,6 +5785,46 @@ Both redirect destinations serve these words.",
             listed["watches"][0]["status"],
             serde_json::json!("deleting")
         );
+    }
+
+    /// A provider 429 refuses the DELETE without accepting it: the local
+    /// watch returns to its prior active state instead of sticking deleting.
+    #[tokio::test]
+    async fn rate_limited_provider_delete_restores_active_watch() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://delete-rate.example/pricing",
+                "name": "delete-rate watch"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let created: serde_json::Value = resp.json().await.unwrap();
+        let id = created["watch"]["watch_id"].as_str().unwrap();
+
+        let resp = client
+            .delete(format!("{}/v1/research/watch/{}", base, id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+        let resp = client
+            .get(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let listed: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(listed["watches"][0]["status"], serde_json::json!("active"));
     }
 
     /// A pending create whose target snapshot is corrupt must not be
@@ -5924,6 +5964,92 @@ Both redirect destinations serve these words.",
             2,
             "only the original provider create and the unrelated create may be sent"
         );
+    }
+
+    /// A negative metadata lookup does not prove that an earlier create will
+    /// never finish. Recovery must retain the operation key so the late monitor
+    /// can still be found and cleaned when its target violates target policy.
+    #[tokio::test]
+    async fn late_policy_violating_monitor_is_cleaned_after_negative_recovery_lookup() {
+        let (provider, _creates) = spawn_mock_compare_provider_capturing_creates().await;
+        let (base, key, state) =
+            spawn_test_app_with_provider_enforcement(provider.clone(), true).await;
+        let pending_key = "rgw-test-late-policy-monitor";
+        let target = "https://127.0.0.1/";
+        let pending_body = serde_json::json!({
+            "type": "page",
+            "name": "late policy monitor",
+            "page": {"url": target, "sensitivity": "meaningful"},
+            "schedule": {"type": "interval", "value": "6h"},
+            "metadata": {"research_gateway_create": pending_key}
+        });
+        let pending_spec = serde_json::json!({
+            "kind": "page",
+            "target": target,
+            "interval": "6h",
+            "name": "late policy monitor",
+            "watch_for": null,
+            "sensitivity": "meaningful",
+            "min_importance": 3
+        });
+        state
+            .store
+            .watch_pending_get_or_put(
+                "tester",
+                "logical-late-policy-monitor",
+                pending_key,
+                &pending_body.to_string(),
+                &pending_spec.to_string(),
+            )
+            .expect("pending create row");
+
+        let client = reqwest::Client::new();
+        for path in ["/first", "/second"] {
+            let resp = client
+                .post(format!("{}/v1/research/watch", base))
+                .bearer_auth(&key)
+                .json(&serde_json::json!({
+                    "kind": "page",
+                    "url": format!("https://93.184.216.34{}", path)
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            if path == "/first" {
+                assert!(state
+                    .store
+                    .watch_pending_list("tester")
+                    .iter()
+                    .any(|p| p.idempotency_key == pending_key));
+
+                // The original provider POST completes only after the first
+                // recovery pass already saw an empty metadata lookup.
+                let resp = reqwest::Client::new()
+                    .post(format!("{}/v1/monitors", provider))
+                    .header("Idempotency-Key", pending_key)
+                    .json(&pending_body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+            }
+        }
+
+        assert!(state.store.watch_pending_list("tester").is_empty());
+        let monitors: serde_json::Value = client
+            .get(format!("{}/v1/monitors", provider))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!monitors["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["metadata"]["research_gateway_create"] == serde_json::json!(pending_key)));
     }
 
     /// A watch the local store refuses (cap reached) must not leave the

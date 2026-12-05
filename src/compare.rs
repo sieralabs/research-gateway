@@ -743,7 +743,10 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
     let started = Instant::now();
 
     if !fetch_urls.is_empty() {
-        if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
+        if let Some(retry) = deps
+            .limits
+            .charge_search_global(SearchEndpoint::Fetch, fetch_urls.len() as u64)
+        {
             return Err(CoreError::rate_limited(
                 "search provider global rate limit exceeded, try again shortly",
                 Some(retry),
@@ -759,7 +762,10 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
         let keyed = loop {
             if first_keyed_attempt {
                 first_keyed_attempt = false;
-            } else if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
+            } else if let Some(retry) = deps
+                .limits
+                .charge_search_global(SearchEndpoint::Fetch, fetch_urls.len() as u64)
+            {
                 for (pos, url) in fetch_positions.iter().copied().zip(fetch_urls.iter()) {
                     preflight_rejections.insert(
                         pos,
@@ -804,7 +810,10 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
                 if let Some(items) = page_level_rejection_items(&other, &fetch_urls) {
                     (items, "fetch-keyed")
                 } else {
-                    if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
+                    if let Some(retry) = deps
+                        .limits
+                        .charge_search_global(SearchEndpoint::Fetch, fetch_urls.len() as u64)
+                    {
                         return Err(CoreError::rate_limited(
                             "search provider global rate limit exceeded, try again shortly",
                             Some(retry),
@@ -1946,9 +1955,12 @@ async fn resolve_pending_watch_create(
                         return Ok(None);
                     }
                     Err(_) => {
-                        // No monitor exists upstream, so a confirmed violation
-                        // can retire its uncertainty record.
-                        drop_pending_create(deps, &pending.idempotency_key);
+                        // The negative metadata lookup is not final while the
+                        // original create can still be in flight upstream.
+                        // Keep the operation key so a later recovery pass can
+                        // adopt or clean up a monitor that appears after this
+                        // lookup. This branch returns before any replay, so
+                        // the policy-violating body is not submitted again.
                         return Ok(None);
                     }
                 }
@@ -2136,8 +2148,15 @@ pub async fn watch_delete(deps: &Deps<'_>, id: &str) -> Result<(), CoreError> {
     match deps.search.monitor_delete(&row.monitor_id).await {
         MonitorCall::Ok(()) | MonitorCall::Rejected { status: 404, .. } => {}
         other => {
-            let definite_refusal =
-                matches!(&other, MonitorCall::Rejected { status, .. } if *status < 500);
+            // A definitive sub-500 refusal proves the monitor still exists.
+            // RateLimited is mapped separately from Rejected but is also a
+            // refusal: unlike a transport failure or 5xx, the provider did
+            // not accept this DELETE. Never resurrect an earlier `deleting`
+            // row, though, because the 429 says nothing about that earlier
+            // ambiguous attempt.
+            let definite_refusal = prior_status != "deleting"
+                && (matches!(&other, MonitorCall::Rejected { status, .. } if *status < 500)
+                    || matches!(&other, MonitorCall::RateLimited { .. }));
             let result = monitor_result(other, "watch delete");
             // A transport/timeout or 5xx outcome can mean the provider
             // deleted the monitor but the response was lost. Keep `deleting`
