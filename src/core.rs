@@ -2675,8 +2675,9 @@ fn save_fetch_evidence(
     } else {
         truncated
     };
-    let result = match origin_fetched_at {
-        None => deps.store.evidence_put(
+    let preserve_snippet = partial_offset.is_some();
+    let result = match (origin_fetched_at, preserve_snippet) {
+        (None, false) => deps.store.evidence_put(
             deps.agent,
             markdown,
             url,
@@ -2688,7 +2689,32 @@ fn save_fetch_evidence(
             markdown,
             evidence_truncated,
         ),
-        Some(origin) => deps.store.evidence_put_preserving_fetch_time(
+        (None, true) => deps.store.evidence_put_preserving_snippet(
+            deps.agent,
+            markdown,
+            url,
+            final_url,
+            title,
+            snippet.as_deref(),
+            published_at,
+            source,
+            markdown,
+            evidence_truncated,
+        ),
+        (Some(origin), false) => deps.store.evidence_put_preserving_fetch_time(
+            deps.agent,
+            markdown,
+            url,
+            final_url,
+            title,
+            snippet.as_deref(),
+            published_at,
+            source,
+            markdown,
+            evidence_truncated,
+            origin,
+        ),
+        (Some(origin), true) => deps.store.evidence_put_preserving_fetch_time_and_snippet(
             deps.agent,
             markdown,
             url,
@@ -5434,6 +5460,52 @@ mod tests {
             Err(CoreError::NotFound(_)) => {}
             other => panic!("expected NotFound on second delete, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn partial_evidence_refresh_preserves_a_corrected_snippet() {
+        let h = TestHarness::new("prov");
+        let deps = h.deps();
+        let id = save_fetch_evidence(
+            &deps,
+            "https://example.com/page",
+            None,
+            None,
+            "search",
+            "suffix text",
+            Some(false),
+            None,
+            None,
+            Some(50_000),
+        )
+        .expect("partial evidence");
+        evidence_patch(
+            &deps,
+            &id,
+            &EvidencePatchRequest {
+                title: None,
+                snippet: Some("corrected snippet".into()),
+                program: None,
+            },
+        )
+        .expect("patch snippet");
+        let same_id = save_fetch_evidence(
+            &deps,
+            "https://example.com/page",
+            None,
+            None,
+            "search",
+            "suffix text",
+            Some(false),
+            None,
+            None,
+            Some(50_000),
+        )
+        .expect("partial evidence refresh");
+        assert_eq!(same_id, id);
+        let row = h.store.evidence_get(&id).expect("evidence row");
+        assert_eq!(row.snippet.as_deref(), Some("corrected snippet"));
+        assert_eq!(row.truncated, Some(true));
     }
 
     /// A synthetic fetch result: the markdown is saved as evidence (as
