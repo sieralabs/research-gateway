@@ -80,6 +80,10 @@ pub struct SearchRequest {
     /// "freshness" (newest published_at first, undated results last).
     #[serde(default)]
     pub sort: Option<String>,
+    /// Zero-based result offset. The provider exposes one ranked window of
+    /// at most 50 results, so offset + limit must stay inside that window.
+    #[serde(default)]
+    pub offset: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -101,6 +105,14 @@ pub struct SearchResult {
 pub struct SearchOutcome {
     pub provider: String,
     pub results: Vec<SearchResult>,
+    /// Result offset applied to this response.
+    pub offset: u64,
+    /// Result window requested for this response.
+    pub limit: u32,
+    /// Offset for the next result page when another result is known to be
+    /// inside the provider's 50-result window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -160,6 +172,12 @@ pub struct BatchFetchRequest {
     pub max_age_s: Option<u64>,
     #[serde(default)]
     pub links: Option<u32>,
+    /// Shared zero-based character offset for every URL in the batch.
+    #[serde(default)]
+    pub offset: u64,
+    /// Shared character window for every URL in the batch.
+    #[serde(default)]
+    pub max_chars: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -946,6 +964,17 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
             )))
         }
     };
+    let end = req.offset.saturating_add(u64::from(limit));
+    if end > u64::from(SEARCH_MAX_LIMIT) {
+        return Err(CoreError::BadInput(format!(
+            "offset + limit must be at most {}",
+            SEARCH_MAX_LIMIT
+        )));
+    }
+    // Ask for one extra result when the provider window has room for it;
+    // that extra row is how the gateway knows a next page exists without
+    // inventing a cursor the provider does not support.
+    let capture_limit = end.saturating_add(1).min(u64::from(SEARCH_MAX_LIMIT)) as u32;
     if let Some(site) = &req.site {
         if !valid_site_or_path(site) {
             return Err(CoreError::BadInput(
@@ -1020,7 +1049,7 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
         }),
         mode: req.mode.as_deref().map(|s| s.trim().to_string()),
         snippet_max_length: req.snippet_max_length,
-        max_results: limit,
+        max_results: capture_limit,
     };
 
     // Global search provider cap BEFORE any upstream call.
@@ -1034,7 +1063,8 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
     match deps.search.search_public(&body).await {
         UpstreamOutcome::Ok(items) => {
             deps.metrics.record_provider(ROUTE_SEARCH, "search-public");
-            let results = shape_search_items_for_request(items, req, freshness_sort);
+            let (results, next_offset) =
+                shape_search_page_for_request(items, req, freshness_sort, limit);
             // Each search result is saved as LIGHT evidence (url, title,
             // snippet, published_at; no full fetch of the page — Fable's
             // auto-fetch ban).
@@ -1042,6 +1072,9 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
             Ok(SearchOutcome {
                 provider: "search-public".into(),
                 results,
+                offset: req.offset,
+                limit,
+                next_offset,
             })
         }
         public => {
@@ -1062,12 +1095,16 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
             match deps.search.search_keyed(&body).await {
                 UpstreamOutcome::Ok(items) => {
                     deps.metrics.record_provider(ROUTE_SEARCH, "search-keyed");
-                    let results = shape_search_items_for_request(items, req, freshness_sort);
+                    let (results, next_offset) =
+                        shape_search_page_for_request(items, req, freshness_sort, limit);
                     // Light evidence for keyed results too (no auto-fetch).
                     save_search_evidence(deps, &results);
                     Ok(SearchOutcome {
                         provider: "search-keyed".into(),
                         results,
+                        offset: req.offset,
+                        limit,
+                        next_offset,
                     })
                 }
                 keyed => {
@@ -1092,12 +1129,25 @@ fn map_search_items(items: Vec<crate::upstream::ProviderSearchItem>) -> Vec<Sear
         .collect()
 }
 
-fn shape_search_items_for_request(
+fn shape_search_page_for_request(
     items: Vec<crate::upstream::ProviderSearchItem>,
     req: &SearchRequest,
     freshness_sort: bool,
-) -> Vec<SearchResult> {
-    shape_search_results(items, req.site.as_deref(), freshness_sort)
+    limit: u32,
+) -> (Vec<SearchResult>, Option<u64>) {
+    let shaped = shape_search_results(items, req.site.as_deref(), freshness_sort);
+    let end = req.offset.saturating_add(u64::from(limit));
+    // The upstream call asks for one row beyond the page whenever the
+    // provider's 50-result window permits it. A row beyond `end` is positive
+    // proof of a next page; without it no cursor is emitted.
+    let next_offset = ((shaped.len() as u64) > end).then_some(end);
+    let offset = usize::try_from(req.offset).unwrap_or(usize::MAX);
+    let results = shaped
+        .into_iter()
+        .skip(offset)
+        .take(limit as usize)
+        .collect();
+    (results, next_offset)
 }
 
 fn shape_search_results(
@@ -1176,15 +1226,15 @@ struct FetchWindow {
     capture_chars: u32,
 }
 
-fn validate_fetch_window(req: &FetchRequest) -> Result<FetchWindow, CoreError> {
-    let max_chars = req.max_chars.unwrap_or(MAX_MARKDOWN_CHARS as u32);
+fn validate_window_values(offset: u64, max_chars: Option<u32>) -> Result<FetchWindow, CoreError> {
+    let max_chars = max_chars.unwrap_or(MAX_MARKDOWN_CHARS as u32);
     if max_chars == 0 || max_chars as usize > MAX_FETCH_CHARS {
         return Err(CoreError::BadInput(format!(
             "max_chars must be between 1 and {}",
             MAX_FETCH_CHARS
         )));
     }
-    let end = req.offset.saturating_add(max_chars as u64);
+    let end = offset.saturating_add(max_chars as u64);
     if end > MAX_FETCH_CHARS as u64 {
         return Err(CoreError::BadInput(format!(
             "offset + max_chars must be at most {}",
@@ -1192,10 +1242,14 @@ fn validate_fetch_window(req: &FetchRequest) -> Result<FetchWindow, CoreError> {
         )));
     }
     Ok(FetchWindow {
-        offset: req.offset,
+        offset,
         max_chars,
         capture_chars: end as u32,
     })
+}
+
+fn validate_fetch_window(req: &FetchRequest) -> Result<FetchWindow, CoreError> {
+    validate_window_values(req.offset, req.max_chars)
 }
 
 /// Slice a character window without splitting Unicode scalar values.
@@ -2160,6 +2214,9 @@ pub async fn fetch_batch(
     };
     let live = req.max_age_s == Some(0);
     let effective_max_age = req.max_age_s.unwrap_or(CACHE_TTL_SECS);
+    let batch_window = validate_window_values(req.offset, req.max_chars)?;
+    let use_cache =
+        batch_window.offset == 0 && batch_window.max_chars as usize == MAX_MARKDOWN_CHARS;
 
     // Per URL: parse, cache, SSRF check. Only misses reach the provider.
     // The cache is read before the SSRF check, exactly as the single-URL
@@ -2179,7 +2236,7 @@ pub async fn fetch_batch(
             }));
             continue;
         };
-        if effective_max_age > 0 {
+        if use_cache && effective_max_age > 0 {
             let hash = Store::url_hash(&parsed.url);
             if let Some(hit) = deps.store.cache_get(&hash, effective_max_age) {
                 deps.metrics.record_cache(ROUTE_FETCH, true);
@@ -2267,7 +2324,7 @@ pub async fn fetch_batch(
         if call_provider {
             let urls: Vec<String> = misses.iter().map(|(_, u)| u.clone()).collect();
             let opts = ProviderFetchOptions {
-                max_chars: MAX_MARKDOWN_CHARS as u32,
+                max_chars: batch_window.capture_chars,
                 max_age_hours: if live { Some(0) } else { None },
                 links,
             };
@@ -2333,11 +2390,6 @@ pub async fn fetch_batch(
         }
     }
 
-    let batch_window = FetchWindow {
-        offset: 0,
-        max_chars: MAX_MARKDOWN_CHARS as u32,
-        capture_chars: MAX_MARKDOWN_CHARS as u32,
-    };
     for ((index, url), item) in misses.into_iter().zip(assigned) {
         let Some(item) = item else {
             let err = batch_failure
@@ -2379,7 +2431,9 @@ pub async fn fetch_batch(
         let hash = Store::url_hash(&url);
         let mut outcome = page_as_outcome(page, url.clone(), batch_window);
         deps.metrics.record_provider(ROUTE_FETCH, &outcome.provider);
-        cache_page(deps, &hash, &outcome);
+        if use_cache {
+            cache_page(deps, &hash, &outcome);
+        }
         outcome.evidence_id = save_fetch_evidence(
             deps,
             &outcome.url,
@@ -2503,6 +2557,7 @@ async fn run_batch_item(
             mode: item.mode,
             snippet_max_length: item.snippet_max_length,
             sort: item.sort,
+            offset: item.offset.unwrap_or(0),
         };
         let mut retries = 0u8;
         let result = loop {

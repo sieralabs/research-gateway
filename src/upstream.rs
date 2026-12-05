@@ -191,7 +191,9 @@ async fn error_body_json(resp: reqwest::Response) -> Option<serde_json::Value> {
         }
         serde_json::from_slice::<serde_json::Value>(&bytes[..bytes.len().min(16 * 1024)]).ok()
     };
-    tokio::time::timeout(Duration::from_millis(750), read)
+    // Provider error bodies are small JSON documents; waiting longer only
+    // stretches the terminal-4xx path without improving the error surface.
+    tokio::time::timeout(Duration::from_millis(250), read)
         .await
         .ok()
         .flatten()
@@ -338,7 +340,7 @@ pub struct ProviderSearchItem {
     pub url: String,
     #[serde(default)]
     pub snippet: String,
-    #[serde(default)]
+    #[serde(default, alias = "publishedAt", alias = "published_date")]
     pub published_at: Option<String>,
     /// When the provider's copy of the page was acquired. This is what
     /// `indexed_after` / `indexed_before` filter on, and it is the only

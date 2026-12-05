@@ -85,7 +85,7 @@ pub fn openapi_json() -> serde_json::Value {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SearchRequest" } } }
                     },
-                    "responses": std_responses("SearchResponse")
+                    "responses": std_responses_with_pagination_link("SearchResponse")
                 }
             },
             "/v1/research/fetch": {
@@ -96,7 +96,7 @@ pub fn openapi_json() -> serde_json::Value {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FetchRequest" } } }
                     },
-                    "responses": std_responses("FetchResponse")
+                    "responses": std_responses_with_pagination_link("FetchResponse")
                 }
             },
             "/v1/research/fetch/batch": {
@@ -107,7 +107,7 @@ pub fn openapi_json() -> serde_json::Value {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FetchBatchRequest" } } }
                     },
-                    "responses": std_responses("FetchBatchResponse")
+                    "responses": std_responses_with_pagination_link("FetchBatchResponse")
                 }
             },
             "/v1/research/batch": {
@@ -118,7 +118,7 @@ pub fn openapi_json() -> serde_json::Value {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BatchRequest" } } }
                     },
-                    "responses": std_responses("BatchResponse")
+                    "responses": std_responses_with_pagination_link("BatchResponse")
                 }
             },
             "/v1/research/metrics": {
@@ -592,7 +592,8 @@ fn request_schemas() -> serde_json::Value {
                 "exclude_domains": { "type": "array", "items": { "type": "string" }, "maxItems": 20, "description": "bare domains to drop from the results" },
                 "mode": { "type": "string", "description": "provider retrieval mode, passed through" },
                 "snippet_max_length": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "snippet length in characters" },
-                "sort": { "type": "string", "enum": ["relevance", "freshness"], "default": "relevance", "description": "freshness sorts newest published_at first, undated results last" }
+                "sort": { "type": "string", "enum": ["relevance", "freshness"], "default": "relevance", "description": "freshness sorts newest published_at first, undated results last" },
+                "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "zero-based result offset; offset + limit must be at most 50 because the provider exposes one ranked 50-result window" }
             }
         },
         "AisaSearchRequest": {
@@ -627,7 +628,9 @@ fn request_schemas() -> serde_json::Value {
             "properties": {
                 "urls": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 20, "description": "up to 10 URLs without a provider key, 20 with one; one dead URL never fails the batch" },
                 "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "same semantics as /v1/research/fetch" },
-                "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 50 }
+                "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 50 },
+                "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "shared zero-based character offset for every URL" },
+                "max_chars": { "type": "integer", "minimum": 1, "maximum": 500000, "default": 50000, "description": "shared character window for every URL" }
             }
         },
         "BatchRequest": {
@@ -648,7 +651,7 @@ fn request_schemas() -> serde_json::Value {
                             "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400 },
                             "links": { "type": "integer", "minimum": 0, "maximum": 1000 },
                             "raw": { "type": "boolean" },
-                            "offset": { "type": "integer", "minimum": 0 },
+                            "offset": { "type": "integer", "minimum": 0, "description": "result offset for query items; character offset for URL items" },
                             "max_chars": { "type": "integer", "minimum": 1, "maximum": 500000 }
                         }
                     }
@@ -903,10 +906,13 @@ fn response_schemas_research() -> serde_json::Value {
         },
         "SearchResponse": {
             "type": "object",
-            "required": ["provider", "results", "request_id"],
+            "required": ["provider", "results", "offset", "limit", "request_id"],
             "properties": {
                 "provider": { "type": "string" },
                 "results": { "type": "array", "items": { "$ref": "#/components/schemas/SearchResultItem" } },
+                "offset": { "type": "integer", "description": "result offset applied to this response" },
+                "limit": { "type": "integer", "description": "result window requested for this response" },
+                "next_offset": { "type": "integer", "description": "offset for the next result page when another result is known inside the provider window" },
                 "request_id": { "type": "string", "format": "uuid" }
             }
         },
@@ -1018,10 +1024,13 @@ fn response_schemas_research() -> serde_json::Value {
                             "query": { "type": "string" },
                             "search": {
                                 "type": "object",
-                                "required": ["provider", "results"],
+                                "required": ["provider", "results", "offset", "limit"],
                                 "properties": {
                                     "provider": { "type": "string" },
-                                    "results": { "type": "array", "items": { "$ref": "#/components/schemas/SearchResultItem" } }
+                                    "results": { "type": "array", "items": { "$ref": "#/components/schemas/SearchResultItem" } },
+                                    "offset": { "type": "integer" },
+                                    "limit": { "type": "integer" },
+                                    "next_offset": { "type": "integer" }
                                 },
                                 "description": "search result for a query item; unlike the standalone endpoint it carries no request_id of its own"
                             },
@@ -2087,6 +2096,21 @@ fn std_responses(schema: &str) -> serde_json::Value {
         "503": error_ref("llm_not_configured"),
         "504": error_ref("upstream_timeout")
     })
+}
+
+/// Standard responses for the paginated research operations. The Link
+/// header is present only when a next page is known. Its target is a
+/// continuation descriptor for this POST API (repeat the original JSON body
+/// with the encoded pagination fields changed), not a GET URL.
+fn std_responses_with_pagination_link(schema: &str) -> serde_json::Value {
+    let mut responses = std_responses(schema);
+    responses["200"]["headers"] = json!({
+        "Link": {
+            "description": "RFC 8288 pagination link with rel=\"next\", present only when a next page is known. Examples: </v1/research/fetch?offset=50000&max_chars=50000>; rel=\"next\" and </v1/research/search?offset=10&limit=10>; rel=\"next\". Batch responses can carry multiple comma-separated link-values; item=N identifies the zero-based batch item. Repeat the original JSON POST body with these pagination fields changed.",
+            "schema": { "type": "string" }
+        }
+    });
+    responses
 }
 
 fn error_ref(description: &str) -> serde_json::Value {
