@@ -707,8 +707,8 @@ fn published_unix_seconds(value: &str) -> Option<i64> {
                     (parse_fixed_u32(h)?, parse_fixed_u32(m)?)
                 } else if digits.len() == 4 {
                     (
-                        parse_fixed_u32(&digits[..2])?,
-                        parse_fixed_u32(&digits[2..])?,
+                        parse_fixed_u32(digits.get(..2)?)?,
+                        parse_fixed_u32(digits.get(2..)?)?,
                     )
                 } else {
                     return None;
@@ -4563,6 +4563,7 @@ mod tests {
                 "https://example.com/malformed"
             ]
         );
+        assert_eq!(published_unix_seconds("2025-01-01T00:00:00+0é00"), None);
     }
 
     #[test]
