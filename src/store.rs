@@ -597,15 +597,13 @@ impl Store {
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_watch_pending_logical ON watch_pending_creates(workspace, logical_key)",
             [],
         );
-        // Before enforcing logical uniqueness, collapse rows created by
-        // early versions that allowed duplicates. Keep the oldest row, queue
-        // every loser's provider monitor for deletion, and remove only the
-        // loser's local rows. This migration is deterministic and additive:
-        // no provider call is made while the store is opening.
-        let duplicate_rows: Vec<(String, String, String, String)> = {
+        // Move duplicate rows created by early versions onto legacy keys.
+        // Keeping them visible preserves each monitor's distinct history and
+        // never hides provider capacity; owners can retire them explicitly.
+        let duplicate_rows: Vec<(String, String, String)> = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, workspace, logical_key, monitor_id FROM watches
+                    "SELECT id, workspace, logical_key FROM watches
                      WHERE logical_key <> ''
                      ORDER BY workspace, logical_key, created_at, id",
                 )
@@ -616,7 +614,6 @@ impl Store {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
                     ))
                 })
                 .map_err(|e| format!("watch duplicate scan failed: {}", e))?;
@@ -624,23 +621,15 @@ impl Store {
                 .map_err(|e| format!("watch duplicate scan failed: {}", e))?
         };
         let mut kept = std::collections::HashMap::new();
-        for (watch_id, workspace, logical_key, monitor_id) in duplicate_rows {
-            let key = (workspace.clone(), logical_key);
-            if kept.insert(key, watch_id.clone()).is_none() {
+        for (watch_id, workspace, logical_key) in duplicate_rows {
+            if kept.insert((workspace, logical_key.clone()), ()).is_none() {
                 continue;
             }
             conn.execute(
-                "INSERT OR IGNORE INTO watch_orphans (monitor_id, workspace, created_at) VALUES (?1, ?2, ?3)",
-                params![monitor_id, workspace, now_secs() as i64],
+                "UPDATE watches SET logical_key = ?2 WHERE id = ?1",
+                params![watch_id, format!("{}-legacy-{}", logical_key, watch_id)],
             )
-            .map_err(|e| format!("watch duplicate orphan migration failed: {}", e))?;
-            conn.execute(
-                "DELETE FROM watch_items WHERE watch_id = ?1",
-                params![watch_id],
-            )
-            .map_err(|e| format!("watch duplicate item migration failed: {}", e))?;
-            conn.execute("DELETE FROM watches WHERE id = ?1", params![watch_id])
-                .map_err(|e| format!("watch duplicate row migration failed: {}", e))?;
+            .map_err(|e| format!("watch duplicate legacy migration failed: {}", e))?;
         }
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_watches_logical ON watches(workspace, logical_key) WHERE logical_key <> ''",
@@ -6646,12 +6635,12 @@ mod tests {
         }
         let store = Store::open(path.to_str().unwrap()).unwrap();
         let rows = store.watch_list("tester");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].id, "watch-old");
-        assert_eq!(
-            store.watch_orphan_list("tester"),
-            vec!["mon-dup".to_string()]
-        );
+        assert_eq!(rows.len(), 2);
+        let old = rows.iter().find(|r| r.id == "watch-old").unwrap();
+        let dup = rows.iter().find(|r| r.id == "watch-dup").unwrap();
+        assert_eq!(old.logical_key, "dup-key");
+        assert_eq!(dup.logical_key, "dup-key-legacy-watch-dup");
+        assert!(store.watch_orphan_list("tester").is_empty());
         assert!(store
             .watch_put(
                 "tester",
