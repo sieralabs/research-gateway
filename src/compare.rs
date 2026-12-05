@@ -740,11 +740,13 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
     let names = field_names(&schema);
     let started = Instant::now();
 
-    if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
-        return Err(CoreError::rate_limited(
-            "search provider global rate limit exceeded, try again shortly",
-            Some(retry),
-        ));
+    if !fetch_urls.is_empty() {
+        if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
+            return Err(CoreError::rate_limited(
+                "search provider global rate limit exceeded, try again shortly",
+                Some(retry),
+            ));
+        }
     }
 
     let max_chars = MAX_MARKDOWN_CHARS as u32;
@@ -1738,6 +1740,12 @@ async fn persist_watch_for_monitor(
             }
             if let Some(existing) = deps.store.watch_by_logical(deps.agent, logical_key) {
                 cleanup_unstored_monitor(deps, &monitor.id).await;
+                if existing.status == "deleting" {
+                    return Err(CoreError::Conflict(
+                        "this watch is being deleted; retry the create after the delete finishes"
+                            .to_string(),
+                    ));
+                }
                 return Ok(existing);
             }
             cleanup_unstored_monitor(deps, &monitor.id).await;
