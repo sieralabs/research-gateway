@@ -1585,6 +1585,12 @@ pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, 
                 Some(hit.fetched_at),
                 Some(0),
             );
+            let cached_len = hit.markdown.chars().count() as u64;
+            let next_offset = if hit.truncated == Some(true) && cached_len > 0 {
+                Some(cached_len)
+            } else {
+                None
+            };
             return Ok(FetchOutcome {
                 provider: "cache".into(),
                 url: hit.url,
@@ -1603,7 +1609,7 @@ pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, 
                 body: None,
                 offset: window.offset,
                 max_chars: window.max_chars,
-                next_offset: None,
+                next_offset,
                 evidence_id,
                 fetched_at: hit.fetched_at,
                 served_at: now_secs(),
@@ -2077,6 +2083,12 @@ pub async fn fetch_batch(
                     Some(hit.fetched_at),
                     Some(0),
                 );
+                let cached_len = hit.markdown.chars().count() as u64;
+                let next_offset = if hit.truncated == Some(true) && cached_len > 0 {
+                    Some(cached_len)
+                } else {
+                    None
+                };
                 results.push(Some(BatchFetchItem {
                     url: hit.url.clone(),
                     page: Some(FetchOutcome {
@@ -2095,7 +2107,7 @@ pub async fn fetch_batch(
                         body: None,
                         offset: 0,
                         max_chars: MAX_MARKDOWN_CHARS as u32,
-                        next_offset: None,
+                        next_offset,
                         evidence_id,
                         fetched_at: hit.fetched_at,
                         served_at: now_secs(),
@@ -4600,6 +4612,11 @@ mod tests {
         .expect("cache hit");
         assert!(out.cached);
         assert_eq!(out.truncated, Some(true), "cached truncation flag surfaces");
+        assert_eq!(
+            out.next_offset,
+            Some(7),
+            "truncated cache hit exposes its continuation cursor"
+        );
         assert_eq!(
             out.final_url.as_deref(),
             Some("https://final.example.com/moved")
