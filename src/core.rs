@@ -5464,7 +5464,7 @@ mod tests {
 
     #[test]
     fn partial_evidence_refresh_preserves_a_corrected_snippet() {
-        let h = TestHarness::new("prov");
+        let h = TestHarness::new("partial-preserve");
         let deps = h.deps();
         let id = save_fetch_evidence(
             &deps,
@@ -5506,6 +5506,48 @@ mod tests {
         let row = h.store.evidence_get(&id).expect("evidence row");
         assert_eq!(row.snippet.as_deref(), Some("corrected snippet"));
         assert_eq!(row.truncated, Some(true));
+    }
+
+    #[test]
+    fn partial_evidence_refresh_fills_a_missing_offset_snippet() {
+        let h = TestHarness::new("partial-fill");
+        h.store
+            .evidence_put(
+                "tester",
+                "suffix text",
+                "https://example.com/page",
+                None,
+                None,
+                None,
+                None,
+                "search",
+                "suffix text",
+                Some(false),
+            )
+            .expect("legacy evidence without offset metadata");
+        let deps = h.deps();
+        let id = save_fetch_evidence(
+            &deps,
+            "https://example.com/page",
+            None,
+            None,
+            "search",
+            "suffix text",
+            Some(false),
+            None,
+            None,
+            Some(50_000),
+        )
+        .expect("partial evidence refresh");
+        let row = h.store.evidence_get(&id).expect("evidence row");
+        assert!(
+            row.snippet
+                .as_deref()
+                .unwrap_or("")
+                .contains("character offset 50000"),
+            "snippet: {:?}",
+            row.snippet
+        );
     }
 
     /// A synthetic fetch result: the markdown is saved as evidence (as

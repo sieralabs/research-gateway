@@ -1349,11 +1349,6 @@ impl Store {
     ) -> Result<Option<String>, String> {
         let content_hash = Self::sha256_hex(hashed_content.as_bytes());
         let id = Self::evidence_id(workspace, &content_hash);
-        let update_snippet = if preserve_snippet_on_refresh {
-            None
-        } else {
-            snippet
-        };
         let mut conn = self
             .conn
             .lock()
@@ -1432,7 +1427,10 @@ impl Store {
                 tx.execute(
                     "UPDATE evidence SET
                          title        = COALESCE(?1, title),
-                         snippet      = COALESCE(?2, snippet),
+                         snippet      = CASE
+                             WHEN ?12 THEN COALESCE(NULLIF(snippet, ''), ?2)
+                             ELSE COALESCE(?2, snippet)
+                         END,
                          published_at = COALESCE(?3, published_at),
                          final_url    = COALESCE(?4, final_url),
                          source       = ?5,
@@ -1444,7 +1442,7 @@ impl Store {
                      WHERE id = ?9",
                     params![
                         title,
-                        update_snippet,
+                        snippet,
                         published_at,
                         final_url,
                         source,
@@ -1453,7 +1451,8 @@ impl Store {
                         now,
                         existing_id,
                         visibility,
-                        entity
+                        entity,
+                        preserve_snippet_on_refresh
                     ],
                 )
                 .map_err(|e| format!("evidence update failed: {}", e))?;
