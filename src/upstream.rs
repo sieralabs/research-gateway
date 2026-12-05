@@ -1171,25 +1171,51 @@ pub struct DirectFetchClient {
 }
 
 impl DirectFetchClient {
+    fn builder() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(DIRECT_FETCH_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("SIERA-Research-Gateway/0.2")
+    }
+
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(DIRECT_FETCH_TIMEOUT_SECS))
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent("SIERA-Research-Gateway/0.2")
-                .build()
-                .expect("reqwest direct client"),
+            http: Self::builder().build().expect("reqwest direct client"),
         }
     }
 
     /// GET one URL without following redirects. Redirects are followed by
     /// the core layer so every hop passes the same public-target check as
-    /// the original URL.
-    pub async fn get(&self, url: &str, max_bytes: usize) -> UpstreamOutcome<DirectHttpResponse> {
+    /// the original URL. When `pinned_addrs` is present it is the exact
+    /// validated DNS answer set for this hop; building a pinned client for
+    /// the request closes the DNS-check/connect time-of-check/time-of-use
+    /// gap while preserving the URL host for Host and TLS SNI.
+    pub async fn get(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        pinned_addrs: Option<&[std::net::SocketAddr]>,
+    ) -> UpstreamOutcome<DirectHttpResponse> {
         use futures_util::StreamExt;
 
-        let resp = match self
-            .http
+        let pinned_client;
+        let client = if let Some(addrs) = pinned_addrs {
+            let host = reqwest::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string));
+            let Some(host) = host else {
+                return UpstreamOutcome::Transport("invalid direct fetch URL".to_string());
+            };
+            pinned_client = Self::builder()
+                .resolve_to_addrs(&host, addrs)
+                .build()
+                .expect("reqwest pinned direct client");
+            &pinned_client
+        } else {
+            &self.http
+        };
+
+        let resp = match client
             .get(url)
             .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .send()

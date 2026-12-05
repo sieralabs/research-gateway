@@ -716,33 +716,35 @@ pub(crate) enum PublicTargetRejection {
     Unresolvable,
 }
 
-async fn ssrf_rejection(parsed: &ParsedUrl) -> Result<(), PublicTargetRejection> {
-    let addrs = tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
-        .await
-        .map_err(|_| PublicTargetRejection::Unresolvable)?;
-    let mut any = false;
-    for addr in addrs {
-        any = true;
+async fn ssrf_rejection(
+    parsed: &ParsedUrl,
+) -> Result<Vec<std::net::SocketAddr>, PublicTargetRejection> {
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
+            .await
+            .map_err(|_| PublicTargetRejection::Unresolvable)?
+            .collect();
+    if addrs.is_empty() {
+        return Err(PublicTargetRejection::Unresolvable);
+    }
+    for addr in &addrs {
         if ip_is_private(addr.ip()) {
             return Err(PublicTargetRejection::Private);
         }
     }
-    if !any {
-        return Err(PublicTargetRejection::Unresolvable);
-    }
-    Ok(())
+    Ok(addrs)
 }
 
 /// Classify target rejection without flattening temporary DNS failure into
 /// a confirmed target-policy violation.
 pub(crate) async fn classify_public_target(raw: &str) -> Result<(), PublicTargetRejection> {
     let parsed = parse_http_url(raw).ok_or(PublicTargetRejection::Invalid)?;
-    ssrf_rejection(&parsed).await
+    ssrf_rejection(&parsed).await.map(|_| ())
 }
 
 /// Resolve the host and reject when ANY resolved IP is private/loopback/
 /// link-local, or when resolution fails. Runs before any upstream call.
-async fn ssrf_check(parsed: &ParsedUrl) -> Result<(), CoreError> {
+async fn ssrf_resolve(parsed: &ParsedUrl) -> Result<Vec<std::net::SocketAddr>, CoreError> {
     ssrf_rejection(parsed).await.map_err(|kind| match kind {
         PublicTargetRejection::Private => {
             CoreError::BadInput("url points to a private or local address".to_string())
@@ -760,10 +762,20 @@ async fn ssrf_check(parsed: &ParsedUrl) -> Result<(), CoreError> {
 /// tests may disable it so a local fixture server can be used without
 /// weakening the deployed default.
 async fn ssrf_check_for_deps(deps: &Deps<'_>, parsed: &ParsedUrl) -> Result<(), CoreError> {
+    ssrf_resolve_for_deps(deps, parsed).await.map(|_| ())
+}
+
+/// Resolve and validate a direct-fetch hop. The socket addresses are
+/// returned so the HTTP client can pin the connection to the exact
+/// validated answers instead of resolving the host a second time.
+async fn ssrf_resolve_for_deps(
+    deps: &Deps<'_>,
+    parsed: &ParsedUrl,
+) -> Result<Option<Vec<std::net::SocketAddr>>, CoreError> {
     if deps.enforce_public_targets {
-        ssrf_check(parsed).await
+        ssrf_resolve(parsed).await.map(Some)
     } else {
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1382,8 +1394,10 @@ async fn fetch_raw_uncached(
     url: String,
     window: FetchWindow,
 ) -> Result<FetchOutcome, CoreError> {
-    ssrf_check_for_deps(deps, &parsed).await?;
-
+    // `parsed` established the URL shape before this lane was selected;
+    // every actual hop (including the first) is re-parsed, resolved, and
+    // pinned inside the redirect loop below.
+    let _ = parsed;
     // Four bytes per character covers every valid UTF-8 character in the
     // requested window. The extra byte lets the bounded reader tell a
     // complete body from a cut one.
@@ -1393,7 +1407,16 @@ async fn fetch_raw_uncached(
     let mut current_url = url.clone();
     let mut redirects = 0u8;
     let response = loop {
-        let outcome = deps.direct.get(&current_url, max_bytes).await;
+        let Some(current_parsed) = parse_http_url(&current_url) else {
+            return Err(CoreError::upstream(
+                "raw fetch URL is not an http/https URL",
+            ));
+        };
+        let pinned_addrs = ssrf_resolve_for_deps(deps, &current_parsed).await?;
+        let outcome = deps
+            .direct
+            .get(&current_url, max_bytes, pinned_addrs.as_deref())
+            .await;
         let response = match outcome {
             UpstreamOutcome::Ok(r) => r,
             UpstreamOutcome::Timeout => return Err(CoreError::timeout("raw fetch timed out")),
@@ -1435,12 +1458,11 @@ async fn fetch_raw_uncached(
             .and_then(|base| base.join(location))
             .map_err(|e| CoreError::upstream(format!("raw fetch redirect is invalid: {}", e)))?;
         let next_url = joined.to_string();
-        let Some(next_parsed) = parse_http_url(&next_url) else {
+        if parse_http_url(&next_url).is_none() {
             return Err(CoreError::upstream(
                 "raw fetch redirect is not an http/https URL",
             ));
-        };
-        ssrf_check_for_deps(deps, &next_parsed).await?;
+        }
         current_url = next_url;
     };
 
