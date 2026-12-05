@@ -7483,6 +7483,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(orphan, None, "a deleted watch accepts no new evidence");
+        assert!(
+            store.watch_item_get(&watch.id, "v2").is_none(),
+            "a write resumed after the delete must not recreate the watch-item row"
+        );
         let orphan_hash = Store::sha256_hex("orphan capture".as_bytes());
         let orphan_id = Store::evidence_id("tester", &orphan_hash);
         assert!(store.evidence_get(&orphan_id).is_none());
