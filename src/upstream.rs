@@ -191,9 +191,7 @@ async fn error_body_json(resp: reqwest::Response) -> Option<serde_json::Value> {
         }
         serde_json::from_slice::<serde_json::Value>(&bytes[..bytes.len().min(16 * 1024)]).ok()
     };
-    // Provider error bodies are small JSON documents; waiting longer only
-    // stretches the terminal-4xx path without improving the error surface.
-    tokio::time::timeout(Duration::from_millis(250), read)
+    tokio::time::timeout(Duration::from_millis(750), read)
         .await
         .ok()
         .flatten()

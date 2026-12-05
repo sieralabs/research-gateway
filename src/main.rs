@@ -1589,6 +1589,8 @@ fn fetch_pagination_link(
     let item = item
         .map(|index| format!("item={}&", index))
         .unwrap_or_default();
+    let capacity = (crate::upstream::MAX_FETCH_CHARS as u64).saturating_sub(next_offset);
+    let max_chars = (max_chars as u64).min(capacity);
     format!(
         "<{}?{}offset={}&max_chars={}>; rel=\"next\"",
         path, item, next_offset, max_chars
@@ -5970,6 +5972,18 @@ Both redirect destinations serve these words.",
         assert_eq!(
             body["results"][0]["page"]["next_offset"],
             serde_json::json!(50_000)
+        );
+    }
+
+    #[test]
+    fn fetch_pagination_link_clamps_the_final_window_to_the_capture_cap() {
+        assert_eq!(
+            fetch_pagination_link("/v1/research/fetch", None, 300_000, 300_000),
+            "</v1/research/fetch?offset=300000&max_chars=200000>; rel=\"next\""
+        );
+        assert_eq!(
+            fetch_pagination_link("/v1/research/fetch", None, 50_000, 50_000),
+            "</v1/research/fetch?offset=50000&max_chars=50000>; rel=\"next\""
         );
     }
 

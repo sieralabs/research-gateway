@@ -657,11 +657,11 @@ fn request_schemas() -> serde_json::Value {
                     }
                 },
                 "urls": { "type": "array", "items": { "type": "string" }, "description": "URL shorthand using the shared fetch defaults" },
-                "queries": { "type": "array", "items": { "type": "string" }, "description": "query shorthand using default search options" },
+                "queries": { "type": "array", "items": { "type": "string" }, "description": "query shorthand using default search options; use items form to paginate a search" },
                 "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400 },
                 "links": { "type": "integer", "minimum": 0, "maximum": 1000 },
                 "raw": { "type": "boolean", "default": false },
-                "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "shared fetch character offset; it does not apply to query shorthand" },
                 "max_chars": { "type": "integer", "minimum": 1, "maximum": 500000, "default": 50000 }
             }
         },
@@ -2106,7 +2106,7 @@ fn std_responses_with_pagination_link(schema: &str) -> serde_json::Value {
     let mut responses = std_responses(schema);
     responses["200"]["headers"] = json!({
         "Link": {
-            "description": "RFC 8288 pagination link with rel=\"next\", present only when a next page is known. Examples: </v1/research/fetch?offset=50000&max_chars=50000>; rel=\"next\" and </v1/research/search?offset=10&limit=10>; rel=\"next\". Batch responses can carry multiple comma-separated link-values; item=N identifies the zero-based batch item. Repeat the original JSON POST body with these pagination fields changed.",
+            "description": "RFC 8288 pagination link with rel=\"next\", present only when a next page is known. Examples: </v1/research/fetch?offset=50000&max_chars=50000>; rel=\"next\" and </v1/research/search?offset=10&limit=10>; rel=\"next\". Batch responses can carry multiple comma-separated link-values; item=N identifies the zero-based batch item. Repeat the original JSON POST body with these pagination fields changed. urls/queries batch shorthand cannot carry a search cursor; use items form with an item-level offset. Fetch capture is bounded at 500000 characters, so a missing link is not proof that content beyond that boundary does not exist.",
             "schema": { "type": "string" }
         }
     });

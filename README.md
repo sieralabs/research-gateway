@@ -253,7 +253,13 @@ Link: </v1/research/fetch?offset=50000&max_chars=50000>; rel="next"
 Because these are POST JSON endpoints, the link target is a continuation
 descriptor rather than a GET URL: repeat the original request body with the
 encoded pagination fields changed. `next_offset` in the JSON body carries
-the same cursor.
+the same cursor. The `urls` and `queries` batch shorthand cannot carry a
+search cursor; continue a search item in `items` form with its own `offset`.
+
+Fetch capture is bounded at 500,000 characters. When a source is longer than
+that boundary, the final reachable window can still be truncated without a
+`Link`; a missing link is not proof that content beyond the capture boundary
+does not exist.
 
 Search pagination uses result offsets inside the upstream provider's single
 ranked window of 50 results (offset capped at 50). The gateway captures that
