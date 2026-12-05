@@ -52,6 +52,7 @@ pub(crate) struct AppState {
     store: Arc<store::Store>,
     search: Arc<upstream::SearchProviderClient>,
     firecrawl: Arc<upstream::FirecrawlClient>,
+    direct: Arc<upstream::DirectFetchClient>,
     metrics: Arc<metrics::Metrics>,
     /// Coalesces identical concurrent fetches (one upstream fetch per
     /// URL at a time; result shared across waiting agents).
@@ -136,6 +137,7 @@ async fn main() {
         firecrawl: Arc::new(upstream::FirecrawlClient::new(
             cfg.firecrawl_api_keys.clone(),
         )),
+        direct: Arc::new(upstream::DirectFetchClient::new()),
         metrics: metrics.clone(),
         singleflight: Arc::new(core::FetchFlight::new()),
         osv: Arc::new(triage::OsvClient::new()),
@@ -342,6 +344,7 @@ pub(crate) async fn handle_search(State(state): State<Arc<AppState>>, req: Reque
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -377,6 +380,7 @@ pub(crate) async fn handle_fetch(State(state): State<Arc<AppState>>, req: Reques
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -419,6 +423,7 @@ pub(crate) async fn handle_fetch_batch(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -428,6 +433,45 @@ pub(crate) async fn handle_fetch_batch(
     };
     let started = std::time::Instant::now();
     let result = core::fetch_batch(&deps, &wire).await;
+    state
+        .metrics
+        .record_latency(metrics::ROUTE_FETCH, started.elapsed().as_micros() as u64);
+    match result {
+        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Err(e) => {
+            if matches!(e, core::CoreError::RateLimited { .. }) {
+                state.metrics.record_agent_429(metrics::ROUTE_FETCH);
+            }
+            core_error_response(&ctx.request_id, e)
+        }
+    }
+}
+
+/// POST /v1/research/batch — up to 20 independent URL fetches or search
+/// queries in one call. Every item returns its own result or error; one
+/// bad item never fails the batch.
+pub(crate) async fn handle_batch(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let wire = match parse_json_body::<core::BatchRequest>(&ctx.request_id, req).await {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
+    let deps = core::Deps {
+        search: &state.search,
+        firecrawl: &state.firecrawl,
+        direct: &state.direct,
+        store: &state.store,
+        limits: &state.limits,
+        metrics: &state.metrics,
+        singleflight: &state.singleflight,
+        agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
+    };
+    let started = std::time::Instant::now();
+    let result = core::research_batch(&deps, &wire).await;
     state
         .metrics
         .record_latency(metrics::ROUTE_FETCH, started.elapsed().as_micros() as u64);
@@ -521,6 +565,7 @@ pub(crate) async fn handle_aisa_search(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -561,6 +606,7 @@ pub(crate) async fn handle_social_x(State(state): State<Arc<AppState>>, req: Req
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -621,6 +667,7 @@ pub(crate) async fn handle_history(State(state): State<Arc<AppState>>, req: Requ
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -652,6 +699,7 @@ pub(crate) async fn handle_map(State(state): State<Arc<AppState>>, req: Request)
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -693,6 +741,7 @@ pub(crate) async fn handle_entity_get(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -723,6 +772,7 @@ pub(crate) async fn handle_entity_merge(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -917,6 +967,7 @@ pub(crate) async fn handle_evidence_list(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -979,6 +1030,7 @@ pub(crate) async fn handle_evidence_create(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1027,6 +1079,7 @@ pub(crate) async fn handle_evidence_intake_review(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1054,6 +1107,7 @@ pub(crate) async fn handle_evidence_get(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1086,6 +1140,7 @@ pub(crate) async fn handle_evidence_patch(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1113,6 +1168,7 @@ pub(crate) async fn handle_evidence_delete(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1143,6 +1199,7 @@ pub(crate) async fn handle_evidence_search(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1172,6 +1229,7 @@ pub(crate) async fn handle_retention_list(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1203,6 +1261,7 @@ pub(crate) async fn handle_retention_policy_set(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1234,6 +1293,7 @@ pub(crate) async fn handle_retention_close(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1279,6 +1339,7 @@ pub(crate) async fn handle_audit_events(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1315,6 +1376,7 @@ pub(crate) async fn handle_monitor_create(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1340,6 +1402,7 @@ pub(crate) async fn handle_monitor_list(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1364,6 +1427,7 @@ pub(crate) async fn handle_monitor_delete(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1391,6 +1455,7 @@ pub(crate) async fn handle_monitor_check(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1468,6 +1533,7 @@ pub(crate) async fn handle_scope_create(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1494,6 +1560,7 @@ pub(crate) async fn handle_scope_list(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1520,6 +1587,7 @@ pub(crate) async fn handle_scope_get(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1546,6 +1614,7 @@ pub(crate) async fn handle_scope_delete(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1586,6 +1655,7 @@ pub(crate) async fn handle_policy_version_create(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1613,6 +1683,7 @@ pub(crate) async fn handle_policy_version_list(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1640,6 +1711,7 @@ pub(crate) async fn handle_policy_version_get(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1668,6 +1740,7 @@ pub(crate) async fn handle_authorization_review_list(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1695,6 +1768,7 @@ pub(crate) async fn handle_authorization_review_get(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1730,6 +1804,7 @@ pub(crate) async fn handle_authorization_review_resolve(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1766,6 +1841,7 @@ pub(crate) async fn handle_advisory_scan(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1802,6 +1878,7 @@ pub(crate) async fn handle_advisory_verify(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1830,6 +1907,7 @@ pub(crate) async fn handle_findings_list(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1860,6 +1938,7 @@ pub(crate) async fn handle_report_draft(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1957,6 +2036,7 @@ pub(crate) async fn handle_summarize(State(state): State<Arc<AppState>>, req: Re
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -1995,6 +2075,7 @@ pub(crate) async fn handle_triage_draft(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -2042,6 +2123,7 @@ pub(crate) async fn handle_disclosure_create(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -2071,6 +2153,7 @@ pub(crate) async fn handle_disclosure_list(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -2102,6 +2185,7 @@ pub(crate) async fn handle_disclosure_get(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -2135,6 +2219,7 @@ pub(crate) async fn handle_disclosure_patch(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -2163,6 +2248,7 @@ pub(crate) async fn handle_disclosure_export(
     let deps = core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -2184,6 +2270,7 @@ fn request_deps<'a>(state: &'a AppState, agent: &'a str) -> core::Deps<'a> {
     core::Deps {
         search: &state.search,
         firecrawl: &state.firecrawl,
+        direct: &state.direct,
         store: &state.store,
         limits: &state.limits,
         metrics: &state.metrics,
@@ -2405,6 +2492,7 @@ mod tests {
             store: Arc::new(store::Store::open(db_path.to_str().unwrap()).unwrap()),
             search,
             firecrawl: Arc::new(upstream::FirecrawlClient::new(Vec::new())),
+            direct: Arc::new(upstream::DirectFetchClient::new()),
             metrics,
             singleflight: Arc::new(core::FetchFlight::new()),
             osv: Arc::new(triage::OsvClient::new()),
@@ -3198,6 +3286,8 @@ mod tests {
             "markdown": "poc body",
             "truncated": null,
             "cached": false,
+            "offset": 0,
+            "max_chars": 50000,
             "request_id": "00000000-0000-0000-0000-000000000000"
         });
 
@@ -5425,6 +5515,502 @@ Both redirect destinations serve these words.",
             axum::serve(listener, app).await.unwrap();
         });
         (format!("http://{}", addr), key, state)
+    }
+
+    // -----------------------------------------------------------------
+    // Fetch/search contract tests: pagination, raw bodies, mixed batches
+    // -----------------------------------------------------------------
+
+    #[derive(Clone)]
+    struct FeatureProviderState {
+        fetch_bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        search_bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        keyed_fetch_calls: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    struct FeatureProvider {
+        base: String,
+        fetch_bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        search_bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        keyed_fetch_calls: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    async fn spawn_feature_provider() -> FeatureProvider {
+        use std::sync::atomic::Ordering;
+
+        let state = FeatureProviderState {
+            fetch_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
+            search_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
+            keyed_fetch_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+
+        async fn public_fetch(
+            axum::extract::State(state): axum::extract::State<FeatureProviderState>,
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+            state
+                .fetch_bodies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(body.clone());
+            if body["urls"].as_array().is_some_and(|urls| {
+                urls.iter().any(|url| {
+                    url.as_str()
+                        .unwrap_or_default()
+                        .contains("whole-404.example")
+                })
+            }) {
+                return (
+                    axum::http::StatusCode::NOT_FOUND,
+                    axum::Json(serde_json::json!({
+                        "error": "Page not found",
+                        "message": "The page no longer exists at this URL"
+                    })),
+                );
+            }
+            let cap = body["content"]["max_chars"].as_u64().unwrap_or(50_000) as usize;
+            let source = "0123456789abcdef".repeat(80);
+            let source_len = source.chars().count() as u64;
+            let results = body["urls"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| {
+                    let url = entry.as_str().unwrap_or("").to_string();
+                    if url.contains("dead.example") {
+                        serde_json::json!({
+                            "url": url,
+                            "error": "Not found",
+                            "code": "page_not_found",
+                            "message": "The page no longer exists at this URL"
+                        })
+                    } else {
+                        let content: String = source.chars().take(cap).collect();
+                        serde_json::json!({
+                            "url": url,
+                            "title": "Long page",
+                            "content": content,
+                            "total_chars": source_len,
+                            "truncated": source_len > cap as u64,
+                            "links": []
+                        })
+                    }
+                })
+                .collect::<Vec<_>>();
+            (
+                axum::http::StatusCode::OK,
+                axum::Json(serde_json::json!({"results": results})),
+            )
+        }
+
+        async fn keyed_fetch(
+            axum::extract::State(state): axum::extract::State<FeatureProviderState>,
+            body: axum::Json<serde_json::Value>,
+        ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+            state.keyed_fetch_calls.fetch_add(1, Ordering::SeqCst);
+            public_fetch(axum::extract::State(state), body).await
+        }
+
+        async fn public_search(
+            axum::extract::State(state): axum::extract::State<FeatureProviderState>,
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            state
+                .search_bodies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(body);
+            axum::Json(serde_json::json!({
+                "results": [
+                    {
+                        "title": "new matching",
+                        "url": "https://example.com/list/cs.AI/new",
+                        "snippet": "new matching result",
+                        "published_at": "2026-01-03T00:00:00Z",
+                        "acquired_at": "2026-01-03T01:00:00Z"
+                    },
+                    {
+                        "title": "newer wrong path",
+                        "url": "https://example.com/other/newer",
+                        "snippet": "wrong path",
+                        "published_at": "2026-01-04T00:00:00Z",
+                        "acquired_at": "2026-01-04T01:00:00Z"
+                    },
+                    {
+                        "title": "older matching subdomain",
+                        "url": "https://docs.example.com/list/cs.AI/older",
+                        "snippet": "older matching result",
+                        "published_at": "2026-01-02T00:00:00Z",
+                        "acquired_at": "2026-01-02T01:00:00Z"
+                    },
+                    {
+                        "title": "undated matching",
+                        "url": "https://example.com/list/cs.AI/undated",
+                        "snippet": "undated matching result",
+                        "published_at": null,
+                        "acquired_at": "2026-01-05T01:00:00Z"
+                    }
+                ]
+            }))
+        }
+
+        let app = axum::Router::new()
+            .route("/v1/fetch/public", axum::routing::post(public_fetch))
+            .route("/v1/fetch", axum::routing::post(keyed_fetch))
+            .route("/v1/search/public", axum::routing::post(public_search))
+            .route("/v1/search", axum::routing::post(public_search))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        FeatureProvider {
+            base: format!("http://{}", addr),
+            fetch_bodies: state.fetch_bodies,
+            search_bodies: state.search_bodies,
+            keyed_fetch_calls: state.keyed_fetch_calls,
+        }
+    }
+
+    async fn spawn_raw_target() -> String {
+        async fn json() -> impl axum::response::IntoResponse {
+            (
+                [
+                    (axum::http::header::CONTENT_TYPE, "application/json"),
+                    (
+                        axum::http::header::LINK,
+                        "<https://api.example.test/items?page=2>; rel=\"next\"",
+                    ),
+                ],
+                "{\"ok\":true,\"items\":[1,2,3]}",
+            )
+        }
+        async fn missing() -> impl axum::response::IntoResponse {
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                [
+                    (axum::http::header::CONTENT_TYPE, "application/json"),
+                    (
+                        axum::http::header::LINK,
+                        "<https://api.example.test/items?page=2>; rel=\"next\"",
+                    ),
+                ],
+                "{\"error\":\"missing\"}",
+            )
+        }
+        async fn large() -> &'static str {
+            "0123456789abcdefghijklmnopqrstuvwxyz"
+        }
+        let app = axum::Router::new()
+            .route("/json", axum::routing::get(json))
+            .route("/missing", axum::routing::get(missing))
+            .route("/large", axum::routing::get(large));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{}", addr)
+    }
+
+    #[tokio::test]
+    async fn raw_fetch_returns_untouched_body_status_headers_and_pages_content() {
+        let target = spawn_raw_target().await;
+        let (base, key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/fetch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({"url": format!("{}/json", target), "raw": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["provider"], serde_json::json!("direct"));
+        assert_eq!(body["status"], serde_json::json!(200));
+        assert_eq!(
+            body["body"],
+            serde_json::json!("{\"ok\":true,\"items\":[1,2,3]}")
+        );
+        assert!(
+            body.get("markdown").is_none(),
+            "raw mode must not wrap or rewrite the body as markdown"
+        );
+        assert!(body["headers"]["content-type"][0]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("application/json"));
+        assert!(body["headers"]["link"][0]
+            .as_str()
+            .unwrap_or("")
+            .contains("rel=\"next\""));
+
+        let resp = client
+            .post(format!("{}/v1/research/fetch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "url": format!("{}/large", target),
+                "raw": true,
+                "offset": 10,
+                "max_chars": 10
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let page: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(page["body"], serde_json::json!("abcdefghij"));
+        assert_eq!(page["offset"], serde_json::json!(10));
+        assert_eq!(page["max_chars"], serde_json::json!(10));
+        assert_eq!(page["next_offset"], serde_json::json!(20));
+        assert_eq!(page["truncated"], serde_json::json!(true));
+    }
+
+    #[tokio::test]
+    async fn raw_fetch_surfaces_a_404_body_quickly_with_headers() {
+        let target = spawn_raw_target().await;
+        let (base, key) = spawn_test_app().await;
+        let started = std::time::Instant::now();
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1/research/fetch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({"url": format!("{}/missing", target), "raw": true}))
+            .send()
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], serde_json::json!(404));
+        assert_eq!(body["body"], serde_json::json!("{\"error\":\"missing\"}"));
+        assert!(body["headers"]["link"].is_array());
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "raw 404 took {:?}",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn markdown_fetch_requests_offset_plus_max_chars_and_slices_locally() {
+        let provider = spawn_feature_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider.base).await;
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1/research/fetch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "url": "https://example.com/long",
+                "offset": 10,
+                "max_chars": 25
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let markdown = body["markdown"].as_str().unwrap_or("");
+        assert_eq!(markdown.chars().count(), 25);
+        assert_eq!(markdown, "abcdef0123456789abcdef012");
+        assert_eq!(body["offset"], serde_json::json!(10));
+        assert_eq!(body["max_chars"], serde_json::json!(25));
+        assert_eq!(body["next_offset"], serde_json::json!(35));
+        let captured = provider.fetch_bodies.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0]["content"]["max_chars"], serde_json::json!(35));
+    }
+
+    #[tokio::test]
+    async fn search_exposes_published_at_sorts_freshness_and_enforces_site_path() {
+        let provider = spawn_feature_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider.base).await;
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1/research/search", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "query": "machine learning",
+                "site": "example.com/list/cs.AI",
+                "sort": "freshness"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let urls = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["url"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            urls,
+            [
+                "https://example.com/list/cs.AI/new",
+                "https://docs.example.com/list/cs.AI/older",
+                "https://example.com/list/cs.AI/undated"
+            ]
+        );
+        assert_eq!(
+            body["results"][0]["published_at"],
+            serde_json::json!("2026-01-03T00:00:00Z")
+        );
+        let captured = provider.search_bodies.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0]["site"],
+            serde_json::json!("example.com/list/cs.AI")
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_target_404_is_fast_and_does_not_use_the_keyed_retry() {
+        use std::sync::atomic::Ordering;
+        let provider = spawn_feature_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider.base).await;
+        let started = std::time::Instant::now();
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1/research/fetch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({"url": "https://dead.example/missing"}))
+            .send()
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], serde_json::json!("upstream_error"));
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("final HTTP client error"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "terminal 404 took {:?}",
+            elapsed
+        );
+        assert_eq!(provider.keyed_fetch_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn whole_call_provider_404_is_fast_and_does_not_use_the_keyed_retry() {
+        use std::sync::atomic::Ordering;
+        let provider = spawn_feature_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider.base).await;
+        let started = std::time::Instant::now();
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1/research/fetch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({"url": "https://whole-404.example/missing"}))
+            .send()
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("terminal HTTP 404"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "whole-call 404 took {:?}",
+            elapsed
+        );
+        assert_eq!(provider.keyed_fetch_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn mixed_batch_runs_search_and_fetch_with_per_item_errors() {
+        let provider = spawn_feature_provider().await;
+        let target = spawn_raw_target().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider.base).await;
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1/research/batch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "items": [
+                    {"query": "machine learning", "site": "example.com/list/cs.AI", "sort": "freshness"},
+                    {"url": format!("{}/large", target), "raw": true, "offset": 10, "max_chars": 10},
+                    {"url": "not-a-url"}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["results"].as_array().unwrap().len(), 3);
+        assert_eq!(body["results"][0]["kind"], serde_json::json!("search"));
+        assert!(body["results"][0]["search"]["results"].is_array());
+        assert_eq!(body["results"][1]["kind"], serde_json::json!("fetch"));
+        assert_eq!(
+            body["results"][1]["page"]["body"],
+            serde_json::json!("abcdefghij")
+        );
+        assert_eq!(
+            body["results"][2]["error"]["code"],
+            serde_json::json!("bad_input")
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_batch_paces_its_own_provider_budget_for_more_than_five_searches() {
+        let provider = spawn_feature_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider.base).await;
+        let started = std::time::Instant::now();
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1/research/batch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "queries": ["q1", "q2", "q3", "q4", "q5", "q6"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["results"].as_array().unwrap().len(), 6);
+        assert!(
+            body["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["error"].is_null() && item["search"].is_object()),
+            "batch results: {}",
+            body
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "paced batch took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_batch_accepts_url_and_query_shorthand_up_to_twenty() {
+        let provider = spawn_feature_provider().await;
+        let target = spawn_raw_target().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider.base).await;
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1/research/batch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "urls": [format!("{}/json", target)],
+                "queries": ["machine learning"],
+                "raw": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["results"].as_array().unwrap().len(), 2);
+        assert_eq!(body["results"][0]["page"]["status"], serde_json::json!(200));
+        assert!(body["results"][1]["search"]["results"].is_array());
     }
 
     #[tokio::test]

@@ -62,20 +62,26 @@ Live at [tool.sieralabs.com](https://tool.sieralabs.com) — health check:
 
 ## Features
 
-- **Web search** — ranked results with title, URL, snippet, and publish
-  date. Filters: result limit (default 10, max 50), site restriction
+- **Web search** — ranked results with title, URL, snippet, `published_at`
+  on every result (`null` when unknown), and crawl time. Filters: result
+  limit (default 10, max 50), site restriction with the path significant
   (host + path), earliest/latest publish date, indexed-after/before,
-  excluded domains, mode, and snippet length. A free public upstream
-  endpoint is used first, with an automatic keyed retry when the public
-  endpoint is rate-limited.
+  excluded domains, mode, and snippet length. `sort: "freshness"` orders
+  newest publication first. A free public upstream endpoint is used first,
+  with an automatic keyed retry when the public endpoint is rate-limited.
 - **Page fetch** — any absolute http/https URL retrieved as markdown,
-  capped at 50,000 characters, with the page's own links
-  (`{url, text}`), its `total_chars` and `published_at`. `max_age_s: 0`
-  forces a live read; otherwise a 24-hour SQLite cache. An optional
-  scraping fallback covers difficult JavaScript-heavy pages.
-- **Batch fetch** — up to 10 URLs per call (20 with a provider key) in
-  one request. A dead URL comes back inline as `{url, error}` and the
-  rest of the batch still succeeds.
+  50,000 characters by default, with `offset` and `max_chars` pagination
+  up to a 500,000-character window. Responses include the page's own
+  links (`{url, text}`), `total_chars`, `published_at`, and `next_offset`.
+  `raw: true` instead performs a credentialess direct GET and returns the
+  untouched UTF-8 body, target status, and response headers (including
+  `Link` and `Content-Type`) without markdown fences or HTML wrapping.
+  `max_age_s: 0` forces a live read; otherwise a 24-hour SQLite cache.
+  An optional scraping fallback covers difficult JavaScript-heavy pages.
+- **Batch operations** — `POST /v1/research/batch` runs up to 20
+  independent search queries or URL fetches concurrently in one request,
+  with a result or error for every item. The older URL-only
+  `/v1/research/fetch/batch` remains available.
 - **Evidence store** — search results and fetched pages can be stored as
   per-workspace evidence with source tracking, then listed, searched
   (word-based, relevance-ranked, with highlighted snippets), and cited
@@ -174,8 +180,9 @@ identical upstream requests regardless of which provider is behind them.
 | `/healthz` | GET | none | Liveness check |
 | `/docs` | GET | none | Human-readable quickstart |
 | `/openapi.json` | GET | none | OpenAPI spec |
-| `/v1/research/search` | POST | Bearer | Web search (`{query, limit?, site?, published_after?, published_before?, indexed_after?, indexed_before?, exclude_domains?, mode?, snippet_max_length?}`; limit default 10, max 50) |
-| `/v1/research/fetch` | POST | Bearer | Fetch a page as markdown (`{url, max_age_s?, links?}`; links return the page's own `{url, text}` list) |
+| `/v1/research/search` | POST | Bearer | Web search (`{query, limit?, site?, sort?, published_after?, published_before?, indexed_after?, indexed_before?, exclude_domains?, mode?, snippet_max_length?}`; limit default 10, max 50; `sort` is `relevance` or `freshness`) |
+| `/v1/research/fetch` | POST | Bearer | Fetch a page as markdown (`{url, max_age_s?, links?, raw?, offset?, max_chars?}`); raw mode returns the untouched body, status, and headers |
+| `/v1/research/batch` | POST | Bearer | Run up to 20 independent searches or fetches in one call (`{items[]}` or `{urls[], queries[]}`), with per-item errors |
 | `/v1/research/fetch/batch` | POST | Bearer | Fetch up to 10 URLs (20 with a provider key) in one call (`{urls[], max_age_s?, links?}`); a dead URL comes back as `{url, error}` |
 | `/v1/research/aisa/search` | POST | Bearer | Cited lookups for review/complaint discovery (`{query, limit?, topic?, time_range?, start_date?, end_date?, include_domains?, exclude_domains?}`) |
 | `/v1/research/social/x` | POST | Bearer | X/social search (`{handle?, query?, limit?}`) |

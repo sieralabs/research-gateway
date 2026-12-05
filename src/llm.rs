@@ -991,6 +991,7 @@ mod tests {
     struct TestHarness {
         search: SearchProviderClient,
         firecrawl: FirecrawlClient,
+        direct: crate::upstream::DirectFetchClient,
         store: Store,
         limits: crate::auth::UpstreamLimits,
         metrics: Metrics,
@@ -1005,6 +1006,7 @@ mod tests {
             TestHarness {
                 search: SearchProviderClient::new(String::new(), String::new(), String::new()),
                 firecrawl: FirecrawlClient::new(Vec::new()),
+                direct: crate::upstream::DirectFetchClient::new(),
                 store: Store::open(path.to_str().unwrap()).unwrap(),
                 limits: crate::auth::UpstreamLimits::new(),
                 metrics: Metrics::new(),
@@ -1016,6 +1018,7 @@ mod tests {
             Deps {
                 search: &self.search,
                 firecrawl: &self.firecrawl,
+                direct: &self.direct,
                 store: &self.store,
                 limits: &self.limits,
                 metrics: &self.metrics,

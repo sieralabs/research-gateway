@@ -1475,6 +1475,9 @@ pub async fn scope_snapshot(
             url: req.url.trim().to_string(),
             max_age_s: None,
             links: None,
+            raw: false,
+            offset: 0,
+            max_chars: None,
         },
     )
     .await?;
@@ -1635,6 +1638,9 @@ pub async fn policy_version_capture(
             url: req.source_url.trim().to_string(),
             max_age_s: req.max_age_s,
             links: None,
+            raw: false,
+            offset: 0,
+            max_chars: None,
         },
     )
     .await?;
@@ -3134,6 +3140,7 @@ mod tests {
     struct TestHarness {
         search: SearchProviderClient,
         firecrawl: FirecrawlClient,
+        direct: crate::upstream::DirectFetchClient,
         store: Store,
         limits: crate::auth::UpstreamLimits,
         metrics: Metrics,
@@ -3148,6 +3155,7 @@ mod tests {
             TestHarness {
                 search: SearchProviderClient::new(String::new(), String::new(), String::new()),
                 firecrawl: FirecrawlClient::new(Vec::new()),
+                direct: crate::upstream::DirectFetchClient::new(),
                 store: Store::open(path.to_str().unwrap()).unwrap(),
                 limits: crate::auth::UpstreamLimits::new(),
                 metrics: Metrics::new(),
@@ -3159,6 +3167,7 @@ mod tests {
             Deps {
                 search: &self.search,
                 firecrawl: &self.firecrawl,
+                direct: &self.direct,
                 store: &self.store,
                 limits: &self.limits,
                 metrics: &self.metrics,

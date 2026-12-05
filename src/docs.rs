@@ -110,6 +110,17 @@ pub fn openapi_json() -> serde_json::Value {
                     "responses": std_responses("FetchBatchResponse")
                 }
             },
+            "/v1/research/batch": {
+                "post": {
+                    "tags": ["research"],
+                    "summary": "Run up to 20 independent search queries or URL fetches in one call, with per-item results and errors",
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BatchRequest" } } }
+                    },
+                    "responses": std_responses("BatchResponse")
+                }
+            },
             "/v1/research/metrics": {
                 "get": {
                     "tags": ["research"],
@@ -580,7 +591,8 @@ fn request_schemas() -> serde_json::Value {
                 "indexed_before": { "type": "string", "description": "YYYY-MM-DD atau ISO 8601; acquired_before" },
                 "exclude_domains": { "type": "array", "items": { "type": "string" }, "maxItems": 20, "description": "bare domains to drop from the results" },
                 "mode": { "type": "string", "description": "provider retrieval mode, passed through" },
-                "snippet_max_length": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "snippet length in characters" }
+                "snippet_max_length": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "snippet length in characters" },
+                "sort": { "type": "string", "enum": ["relevance", "freshness"], "default": "relevance", "description": "freshness sorts newest published_at first, undated results last" }
             }
         },
         "AisaSearchRequest": {
@@ -603,7 +615,10 @@ fn request_schemas() -> serde_json::Value {
             "properties": {
                 "url": { "type": "string", "description": "URL http/https absolut" },
                 "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "0 = paksa fresh (lewati cache, provider reads live via retrieval.max_age_hours=0); default (tidak diisi) = cache sampai TTL 24 jam" },
-                "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 50, "description": "links returned per page as {url,text}; 0 = none" }
+                "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 50, "description": "links returned per page as {url,text}; 0 = none" },
+                "raw": { "type": "boolean", "default": false, "description": "true = direct credentialess GET; body is untouched UTF-8 text with target status and response headers, never markdown fences or HTML wrapping" },
+                "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "zero-based character offset; offset + max_chars must be at most 500000" },
+                "max_chars": { "type": "integer", "minimum": 1, "maximum": 500000, "default": 50000, "description": "characters returned in this response; larger windows can page beyond the default 50000" }
             }
         },
         "FetchBatchRequest": {
@@ -613,6 +628,38 @@ fn request_schemas() -> serde_json::Value {
                 "urls": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 20, "description": "up to 10 URLs without a provider key, 20 with one; one dead URL never fails the batch" },
                 "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "same semantics as /v1/research/fetch" },
                 "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 50 }
+            }
+        },
+        "BatchRequest": {
+            "type": "object",
+            "description": "Mixed batch. Use items for per-operation options, or the urls/queries shorthand. At most 20 total operations.",
+            "properties": {
+                "items": {
+                    "type": "array", "maxItems": 20,
+                    "items": {
+                        "type": "object",
+                        "description": "Exactly one of url or query. Search items accept the SearchRequest fields; URL items accept the FetchRequest fields.",
+                        "properties": {
+                            "url": { "type": "string" },
+                            "query": { "type": "string" },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                            "site": { "type": "string" },
+                            "sort": { "type": "string", "enum": ["relevance", "freshness"] },
+                            "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400 },
+                            "links": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                            "raw": { "type": "boolean" },
+                            "offset": { "type": "integer", "minimum": 0 },
+                            "max_chars": { "type": "integer", "minimum": 1, "maximum": 500000 }
+                        }
+                    }
+                },
+                "urls": { "type": "array", "items": { "type": "string" }, "description": "URL shorthand using the shared fetch defaults" },
+                "queries": { "type": "array", "items": { "type": "string" }, "description": "query shorthand using default search options" },
+                "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400 },
+                "links": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                "raw": { "type": "boolean", "default": false },
+                "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                "max_chars": { "type": "integer", "minimum": 1, "maximum": 500000, "default": 50000 }
             }
         },
         "EvidenceManualRequest": {
@@ -845,12 +892,12 @@ fn response_schemas_research() -> serde_json::Value {
     json!({
         "SearchResultItem": {
             "type": "object",
-            "required": ["url", "title", "snippet"],
+            "required": ["url", "title", "snippet", "published_at"],
             "properties": {
                 "url": { "type": "string" },
                 "title": { "type": "string" },
                 "snippet": { "type": "string" },
-                "published_at": { "type": "string", "description": "tanggal publikasi bila diketahui penyedia" },
+                "published_at": { "type": "string", "nullable": true, "description": "publication time when the provider knows it; always present, null when unknown" },
                 "acquired_at": { "type": "string", "description": "when the provider acquired its copy — the honest age of the snippet, and what indexed_after/indexed_before filter on" }
             }
         },
@@ -890,34 +937,46 @@ fn response_schemas_research() -> serde_json::Value {
         },
         "FetchPage": {
             "type": "object",
-            "required": ["provider", "url", "markdown", "truncated", "cached"],
+            "required": ["provider", "url", "truncated", "cached", "offset", "max_chars"],
             "properties": {
                 "provider": { "type": "string" },
                 "url": { "type": "string" },
                 "final_url": { "type": "string", "description": "URL akhir setelah redirect, bila upstream melaporkan" },
                 "title": { "type": "string" },
-                "markdown": { "type": "string" },
+                "markdown": { "type": "string", "description": "extracted markdown; omitted on raw responses" },
+                "body": { "type": "string", "description": "untouched target body for raw:true" },
+                "status": { "type": "integer", "description": "target HTTP status for raw:true" },
+                "headers": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } }, "description": "target response headers for raw:true; lowercase names, separate values" },
                 "truncated": { "type": "boolean", "nullable": true },
                 "cached": { "type": "boolean" },
                 "links": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "text": { "type": "string" } } }, "description": "the page's own links as the provider reported them; the key is absent on cache hits, so a caller that needs links sends max_age_s: 0" },
-                "total_chars": { "type": "integer", "description": "page length before max_chars; equal to the markdown length when nothing was cut; absent on cache hits" },
+                "total_chars": { "type": "integer", "description": "page length before max_chars; equal to the markdown length when nothing was cut; absent on cache hits and incomplete raw reads" },
+                "offset": { "type": "integer" },
+                "max_chars": { "type": "integer" },
+                "next_offset": { "type": "integer", "description": "offset for the next page when truncated is true" },
                 "published_at": { "type": "string", "nullable": true, "description": "absent on cache hits" },
                 "evidence_id": { "type": "string", "description": "evidence penuh yang otomatis tersimpan (absen bila tidak bisa disimpan)" }
             }
         },
         "FetchResponse": {
             "type": "object",
-            "required": ["provider", "url", "markdown", "truncated", "cached", "request_id"],
+            "required": ["provider", "url", "truncated", "cached", "offset", "max_chars", "request_id"],
             "properties": {
                 "provider": { "type": "string" },
                 "url": { "type": "string" },
                 "final_url": { "type": "string", "description": "URL akhir setelah redirect, bila upstream melaporkan" },
                 "title": { "type": "string" },
-                "markdown": { "type": "string" },
+                "markdown": { "type": "string", "description": "extracted markdown; omitted on raw responses" },
+                "body": { "type": "string", "description": "untouched target body for raw:true" },
+                "status": { "type": "integer", "description": "target HTTP status for raw:true" },
+                "headers": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } }, "description": "target response headers for raw:true; lowercase names, separate values" },
                 "truncated": { "type": "boolean", "nullable": true },
                 "cached": { "type": "boolean" },
                 "links": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "text": { "type": "string" } } }, "description": "the page's own links as the provider reported them; the key is absent on cache hits, so a caller that needs links sends max_age_s: 0" },
-                "total_chars": { "type": "integer", "description": "page length before max_chars; equal to the markdown length when nothing was cut; absent on cache hits" },
+                "total_chars": { "type": "integer", "description": "page length before max_chars; equal to the markdown length when nothing was cut; absent on cache hits and incomplete raw reads" },
+                "offset": { "type": "integer" },
+                "max_chars": { "type": "integer" },
+                "next_offset": { "type": "integer", "description": "offset for the next page when truncated is true" },
                 "published_at": { "type": "string", "nullable": true, "description": "absent on cache hits" },
                 "evidence_id": { "type": "string", "description": "evidence penuh yang otomatis tersimpan (absen bila tidak bisa disimpan)" },
                 "request_id": { "type": "string", "format": "uuid" }
@@ -937,6 +996,37 @@ fn response_schemas_research() -> serde_json::Value {
                             "url": { "type": "string" },
                             "page": { "$ref": "#/components/schemas/FetchPage", "description": "present when the page was fetched; a batch item carries no request_id of its own" },
                             "error": { "type": "object", "properties": { "code": { "type": "string" }, "message": { "type": "string" } }, "description": "present when this URL failed; the rest of the batch still succeeded" }
+                        }
+                    }
+                },
+                "request_id": { "type": "string", "format": "uuid" }
+            }
+        },
+        "BatchResponse": {
+            "type": "object",
+            "required": ["results", "request_id"],
+            "properties": {
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["index", "kind"],
+                        "properties": {
+                            "index": { "type": "integer" },
+                            "kind": { "type": "string", "enum": ["search", "fetch", "invalid"] },
+                            "url": { "type": "string" },
+                            "query": { "type": "string" },
+                            "search": {
+                                "type": "object",
+                                "required": ["provider", "results"],
+                                "properties": {
+                                    "provider": { "type": "string" },
+                                    "results": { "type": "array", "items": { "$ref": "#/components/schemas/SearchResultItem" } }
+                                },
+                                "description": "search result for a query item; unlike the standalone endpoint it carries no request_id of its own"
+                            },
+                            "page": { "$ref": "#/components/schemas/FetchPage" },
+                            "error": { "type": "object", "properties": { "code": { "type": "string" }, "message": { "type": "string" } } }
                         }
                     }
                 },

@@ -1153,6 +1153,45 @@ impl Store {
             None,
             None,
             None,
+            false,
+        )
+        .map(|id| id.expect("non-watch evidence writes always produce an id"))
+    }
+
+    /// Fetch-save variant for generated metadata that must not overwrite a
+    /// caller correction on dedup refresh: `snippet` is written on insert
+    /// but preserved on update. Other fields keep normal evidence_put
+    /// semantics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evidence_put_preserving_snippet(
+        &self,
+        workspace: &str,
+        hashed_content: &str,
+        url: &str,
+        final_url: Option<&str>,
+        title: Option<&str>,
+        snippet: Option<&str>,
+        published_at: Option<&str>,
+        source: &str,
+        markdown: &str,
+        truncated: Option<bool>,
+    ) -> Result<String, String> {
+        self.evidence_put_inner(
+            workspace,
+            hashed_content,
+            url,
+            final_url,
+            title,
+            snippet,
+            published_at,
+            source,
+            markdown,
+            truncated,
+            None,
+            None,
+            None,
+            None,
+            true,
         )
         .map(|id| id.expect("non-watch evidence writes always produce an id"))
     }
@@ -1196,6 +1235,7 @@ impl Store {
             visibility,
             entity,
             None,
+            false,
         )
         .map(|id| id.expect("non-watch evidence writes always produce an id"))
     }
@@ -1240,6 +1280,44 @@ impl Store {
             None,
             None,
             None,
+            false,
+        )
+        .map(|id| id.expect("non-watch evidence writes always produce an id"))
+    }
+
+    /// Cache-hit variant with insert-only snippet semantics for generated
+    /// partial-window metadata; caller edits win on refresh.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evidence_put_preserving_fetch_time_and_snippet(
+        &self,
+        workspace: &str,
+        hashed_content: &str,
+        url: &str,
+        final_url: Option<&str>,
+        title: Option<&str>,
+        snippet: Option<&str>,
+        published_at: Option<&str>,
+        source: &str,
+        markdown: &str,
+        truncated: Option<bool>,
+        origin_fetched_at: i64,
+    ) -> Result<String, String> {
+        self.evidence_put_inner(
+            workspace,
+            hashed_content,
+            url,
+            final_url,
+            title,
+            snippet,
+            published_at,
+            source,
+            markdown,
+            truncated,
+            Some(origin_fetched_at),
+            None,
+            None,
+            None,
+            true,
         )
         .map(|id| id.expect("non-watch evidence writes always produce an id"))
     }
@@ -1267,6 +1345,7 @@ impl Store {
         visibility: Option<&str>,
         entity: Option<&str>,
         watch_link: Option<(&str, &str)>,
+        preserve_snippet_on_refresh: bool,
     ) -> Result<Option<String>, String> {
         let content_hash = Self::sha256_hex(hashed_content.as_bytes());
         let id = Self::evidence_id(workspace, &content_hash);
@@ -1348,7 +1427,10 @@ impl Store {
                 tx.execute(
                     "UPDATE evidence SET
                          title        = COALESCE(?1, title),
-                         snippet      = COALESCE(?2, snippet),
+                         snippet      = CASE
+                             WHEN ?12 THEN COALESCE(snippet, ?2)
+                             ELSE COALESCE(?2, snippet)
+                         END,
                          published_at = COALESCE(?3, published_at),
                          final_url    = COALESCE(?4, final_url),
                          source       = ?5,
@@ -1369,7 +1451,8 @@ impl Store {
                         now,
                         existing_id,
                         visibility,
-                        entity
+                        entity,
+                        preserve_snippet_on_refresh
                     ],
                 )
                 .map_err(|e| format!("evidence update failed: {}", e))?;
@@ -1459,6 +1542,7 @@ impl Store {
             None,
             None,
             Some((watch_id, item_key)),
+            false,
         )
     }
 

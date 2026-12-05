@@ -105,10 +105,16 @@ pub const FIRECRAWL_WAIT_FOR_MS: u32 = 5_000;
 /// connection before Firecrawl answers.
 pub const FIRECRAWL_CLIENT_TIMEOUT_SECS: u64 = 150;
 
-/// Fetch markdown is capped at 50,000 characters per page, the search
-/// provider's own HTTP default (`content.max_chars`). The previous 20,000
-/// cut long reference pages (RFCs, changelogs, docs indexes) in half.
+/// Fetch markdown defaults to 50,000 characters per page, the search
+/// provider's own HTTP default (`content.max_chars`). Callers can ask for
+/// a larger window; MAX_FETCH_CHARS bounds the total capture window
+/// (offset + max_chars) so one request cannot exhaust gateway memory.
 pub const MAX_MARKDOWN_CHARS: usize = 50_000;
+pub const MAX_FETCH_CHARS: usize = 500_000;
+/// Direct raw fetch client timeout. Slow upstreams may still time out,
+/// but HTTP error responses are returned as soon as they arrive rather
+/// than falling through to the scraper retry path.
+pub const DIRECT_FETCH_TIMEOUT_SECS: u64 = 10;
 
 /// Most links the provider returns per page (`content.links` range is
 /// 1..=1,000). Requested on every fetch so callers can follow nav and
@@ -629,7 +635,7 @@ impl SearchProviderClient {
                 .max_age_hours
                 .map(|max_age_hours| ProviderFetchRetrieval { max_age_hours }),
         };
-        let out: UpstreamOutcome<ProviderFetchResponse> = send_json(
+        let out: UpstreamOutcome<ProviderFetchResponse> = send_json_reading_errors(
             &self.http,
             &self.url(SEARCH_PUBLIC_FETCH_PATH),
             self.public_headers(),
@@ -656,7 +662,7 @@ impl SearchProviderClient {
                 .max_age_hours
                 .map(|max_age_hours| ProviderFetchRetrieval { max_age_hours }),
         };
-        let out: UpstreamOutcome<ProviderFetchResponse> = send_json(
+        let out: UpstreamOutcome<ProviderFetchResponse> = send_json_reading_errors(
             &self.http_keyed,
             &self.url(SEARCH_KEYED_FETCH_PATH),
             self.keyed_headers(),
@@ -1142,6 +1148,125 @@ fn encode_seg(raw: &str) -> String {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Direct raw HTTP client (raw:true fetch lane)
+// ---------------------------------------------------------------------------
+
+/// One raw HTTP response. The body is bounded by the caller's pagination
+/// window before it is materialized; no API key or agent credential is
+/// ever sent on this lane.
+#[derive(Debug)]
+pub struct DirectHttpResponse {
+    pub status: u16,
+    pub headers: BTreeMap<String, Vec<String>>,
+    pub body: Vec<u8>,
+    /// True when the bounded read stopped before the upstream body ended.
+    pub body_incomplete: bool,
+}
+
+pub struct DirectFetchClient {
+    http: reqwest::Client,
+}
+
+impl DirectFetchClient {
+    fn builder() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(DIRECT_FETCH_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("SIERA-Research-Gateway/0.2")
+    }
+
+    pub fn new() -> Self {
+        Self {
+            http: Self::builder().build().expect("reqwest direct client"),
+        }
+    }
+
+    /// GET one URL without following redirects. Redirects are followed by
+    /// the core layer so every hop passes the same public-target check as
+    /// the original URL. When `pinned_addrs` is present it is the exact
+    /// validated DNS answer set for this hop; building a pinned client for
+    /// the request closes the DNS-check/connect time-of-check/time-of-use
+    /// gap while preserving the URL host for Host and TLS SNI.
+    pub async fn get(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        pinned_addrs: Option<&[std::net::SocketAddr]>,
+    ) -> UpstreamOutcome<DirectHttpResponse> {
+        use futures_util::StreamExt;
+
+        let pinned_client;
+        let client = if let Some(addrs) = pinned_addrs {
+            let host = reqwest::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string));
+            let Some(host) = host else {
+                return UpstreamOutcome::Transport("invalid direct fetch URL".to_string());
+            };
+            pinned_client = Self::builder()
+                .resolve_to_addrs(&host, addrs)
+                .build()
+                .expect("reqwest pinned direct client");
+            &pinned_client
+        } else {
+            &self.http
+        };
+
+        let resp = match client
+            .get(url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) if e.is_timeout() => return UpstreamOutcome::Timeout,
+            Err(e) => return UpstreamOutcome::Transport(e.to_string()),
+        };
+        let status = resp.status().as_u16();
+        let mut headers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, value) in resp.headers() {
+            headers
+                .entry(name.as_str().to_ascii_lowercase())
+                .or_default()
+                .push(String::from_utf8_lossy(value.as_bytes()).into_owned());
+        }
+        let mut body = Vec::new();
+        let mut stream = resp.bytes_stream();
+        let mut body_incomplete = false;
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(e) if e.is_timeout() => return UpstreamOutcome::Timeout,
+                Err(e) => return UpstreamOutcome::Transport(e.to_string()),
+            };
+            let remaining = max_bytes.saturating_sub(body.len());
+            if remaining == 0 {
+                body_incomplete = true;
+                break;
+            }
+            if chunk.len() > remaining {
+                body.extend_from_slice(&chunk[..remaining]);
+                body_incomplete = true;
+                break;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        UpstreamOutcome::Ok(DirectHttpResponse {
+            status,
+            headers,
+            body,
+            body_incomplete,
+        })
+    }
+}
+
+impl Default for DirectFetchClient {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 // ---------------------------------------------------------------------------

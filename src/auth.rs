@@ -320,6 +320,12 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
             "/v1/research/fetch/batch",
             axum::routing::post(crate::handle_fetch_batch),
         )
+        // Mixed batch lane: up to 20 independent fetch/search operations
+        // in one authenticated call, with per-item errors.
+        .route(
+            "/v1/research/batch",
+            axum::routing::post(crate::handle_batch),
+        )
         // AIsa search provider (review/complaint discovery via AIsa's
         // search passthrough) — same auth middleware + request_id /
         // error shape; per-agent daily cap + global caps enforced in
