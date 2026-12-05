@@ -1368,12 +1368,16 @@ fn cache_page(deps: &Deps<'_>, hash: &str, outcome: &FetchOutcome) {
 /// Short pages are adequate when the provider's own `total_chars` says
 /// nothing was cut; the 200-character floor stays for responses that do
 /// not report `total_chars`.
-fn page_is_adequate(page: &Page) -> bool {
+fn page_is_adequate(page: &Page, capture_chars: u32) -> bool {
     let len = page.content.trim().chars().count();
     if len == 0 {
         return false;
     }
-    if len >= MIN_ADEQUATE_CHARS {
+    // A caller-requested small window is not provider thinness. When the
+    // capture fills that window, it is adequate for the request even if the
+    // source page continues beyond it.
+    let adequacy_floor = (MIN_ADEQUATE_CHARS as u64).min(u64::from(capture_chars)) as usize;
+    if len >= adequacy_floor {
         return true;
     }
     match page.total_chars {
@@ -1766,7 +1770,10 @@ async fn fetch_uncached(
     }
 
     // 5. Is the search provider content adequate?
-    let adequate = page.as_ref().map(page_is_adequate).unwrap_or(false);
+    let adequate = page
+        .as_ref()
+        .map(|page| page_is_adequate(page, window.capture_chars))
+        .unwrap_or(false);
 
     if adequate {
         let page = page.expect("adequate implies a page");
@@ -4111,7 +4118,22 @@ mod tests {
             published_at: None,
             links: Vec::new(),
         };
-        assert!(page_is_adequate(&page));
+        assert!(page_is_adequate(&page, MAX_MARKDOWN_CHARS as u32));
+    }
+
+    #[test]
+    fn caller_sized_small_window_is_not_treated_as_thin_content() {
+        let page = Page {
+            provider: "search-public".into(),
+            final_url: None,
+            title: None,
+            content: "1234567890".into(),
+            truncated: true,
+            total_chars: Some(10_000),
+            published_at: None,
+            links: Vec::new(),
+        };
+        assert!(page_is_adequate(&page, 10));
     }
 
     /// Without the provider's own length the old floor still applies: a
@@ -4128,7 +4150,7 @@ mod tests {
             published_at: None,
             links: Vec::new(),
         };
-        assert!(!page_is_adequate(&page));
+        assert!(!page_is_adequate(&page, MAX_MARKDOWN_CHARS as u32));
     }
 
     #[test]
@@ -4143,7 +4165,7 @@ mod tests {
             published_at: None,
             links: Vec::new(),
         };
-        assert!(!page_is_adequate(&page));
+        assert!(!page_is_adequate(&page, MAX_MARKDOWN_CHARS as u32));
     }
 
     /// A page the provider cut short is incomplete even when its own length
@@ -4160,7 +4182,7 @@ mod tests {
             published_at: None,
             links: Vec::new(),
         };
-        assert!(!page_is_adequate(&page));
+        assert!(!page_is_adequate(&page, MAX_MARKDOWN_CHARS as u32));
     }
 
     #[test]
