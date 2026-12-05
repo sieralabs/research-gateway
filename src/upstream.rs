@@ -170,9 +170,9 @@ fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
         .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
-/// Read a small optional error JSON body without letting a stalled or
-/// oversized error response delay consumers that only need the status.
-async fn error_body_json(resp: reqwest::Response) -> Option<serde_json::Value> {
+/// Read a small optional error JSON body with a lane-specific bound so a
+/// stalled or oversized error response cannot dominate the failure path.
+async fn error_body_json(resp: reqwest::Response, wait: Duration) -> Option<serde_json::Value> {
     use futures_util::StreamExt;
 
     let read = async move {
@@ -191,10 +191,7 @@ async fn error_body_json(resp: reqwest::Response) -> Option<serde_json::Value> {
         }
         serde_json::from_slice::<serde_json::Value>(&bytes[..bytes.len().min(16 * 1024)]).ok()
     };
-    tokio::time::timeout(Duration::from_millis(750), read)
-        .await
-        .ok()
-        .flatten()
+    tokio::time::timeout(wait, read).await.ok().flatten()
 }
 
 async fn send_json_impl<T: DeserializeOwned>(
@@ -202,7 +199,7 @@ async fn send_json_impl<T: DeserializeOwned>(
     url: &str,
     headers: reqwest::header::HeaderMap,
     body: &impl Serialize,
-    read_error_body: bool,
+    error_body_wait: Option<Duration>,
 ) -> UpstreamOutcome<T> {
     let resp = match http.post(url).headers(headers).json(body).send().await {
         Ok(r) => r,
@@ -218,10 +215,9 @@ async fn send_json_impl<T: DeserializeOwned>(
         return UpstreamOutcome::QuotaExhausted;
     }
     if !(200..300).contains(&status) {
-        let error = if read_error_body {
-            error_body_json(resp).await
-        } else {
-            None
+        let error = match error_body_wait {
+            Some(wait) => error_body_json(resp, wait).await,
+            None => None,
         };
         return UpstreamOutcome::Status { status, error };
     }
@@ -241,18 +237,42 @@ pub(crate) async fn send_json<T: DeserializeOwned>(
     headers: reqwest::header::HeaderMap,
     body: &impl Serialize,
 ) -> UpstreamOutcome<T> {
-    send_json_impl(http, url, headers, body, false).await
+    send_json_impl(http, url, headers, body, None).await
 }
 
-/// Extraction can turn provider target errors into per-URL rows, so only
-/// that lane pays the bounded cost of reading optional error details.
+/// Extraction can turn provider target errors into per-URL rows, so that
+/// lane preserves enough time to read the details used for classification.
 async fn send_json_reading_errors<T: DeserializeOwned>(
     http: &reqwest::Client,
     url: &str,
     headers: reqwest::header::HeaderMap,
     body: &impl Serialize,
 ) -> UpstreamOutcome<T> {
-    send_json_impl(http, url, headers, body, true).await
+    send_json_reading_errors_with_timeout(http, url, headers, body, Duration::from_millis(750))
+        .await
+}
+
+/// Plain fetch only uses the status for control flow; a missing optional
+/// detail body degrades the message, never the retry/fallback decision.
+/// Cap that read tighter than extraction, where the body classifies errors.
+async fn send_json_reading_error_status<T: DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    body: &impl Serialize,
+) -> UpstreamOutcome<T> {
+    send_json_reading_errors_with_timeout(http, url, headers, body, Duration::from_millis(250))
+        .await
+}
+
+async fn send_json_reading_errors_with_timeout<T: DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    body: &impl Serialize,
+    error_body_wait: Duration,
+) -> UpstreamOutcome<T> {
+    send_json_impl(http, url, headers, body, Some(error_body_wait)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -338,7 +358,7 @@ pub struct ProviderSearchItem {
     pub url: String,
     #[serde(default)]
     pub snippet: String,
-    #[serde(default)]
+    #[serde(default, alias = "publishedAt", alias = "published_date")]
     pub published_at: Option<String>,
     /// When the provider's copy of the page was acquired. This is what
     /// `indexed_after` / `indexed_before` filter on, and it is the only
@@ -635,7 +655,7 @@ impl SearchProviderClient {
                 .max_age_hours
                 .map(|max_age_hours| ProviderFetchRetrieval { max_age_hours }),
         };
-        let out: UpstreamOutcome<ProviderFetchResponse> = send_json_reading_errors(
+        let out: UpstreamOutcome<ProviderFetchResponse> = send_json_reading_error_status(
             &self.http,
             &self.url(SEARCH_PUBLIC_FETCH_PATH),
             self.public_headers(),
@@ -662,7 +682,7 @@ impl SearchProviderClient {
                 .max_age_hours
                 .map(|max_age_hours| ProviderFetchRetrieval { max_age_hours }),
         };
-        let out: UpstreamOutcome<ProviderFetchResponse> = send_json_reading_errors(
+        let out: UpstreamOutcome<ProviderFetchResponse> = send_json_reading_error_status(
             &self.http_keyed,
             &self.url(SEARCH_KEYED_FETCH_PATH),
             self.keyed_headers(),

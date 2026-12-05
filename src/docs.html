@@ -159,6 +159,24 @@ memiliki cache — selalu query upstream):</p>
 
 <p>Respons fetch membawa <code>cached:true/false</code> sehingga Anda tahu asalnya.</p>
 
+
+<h2>5a. Pagination and Link headers</h2>
+
+<p>When another page is known, successful search and fetch responses carry an
+HTTP <code>Link</code> header with <code>rel="next"</code>, for example
+<code>&lt;/v1/research/fetch?offset=50000&amp;max_chars=50000&gt;; rel="next"</code>.
+Because these endpoints use JSON POST bodies, the target is a continuation
+descriptor, not a GET URL: repeat the original request body with the encoded
+pagination fields changed. Fetch pagination is in characters
+(<code>offset</code>, <code>max_chars</code>); search pagination is in results
+(<code>offset</code>, <code>limit</code>; <code>offset</code> is capped at 50).
+Batch responses may contain several comma-separated link-values; their
+<code>item=N</code> parameter identifies the zero-based batch item. The
+<code>urls</code> and <code>queries</code> shorthand cannot carry a search
+cursor; continue a search item in <code>items</code> form with its own
+<code>offset</code>. Fetch capture is bounded at 500,000 characters, so a
+missing link is not proof that content beyond that boundary does not exist.</p>
+
 <h2>6. Daftar endpoint</h2>
 
 <table>
@@ -166,9 +184,9 @@ memiliki cache — selalu query upstream):</p>
   <tr><td>GET <code>/healthz</code></td><td>—</td><td><code>{"status":"ok"}</code> (tanpa auth, tanpa request_id)</td></tr>
   <tr><td>GET <code>/docs</code></td><td>—</td><td>Halaman ini (tanpa auth)</td></tr>
   <tr><td>GET <code>/openapi.json</code></td><td>—</td><td>Spesifikasi OpenAPI 3.0 (tanpa auth)</td></tr>
-  <tr><td>POST <code>/v1/research/search</code></td><td><code>{query, limit?, site?, published_after?}</code></td><td><code>{provider, results[{url,title,snippet,published_at?}], request_id}</code> — hasil otomatis tersimpan sebagai evidence ringan</td></tr>
+  <tr><td>POST <code>/v1/research/search</code></td><td><code>{query, limit?, offset?, site?, published_after?}</code></td><td><code>{provider, results[{url,title,snippet,published_at}], offset, limit, next_offset?, request_id}</code> — hasil otomatis tersimpan sebagai evidence ringan</td></tr>
   <tr><td>POST <code>/v1/research/aisa/search</code></td><td><code>{query, limit?}</code></td><td><code>{provider:"aisa-search", query, results[{url,title,snippet,score?}], cost_usd, cost_known, lookups_today, daily_cap, request_id}</code> — pencarian web ber-sitasi via AIsa untuk review/keluhan pengguna; hasil tersimpan sebagai evidence ringan; cap per-agen 50 lookup/hari diterapkan</td></tr>
-  <tr><td>POST <code>/v1/research/fetch</code></td><td><code>{url, max_age_s?}</code></td><td><code>{provider, url, final_url?, title?, markdown, truncated, cached, evidence_id?, request_id}</code></td></tr>
+  <tr><td>POST <code>/v1/research/fetch</code></td><td><code>{url, max_age_s?, links?, raw?, offset?, max_chars?}</code></td><td><code>{provider, url, final_url?, title?, markdown, truncated, cached, offset, max_chars, next_offset?, evidence_id?, request_id}</code>; with <code>raw:true</code>, content is instead <code>{body,status,headers}</code> and <code>markdown</code> is omitted</td></tr>
   <tr><td>GET <code>/v1/research/metrics</code></td><td>—</td><td>Metrik rute 7 hari + status kunci Firecrawl + kredit per agen</td></tr>
   <tr><td>GET <code>/v1/research/evidence</code></td><td>query <code>workspace?, limit?, since?</code></td><td><code>{workspace, total, evidence[], request_id}</code> (baris ringan, terbaru dulu)</td></tr>
   <tr><td>POST <code>/v1/research/evidence</code></td><td><code>{url, title?, snippet?, markdown?, source?}</code></td><td><code>{id, request_id}</code> — upload manual (markdown dipotong di 20.000 karakter)</td></tr>

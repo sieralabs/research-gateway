@@ -358,7 +358,16 @@ pub(crate) async fn handle_search(State(state): State<Arc<AppState>>, req: Reque
         .metrics
         .record_latency(metrics::ROUTE_SEARCH, started.elapsed().as_micros() as u64);
     match result {
-        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Ok(outcome) => {
+            let links = outcome
+                .next_offset
+                .map(|next| {
+                    search_pagination_link("/v1/research/search", None, next, outcome.limit)
+                })
+                .into_iter()
+                .collect();
+            ok_with_pagination_links(&ctx.request_id, &outcome, links)
+        }
         Err(e) => {
             if matches!(e, core::CoreError::RateLimited { .. }) {
                 state.metrics.record_agent_429(metrics::ROUTE_SEARCH);
@@ -394,7 +403,16 @@ pub(crate) async fn handle_fetch(State(state): State<Arc<AppState>>, req: Reques
         .metrics
         .record_latency(metrics::ROUTE_FETCH, started.elapsed().as_micros() as u64);
     match result {
-        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Ok(outcome) => {
+            let links = outcome
+                .next_offset
+                .map(|next| {
+                    fetch_pagination_link("/v1/research/fetch", None, next, outcome.max_chars)
+                })
+                .into_iter()
+                .collect();
+            ok_with_pagination_links(&ctx.request_id, &outcome, links)
+        }
         Err(e) => {
             if matches!(e, core::CoreError::RateLimited { .. }) {
                 state.metrics.record_agent_429(metrics::ROUTE_FETCH);
@@ -437,7 +455,25 @@ pub(crate) async fn handle_fetch_batch(
         .metrics
         .record_latency(metrics::ROUTE_FETCH, started.elapsed().as_micros() as u64);
     match result {
-        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Ok(outcome) => {
+            let links = outcome
+                .results
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    let page = item.page.as_ref()?;
+                    page.next_offset.map(|next| {
+                        fetch_pagination_link(
+                            "/v1/research/fetch/batch",
+                            Some(index),
+                            next,
+                            page.max_chars,
+                        )
+                    })
+                })
+                .collect();
+            ok_with_pagination_links(&ctx.request_id, &outcome, links)
+        }
         Err(e) => {
             if matches!(e, core::CoreError::RateLimited { .. }) {
                 state.metrics.record_agent_429(metrics::ROUTE_FETCH);
@@ -476,7 +512,32 @@ pub(crate) async fn handle_batch(State(state): State<Arc<AppState>>, req: Reques
         .metrics
         .record_latency(metrics::ROUTE_FETCH, started.elapsed().as_micros() as u64);
     match result {
-        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Ok(outcome) => {
+            let mut links = Vec::new();
+            for item in &outcome.results {
+                if let Some(page) = &item.page {
+                    if let Some(next) = page.next_offset {
+                        links.push(fetch_pagination_link(
+                            "/v1/research/batch",
+                            Some(item.index),
+                            next,
+                            page.max_chars,
+                        ));
+                    }
+                }
+                if let Some(search) = &item.search {
+                    if let Some(next) = search.next_offset {
+                        links.push(search_pagination_link(
+                            "/v1/research/batch",
+                            Some(item.index),
+                            next,
+                            search.limit,
+                        ));
+                    }
+                }
+            }
+            ok_with_pagination_links(&ctx.request_id, &outcome, links)
+        }
         Err(e) => {
             if matches!(e, core::CoreError::RateLimited { .. }) {
                 state.metrics.record_agent_429(metrics::ROUTE_FETCH);
@@ -1495,6 +1556,55 @@ fn ok_with_request_id<T: serde::Serialize>(request_id: &str, outcome: &T) -> Res
         map.insert("request_id".into(), json!(request_id));
     }
     (StatusCode::OK, Json(body)).into_response()
+}
+
+/// 200 response plus one HTTP Link header containing pagination
+/// continuations. The comma-joined form is the standard representation of
+/// multiple link-values in one header field.
+fn ok_with_pagination_links<T: serde::Serialize>(
+    request_id: &str,
+    outcome: &T,
+    links: Vec<String>,
+) -> Response {
+    let mut resp = ok_with_request_id(request_id, outcome);
+    if !links.is_empty() {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&links.join(", ")) {
+            resp.headers_mut().insert(axum::http::header::LINK, value);
+        }
+    }
+    resp
+}
+
+/// Pagination link targets are continuation descriptors for this POST API,
+/// not independently dereferenceable GET URLs: repeat the original JSON POST
+/// body with the encoded pagination fields changed. Batch descriptors carry
+/// the zero-based item index so one batch response can expose several next
+/// pages without ambiguity.
+fn fetch_pagination_link(
+    path: &str,
+    item: Option<usize>,
+    next_offset: u64,
+    max_chars: u32,
+) -> String {
+    let item = item
+        .map(|index| format!("item={}&", index))
+        .unwrap_or_default();
+    let capacity = (crate::upstream::MAX_FETCH_CHARS as u64).saturating_sub(next_offset);
+    let max_chars = (max_chars as u64).min(capacity);
+    format!(
+        "<{}?{}offset={}&max_chars={}>; rel=\"next\"",
+        path, item, next_offset, max_chars
+    )
+}
+
+fn search_pagination_link(path: &str, item: Option<usize>, next_offset: u64, limit: u32) -> String {
+    let item = item
+        .map(|index| format!("item={}&", index))
+        .unwrap_or_default();
+    format!(
+        "<{}?{}offset={}&limit={}>; rel=\"next\"",
+        path, item, next_offset, limit
+    )
 }
 
 /// Same shape as `ok_with_request_id`, but marked not cacheable: these
@@ -5569,8 +5679,6 @@ Both redirect destinations serve these words.",
                 );
             }
             let cap = body["content"]["max_chars"].as_u64().unwrap_or(50_000) as usize;
-            let source = "0123456789abcdef".repeat(80);
-            let source_len = source.chars().count() as u64;
             let results = body["urls"]
                 .as_array()
                 .cloned()
@@ -5586,6 +5694,12 @@ Both redirect destinations serve these words.",
                             "message": "The page no longer exists at this URL"
                         })
                     } else {
+                        let source = if url.contains("huge.example") {
+                            "0123456789abcdef".repeat(4_000)
+                        } else {
+                            "0123456789abcdef".repeat(80)
+                        };
+                        let source_len = source.chars().count() as u64;
                         let content: String = source.chars().take(cap).collect();
                         serde_json::json!({
                             "url": url,
@@ -5616,43 +5730,50 @@ Both redirect destinations serve these words.",
             axum::extract::State(state): axum::extract::State<FeatureProviderState>,
             axum::Json(body): axum::Json<serde_json::Value>,
         ) -> axum::Json<serde_json::Value> {
+            let max_results = body["max_results"].as_u64().unwrap_or(10) as usize;
             state
                 .search_bodies
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(body);
-            axum::Json(serde_json::json!({
-                "results": [
-                    {
-                        "title": "new matching",
-                        "url": "https://example.com/list/cs.AI/new",
-                        "snippet": "new matching result",
-                        "published_at": "2026-01-03T00:00:00Z",
-                        "acquired_at": "2026-01-03T01:00:00Z"
-                    },
-                    {
-                        "title": "newer wrong path",
-                        "url": "https://example.com/other/newer",
-                        "snippet": "wrong path",
-                        "published_at": "2026-01-04T00:00:00Z",
-                        "acquired_at": "2026-01-04T01:00:00Z"
-                    },
-                    {
-                        "title": "older matching subdomain",
-                        "url": "https://docs.example.com/list/cs.AI/older",
-                        "snippet": "older matching result",
-                        "published_at": "2026-01-02T00:00:00Z",
-                        "acquired_at": "2026-01-02T01:00:00Z"
-                    },
-                    {
-                        "title": "undated matching",
-                        "url": "https://example.com/list/cs.AI/undated",
-                        "snippet": "undated matching result",
-                        "published_at": null,
-                        "acquired_at": "2026-01-05T01:00:00Z"
-                    }
-                ]
-            }))
+            let results = serde_json::json!([
+                {
+                    "title": "new matching",
+                    "url": "https://example.com/list/cs.AI/new",
+                    "snippet": "new matching result",
+                    "published_date": "2026-01-03T00:00:00Z",
+                    "acquired_at": "2026-01-03T01:00:00Z"
+                },
+                {
+                    "title": "newer wrong path",
+                    "url": "https://example.com/other/newer",
+                    "snippet": "wrong path",
+                    "published_at": "2026-01-04T00:00:00Z",
+                    "acquired_at": "2026-01-04T01:00:00Z"
+                },
+                {
+                    "title": "older matching subdomain",
+                    "url": "https://docs.example.com/list/cs.AI/older",
+                    "snippet": "older matching result",
+                    "published_at": "2026-01-02T00:00:00Z",
+                    "acquired_at": "2026-01-02T01:00:00Z"
+                },
+                {
+                    "title": "undated matching",
+                    "url": "https://example.com/list/cs.AI/undated",
+                    "snippet": "undated matching result",
+                    "published_at": null,
+                    "acquired_at": "2026-01-05T01:00:00Z"
+                }
+            ]);
+            let results = results
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .take(max_results)
+                .collect::<Vec<_>>();
+            axum::Json(serde_json::json!({ "results": results }))
         }
 
         let app = axum::Router::new()
@@ -5811,6 +5932,12 @@ Both redirect destinations serve these words.",
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::LINK)
+                .and_then(|v| v.to_str().ok()),
+            Some("</v1/research/fetch?offset=35&max_chars=25>; rel=\"next\"")
+        );
         let body: serde_json::Value = resp.json().await.unwrap();
         let markdown = body["markdown"].as_str().unwrap_or("");
         assert_eq!(markdown.chars().count(), 25);
@@ -5821,6 +5948,43 @@ Both redirect destinations serve these words.",
         let captured = provider.fetch_bodies.lock().unwrap().clone();
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0]["content"]["max_chars"], serde_json::json!(35));
+    }
+
+    #[tokio::test]
+    async fn fetch_batch_exposes_per_item_pagination_links() {
+        let provider = spawn_feature_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider.base).await;
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1/research/fetch/batch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({"urls": ["https://huge.example/page"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::LINK)
+                .and_then(|v| v.to_str().ok()),
+            Some("</v1/research/fetch/batch?item=0&offset=50000&max_chars=50000>; rel=\"next\"")
+        );
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["results"][0]["page"]["next_offset"],
+            serde_json::json!(50_000)
+        );
+    }
+
+    #[test]
+    fn fetch_pagination_link_clamps_the_final_window_to_the_capture_cap() {
+        assert_eq!(
+            fetch_pagination_link("/v1/research/fetch", None, 300_000, 300_000),
+            "</v1/research/fetch?offset=300000&max_chars=200000>; rel=\"next\""
+        );
+        assert_eq!(
+            fetch_pagination_link("/v1/research/fetch", None, 50_000, 50_000),
+            "</v1/research/fetch?offset=50000&max_chars=50000>; rel=\"next\""
+        );
     }
 
     #[tokio::test]
@@ -5864,6 +6028,63 @@ Both redirect destinations serve these words.",
             captured[0]["site"],
             serde_json::json!("example.com/list/cs.AI")
         );
+    }
+
+    #[tokio::test]
+    async fn search_pages_results_and_exposes_link_only_when_next_exists() {
+        let provider = spawn_feature_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider.base).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/search", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({"query": "machine learning", "limit": 2}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::LINK)
+                .and_then(|v| v.to_str().ok()),
+            Some("</v1/research/search?offset=2&limit=2>; rel=\"next\"")
+        );
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["results"].as_array().unwrap().len(), 2);
+        assert_eq!(body["offset"], serde_json::json!(0));
+        assert_eq!(body["next_offset"], serde_json::json!(2));
+
+        let resp = client
+            .post(format!("{}/v1/research/search", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({"query": "machine learning", "limit": 2, "offset": 2}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(resp.headers().get(axum::http::header::LINK).is_none());
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["results"].as_array().unwrap().len(), 2);
+        assert_eq!(body["offset"], serde_json::json!(2));
+        assert!(body.get("next_offset").is_none());
+
+        // A continuation near the end of the provider window is valid even
+        // when fewer than `limit` slots remain; it simply returns a short or
+        // empty final page.
+        let resp = client
+            .post(format!("{}/v1/research/search", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({"query": "machine learning", "limit": 10, "offset": 45}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["offset"], serde_json::json!(45));
+
+        let captured = provider.search_bodies.lock().unwrap().clone();
+        assert_eq!(captured[0]["max_results"], serde_json::json!(50));
+        assert_eq!(captured[1]["max_results"], serde_json::json!(50));
     }
 
     #[tokio::test]
@@ -5942,6 +6163,16 @@ Both redirect destinations serve these words.",
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let link = resp
+            .headers()
+            .get(axum::http::header::LINK)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            link.contains("</v1/research/batch?item=1&offset=20&max_chars=10>; rel=\"next\""),
+            "Link: {}",
+            link
+        );
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["results"].as_array().unwrap().len(), 3);
         assert_eq!(body["results"][0]["kind"], serde_json::json!("search"));
