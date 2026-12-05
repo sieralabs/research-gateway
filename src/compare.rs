@@ -1840,10 +1840,15 @@ async fn persist_watch_for_monitor(
         Ok(row) => Ok(deps.store.watch_get(deps.agent, &row.id).unwrap_or(row)),
         Err(e) => {
             if let Some(existing) = deps.store.watch_by_monitor(deps.agent, &monitor.id) {
+                drop_pending_create(deps, idempotency_key);
                 return Ok(existing);
             }
             if let Some(existing) = deps.store.watch_by_logical(deps.agent, logical_key) {
                 cleanup_unstored_monitor(deps, &monitor.id).await;
+                // The duplicate monitor is either gone or queued in
+                // watch_orphans, so this operation no longer needs its
+                // metadata reservation.
+                drop_pending_create(deps, idempotency_key);
                 if existing.status == "deleting" {
                     return Err(CoreError::Conflict(
                         "this watch is being deleted; retry the create after the delete finishes"
@@ -1973,18 +1978,7 @@ async fn resolve_pending_watch_create(
         &pending.idempotency_key,
     )
     .await;
-    match stored {
-        Ok(row) => {
-            drop_pending_create(deps, &pending.idempotency_key);
-            Ok(Some(row))
-        }
-        Err(e) => {
-            // persist_watch_for_monitor has either deleted the monitor or
-            // queued that delete in watch_orphans, so the uncertainty is resolved.
-            drop_pending_create(deps, &pending.idempotency_key);
-            Err(e)
-        }
-    }
+    stored.map(Some)
 }
 
 /// Finish older uncertain creates before issuing a new one. If the provider
@@ -2087,17 +2081,8 @@ pub async fn watch_create(
             "the provider created a monitor without an id",
         ));
     }
-    let stored = persist_watch_for_monitor(deps, &spec, &logical_key, &monitor, &key).await;
-    match stored {
-        Ok(row) => {
-            drop_pending_create(deps, &key);
-            Ok(watch_view(&row))
-        }
-        Err(e) => {
-            drop_pending_create(deps, &key);
-            Err(e)
-        }
-    }
+    let row = persist_watch_for_monitor(deps, &spec, &logical_key, &monitor, &key).await?;
+    Ok(watch_view(&row))
 }
 
 pub fn watch_list(deps: &Deps<'_>) -> WatchListOutcome {
@@ -2952,6 +2937,109 @@ mod tests {
             "no guessing when counts and URLs both disagree"
         );
     }
+    /// A failed orphan transition must leave the pending reservation in
+    /// place: once the transient store failure clears, the same operation can
+    /// recover the monitor instead of losing track of it.
+    #[tokio::test]
+    async fn failed_orphan_claim_keeps_the_pending_operation_recoverable() {
+        let path = std::env::temp_dir().join(format!(
+            "rgw-compare-orphan-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_watch_orphan_insert
+                 BEFORE INSERT ON watch_orphans
+                 BEGIN SELECT RAISE(ABORT, 'injected orphan failure'); END;",
+            )
+            .unwrap();
+        }
+
+        for i in 0..200 {
+            let result = store.watch_put(
+                "tester",
+                "page",
+                &format!("https://cap.example/{}", i),
+                &format!("logical-cap-{}", i),
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                &format!("mon-cap-{}", i),
+                "active",
+            );
+            if result.is_err() {
+                break;
+            }
+        }
+        assert!(matches!(
+            store
+                .watch_pending_get_or_put("tester", "logical-op", "op-key", "{}", "{}")
+                .unwrap(),
+            WatchCreateReservation::Pending(_, true)
+        ));
+
+        let search = SearchProviderClient::new(
+            "http://127.0.0.1:9".to_string(),
+            String::new(),
+            "test-key".to_string(),
+        );
+        let firecrawl = crate::upstream::FirecrawlClient::new(Vec::new());
+        let limits = crate::auth::UpstreamLimits::new();
+        let metrics = crate::metrics::Metrics::new();
+        let singleflight = crate::core::FetchFlight::new();
+        let deps = Deps {
+            search: &search,
+            firecrawl: &firecrawl,
+            store: &store,
+            limits: &limits,
+            metrics: &metrics,
+            singleflight: &singleflight,
+            agent: "tester",
+            enforce_public_targets: false,
+        };
+        let spec = watch_spec(&WatchCreateRequest {
+            kind: "page".to_string(),
+            url: Some("https://owned.example/pricing".to_string()),
+            ..WatchCreateRequest::default()
+        })
+        .unwrap();
+        let monitor = MonitorWire {
+            id: "mon-recoverable".to_string(),
+            status: Some("active".to_string()),
+        };
+
+        let err = persist_watch_for_monitor(&deps, &spec, "logical-op", &monitor, "op-key")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Conflict(_)));
+        assert!(store
+            .watch_pending_list("tester")
+            .iter()
+            .any(|p| p.idempotency_key == "op-key"));
+        assert!(store.watch_orphan_list("tester").is_empty());
+
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("DROP TRIGGER fail_watch_orphan_insert")
+                .unwrap();
+        }
+        for row in store.watch_list("tester") {
+            store.watch_delete("tester", &row.id).unwrap();
+        }
+
+        let row = persist_watch_for_monitor(&deps, &spec, "logical-op", &monitor, "op-key")
+            .await
+            .unwrap();
+        assert_eq!(row.monitor_id, "mon-recoverable");
+        assert!(store.watch_pending_list("tester").is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn flat_per_url_errors_keep_the_provider_code_and_message() {
         let err = error_of(&json!({
