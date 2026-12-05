@@ -5641,6 +5641,14 @@ impl Store {
         let tx = conn
             .transaction()
             .map_err(|e| format!("watch delete transaction failed: {}", e))?;
+        let logical_key: Option<String> = tx
+            .query_row(
+                "SELECT logical_key FROM watches WHERE id = ?1 AND workspace = ?2",
+                params![id, workspace],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("watch delete lookup failed: {}", e))?;
         let removed = tx
             .execute(
                 "DELETE FROM watches WHERE id = ?1 AND workspace = ?2",
@@ -5650,6 +5658,26 @@ impl Store {
         if removed > 0 {
             tx.execute("DELETE FROM watch_items WHERE watch_id = ?1", params![id])
                 .map_err(|e| format!("watch items delete failed: {}", e))?;
+            if let Some(logical_key) = logical_key.filter(|key| !key.contains("-legacy-")) {
+                let legacy_prefix = format!("{}-legacy-%", logical_key);
+                let survivor: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM watches
+                         WHERE workspace = ?1 AND logical_key LIKE ?2 AND status <> 'deleting'
+                         ORDER BY created_at, id LIMIT 1",
+                        params![workspace, legacy_prefix],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("watch legacy survivor lookup failed: {}", e))?;
+                if let Some(survivor_id) = survivor {
+                    tx.execute(
+                        "UPDATE watches SET logical_key = ?2 WHERE id = ?1",
+                        params![survivor_id, logical_key],
+                    )
+                    .map_err(|e| format!("watch legacy survivor promotion failed: {}", e))?;
+                }
+            }
         }
         tx.commit()
             .map_err(|e| format!("watch delete commit failed: {}", e))?;
@@ -6641,6 +6669,9 @@ mod tests {
         assert_eq!(old.logical_key, "dup-key");
         assert_eq!(dup.logical_key, "dup-key-legacy-watch-dup");
         assert!(store.watch_orphan_list("tester").is_empty());
+        assert!(store.watch_delete("tester", "watch-old").unwrap());
+        let dup = store.watch_get("tester", "watch-dup").unwrap();
+        assert_eq!(dup.logical_key, "dup-key");
         assert!(store
             .watch_put(
                 "tester",
