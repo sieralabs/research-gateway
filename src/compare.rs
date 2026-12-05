@@ -1997,6 +1997,8 @@ pub fn watch_list(deps: &Deps<'_>) -> WatchListOutcome {
     }
 }
 
+static WATCH_DELETE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
 /// Delete a watch and its provider monitor. A monitor already gone
 /// upstream (404) still removes the local row, so a stale watch can
 /// always be cleaned up.
@@ -2005,11 +2007,13 @@ pub async fn watch_delete(deps: &Deps<'_>, id: &str) -> Result<(), CoreError> {
         .store
         .watch_get(deps.agent, id)
         .ok_or_else(|| CoreError::NotFound(format!("unknown watch id: {}", id)))?;
-    if row.status == "deleting" {
-        return Err(CoreError::Conflict(
-            "this watch is already being deleted; retry after that delete finishes".to_string(),
-        ));
-    }
+    // Serialize live deletes in this process without persisting ownership in
+    // SQLite. A retry after restart can therefore reclaim an interrupted
+    // `deleting` row and finish it through the idempotent provider-404 path.
+    let _delete_guard = WATCH_DELETE_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     let prior_status = row.status.clone();
     deps.store
         .watch_status_set(deps.agent, id, "deleting")
