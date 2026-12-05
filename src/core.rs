@@ -5484,7 +5484,7 @@ mod tests {
             &id,
             &EvidencePatchRequest {
                 title: None,
-                snippet: Some("corrected snippet".into()),
+                snippet: Some(String::new()),
                 program: None,
             },
         )
@@ -5504,7 +5504,11 @@ mod tests {
         .expect("partial evidence refresh");
         assert_eq!(same_id, id);
         let row = h.store.evidence_get(&id).expect("evidence row");
-        assert_eq!(row.snippet.as_deref(), Some("corrected snippet"));
+        assert_eq!(
+            row.snippet.as_deref(),
+            Some(""),
+            "an explicit clear must stay clear"
+        );
         assert_eq!(row.truncated, Some(true));
     }
 

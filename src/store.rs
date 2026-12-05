@@ -1428,7 +1428,7 @@ impl Store {
                     "UPDATE evidence SET
                          title        = COALESCE(?1, title),
                          snippet      = CASE
-                             WHEN ?12 THEN COALESCE(NULLIF(snippet, ''), ?2)
+                             WHEN ?12 THEN COALESCE(snippet, ?2)
                              ELSE COALESCE(?2, snippet)
                          END,
                          published_at = COALESCE(?3, published_at),
