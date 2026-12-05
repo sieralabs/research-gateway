@@ -72,6 +72,9 @@ pub(crate) struct AppState {
     /// Wayback CDX endpoint for /v1/research/history (WAYBACK_CDX_URL).
     /// A public read-only archive endpoint: no key, nothing to leak.
     wayback_cdx_url: String,
+    /// Production handlers enforce the public-target boundary; tests that
+    /// use RFC-2606 placeholder hosts disable only that DNS-dependent guard.
+    enforce_public_targets: bool,
 }
 
 fn build_app(auth_state: Arc<auth::AuthState>, app_state: Arc<AppState>) -> Router {
@@ -149,6 +152,7 @@ async fn main() {
             .with_x_path(&cfg.aisa_x_path),
         ),
         wayback_cdx_url: cfg.wayback_cdx_url.clone(),
+        enforce_public_targets: true,
     });
 
     let app = build_app(auth_state, app_state);
@@ -331,6 +335,7 @@ pub(crate) async fn handle_search(State(state): State<Arc<AppState>>, req: Reque
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = core::search(&deps, &wire).await;
@@ -365,6 +370,7 @@ pub(crate) async fn handle_fetch(State(state): State<Arc<AppState>>, req: Reques
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = core::fetch(&deps, &wire).await;
@@ -406,6 +412,7 @@ pub(crate) async fn handle_fetch_batch(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = core::fetch_batch(&deps, &wire).await;
@@ -507,6 +514,7 @@ pub(crate) async fn handle_aisa_search(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = aisa::search(&state.aisa, &deps, &wire).await;
@@ -546,6 +554,7 @@ pub(crate) async fn handle_social_x(State(state): State<Arc<AppState>>, req: Req
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = social::x_search(&state.aisa, &deps, &wire).await;
@@ -605,6 +614,7 @@ pub(crate) async fn handle_history(State(state): State<Arc<AppState>>, req: Requ
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = history::history(&deps, &wire, &state.wayback_cdx_url).await;
@@ -635,6 +645,7 @@ pub(crate) async fn handle_map(State(state): State<Arc<AppState>>, req: Request)
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = history::map(&deps, &wire).await;
@@ -675,6 +686,7 @@ pub(crate) async fn handle_entity_get(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match intel::entity_rollup(&deps, &name, limit, scope.as_deref()) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -704,6 +716,7 @@ pub(crate) async fn handle_entity_merge(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match intel::entity_merge(&deps, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -897,6 +910,7 @@ pub(crate) async fn handle_evidence_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     // Shared intel (Item 6): q/host/url/entity/source/scope switch this
     // endpoint to the ranked search / version-lookup / scoped list. With
@@ -958,6 +972,7 @@ pub(crate) async fn handle_evidence_create(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     // Share and entity are validated and resolved before anything is
     // stored: a typo must never half-save a row, and both land in the same
@@ -1005,6 +1020,7 @@ pub(crate) async fn handle_evidence_intake_review(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::evidence_intake_review(&deps, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1031,6 +1047,7 @@ pub(crate) async fn handle_evidence_get(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::evidence_get(&deps, &id) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1062,6 +1079,7 @@ pub(crate) async fn handle_evidence_patch(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match intel::patch_with_intel(&deps, &id, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1088,6 +1106,7 @@ pub(crate) async fn handle_evidence_delete(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::evidence_delete(&deps, &id) {
         Ok(()) => ok_with_request_id(&ctx.request_id, &json!({ "deleted": id })),
@@ -1117,6 +1136,7 @@ pub(crate) async fn handle_evidence_search(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::evidence_search(&deps, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1145,6 +1165,7 @@ pub(crate) async fn handle_retention_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::retention_list(&deps, workspace.as_deref()) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1175,6 +1196,7 @@ pub(crate) async fn handle_retention_policy_set(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::retention_policy_set(&deps, &wire) {
         Ok(policy) => ok_with_request_id(&ctx.request_id, &json!({ "policy": policy })),
@@ -1205,6 +1227,7 @@ pub(crate) async fn handle_retention_close(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::retention_case_close(&deps, &wire) {
         Ok(policy) => ok_with_request_id(&ctx.request_id, &json!({ "policy": policy })),
@@ -1249,6 +1272,7 @@ pub(crate) async fn handle_audit_events(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::audit_events(
         &deps,
@@ -1284,6 +1308,7 @@ pub(crate) async fn handle_monitor_create(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::monitor_add(&deps, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1308,6 +1333,7 @@ pub(crate) async fn handle_monitor_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let monitors = core::monitor_list(&deps);
     ok_with_request_id(&ctx.request_id, &json!({ "monitors": monitors }))
@@ -1331,6 +1357,7 @@ pub(crate) async fn handle_monitor_delete(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::monitor_delete(&deps, &id) {
         Ok(()) => ok_with_request_id(&ctx.request_id, &json!({ "deleted": id })),
@@ -1357,6 +1384,7 @@ pub(crate) async fn handle_monitor_check(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = core::monitor_check(&deps, &id).await;
@@ -1433,6 +1461,7 @@ pub(crate) async fn handle_scope_create(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::scope_snapshot(&deps, &wire).await {
         Ok(scope) => ok_with_request_id(&ctx.request_id, &scope),
@@ -1458,6 +1487,7 @@ pub(crate) async fn handle_scope_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::scope_list(&deps, workspace.as_deref()) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1483,6 +1513,7 @@ pub(crate) async fn handle_scope_get(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::scope_get(&deps, &id) {
         Ok(scope) => ok_with_request_id(&ctx.request_id, &scope),
@@ -1508,6 +1539,7 @@ pub(crate) async fn handle_scope_delete(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::scope_delete(&deps, &id) {
         Ok(()) => ok_with_request_id(&ctx.request_id, &json!({ "deleted": id })),
@@ -1547,6 +1579,7 @@ pub(crate) async fn handle_policy_version_create(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::policy_version_capture(&deps, &wire).await {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1573,6 +1606,7 @@ pub(crate) async fn handle_policy_version_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::policy_version_list(&deps, workspace.as_deref()) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1599,6 +1633,7 @@ pub(crate) async fn handle_policy_version_get(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::policy_version_get(&deps, &id) {
         Ok(v) => ok_with_request_id(&ctx.request_id, &v),
@@ -1626,6 +1661,7 @@ pub(crate) async fn handle_authorization_review_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::authorization_review_list(&deps, workspace.as_deref(), status.as_deref()) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1652,6 +1688,7 @@ pub(crate) async fn handle_authorization_review_get(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::authorization_review_get(&deps, &id) {
         Ok(r) => ok_with_request_id(&ctx.request_id, &r),
@@ -1686,6 +1723,7 @@ pub(crate) async fn handle_authorization_review_resolve(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::authorization_review_resolve(&deps, &id, &wire) {
         Ok(r) => ok_with_request_id(&ctx.request_id, &r),
@@ -1721,6 +1759,7 @@ pub(crate) async fn handle_advisory_scan(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = triage::advisory_scan(&deps, &state.osv, &state.kev, &wire).await;
@@ -1756,6 +1795,7 @@ pub(crate) async fn handle_advisory_verify(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::advisory_verify(&deps, &wire) {
         Ok(view) => ok_with_request_id(&ctx.request_id, &view),
@@ -1783,6 +1823,7 @@ pub(crate) async fn handle_findings_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::findings_list(&deps, workspace.as_deref(), status.as_deref()) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1812,6 +1853,7 @@ pub(crate) async fn handle_report_draft(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::report_draft(&deps, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1908,6 +1950,7 @@ pub(crate) async fn handle_summarize(State(state): State<Arc<AppState>>, req: Re
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = llm::summarize(&state.llm, &deps, &wire).await;
@@ -1945,6 +1988,7 @@ pub(crate) async fn handle_triage_draft(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = llm::triage_draft(&state.llm, &deps, &wire).await;
@@ -1991,6 +2035,7 @@ pub(crate) async fn handle_disclosure_create(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::disclosure_case_create(&deps, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -2019,6 +2064,7 @@ pub(crate) async fn handle_disclosure_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::disclosure_case_list(
         &deps,
@@ -2049,6 +2095,7 @@ pub(crate) async fn handle_disclosure_get(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::disclosure_case_get(&deps, &id) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -2081,6 +2128,7 @@ pub(crate) async fn handle_disclosure_patch(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::disclosure_case_patch(&deps, &id, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -2108,6 +2156,7 @@ pub(crate) async fn handle_disclosure_export(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::disclosure_case_export(&deps, &id) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -2128,6 +2177,7 @@ fn request_deps<'a>(state: &'a AppState, agent: &'a str) -> core::Deps<'a> {
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent,
+        enforce_public_targets: state.enforce_public_targets,
     }
 }
 
@@ -2342,6 +2392,7 @@ mod tests {
             llm: Arc::new(llm::MetaMuseClient::new(String::new())),
             aisa,
             wayback_cdx_url: "https://web.archive.org/cdx/search/cdx".to_string(),
+            enforce_public_targets: false,
         });
         (build_app(auth_state, app_state.clone()), app_state, key)
     }
@@ -4964,8 +5015,22 @@ mod tests {
                     results.push(serde_json::json!({
                         "url": url,
                         "error": "Not found",
-                        "code": "fetch_failed",
-                        "message": "upstream answered 404"
+                        "code": "page_not_found",
+                        "message": "The page no longer exists at this URL"
+                    }));
+                } else if url.contains("redir-single.example") {
+                    static REDIRECT_CALLS: AtomicU64 = AtomicU64::new(0);
+                    let n = REDIRECT_CALLS.fetch_add(1, Ordering::SeqCst);
+                    let final_url = if n.is_multiple_of(2) {
+                        "https://cdn.example/alpha"
+                    } else {
+                        "https://cdn.example/beta"
+                    };
+                    results.push(serde_json::json!({
+                        "url": final_url,
+                        "title": "Redirected",
+                        "content": "# Same markdown\n\nBoth redirect destinations serve these words.",
+                        "structured": {"name": "Redirected"}
                     }));
                 } else if url.contains("redir-a.example") || url.contains("redir-b.example") {
                     let final_url = if url.contains("redir-a.example") {
@@ -5321,7 +5386,11 @@ Both redirect destinations serve these words.",
 
         let bad = &body["profiles"][1];
         assert_eq!(bad["status"], serde_json::json!("failed"));
-        assert_eq!(bad["error"]["code"], serde_json::json!("fetch_failed"));
+        assert_eq!(bad["error"]["code"], serde_json::json!("page_not_found"));
+        assert!(bad["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no longer exists"));
         assert!(bad["evidence_id"].is_null());
         assert!(bad["fields"]
             .as_array()
@@ -5488,44 +5557,47 @@ Both redirect destinations serve these words.",
         assert_eq!(body["profiles"][0]["status"], serde_json::json!("failed"));
     }
 
-    /// Two redirecting inputs that serve the same markdown must still receive
-    /// independent evidence because the final fetched URL differs.
+    /// Re-fetching the same requested URL can redirect somewhere new. The
+    /// evidence key must separate those captures even when the markdown is
+    /// byte-identical; otherwise the first profile starts citing the second
+    /// destination after dedup refresh.
     #[tokio::test]
     async fn evidence_identity_includes_the_final_url_after_redirects() {
         let provider = spawn_mock_compare_provider().await;
-        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let (base, key, state) = spawn_test_app_with_provider(provider).await;
         let client = reqwest::Client::new();
-
-        let resp = client
-            .post(format!("{}/v1/research/extract", base))
-            .bearer_auth(&key)
-            .json(&serde_json::json!({
-                "profile": "company",
-                "urls": ["https://redir-a.example/", "https://redir-b.example/"]
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let extracted: serde_json::Value = resp.json().await.unwrap();
-        let a = extracted["profiles"][0]["profile_id"].as_str().unwrap();
-        let b = extracted["profiles"][1]["profile_id"].as_str().unwrap();
-
-        let resp = client
-            .get(format!(
-                "{}/v1/research/profiles/compare?ids={},{}",
-                base, a, b
-            ))
-            .bearer_auth(&key)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let matrix: serde_json::Value = resp.json().await.unwrap();
-        let first_row = matrix["rows"].as_array().unwrap().first().unwrap();
-        let first_evidence = first_row["cells"][0]["evidence_id"].as_str().unwrap();
-        let second_evidence = first_row["cells"][1]["evidence_id"].as_str().unwrap();
-        assert_ne!(first_evidence, second_evidence);
+        let mut evidence_ids = Vec::new();
+        for _ in 0..2 {
+            let resp = client
+                .post(format!("{}/v1/research/extract", base))
+                .bearer_auth(&key)
+                .json(&serde_json::json!({
+                    "profile": "company",
+                    "urls": ["https://redir-single.example/"]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let extracted: serde_json::Value = resp.json().await.unwrap();
+            evidence_ids.push(
+                extracted["profiles"][0]["evidence_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        assert_ne!(evidence_ids[0], evidence_ids[1]);
+        let first = state.store.evidence_get(&evidence_ids[0]).unwrap();
+        let second = state.store.evidence_get(&evidence_ids[1]).unwrap();
+        assert_eq!(
+            first.final_url.as_deref(),
+            Some("https://cdn.example/alpha")
+        );
+        assert_eq!(
+            second.final_url.as_deref(),
+            Some("https://cdn.example/beta")
+        );
     }
 
     /// A pending create row is how the gateway recovers when the original
@@ -5558,8 +5630,9 @@ Both redirect destinations serve these words.",
         });
         state
             .store
-            .watch_pending_put(
+            .watch_pending_get_or_put(
                 "tester",
+                "logical-old-pending",
                 pending_key,
                 &pending_body.to_string(),
                 &pending_spec.to_string(),
@@ -5613,6 +5686,7 @@ Both redirect destinations serve these words.",
                     "tester",
                     "page",
                     &format!("https://fill{}.example/pricing", i),
+                    &format!("logical-fill-{}", i),
                     None,
                     None,
                     None,
@@ -5827,6 +5901,85 @@ Both redirect destinations serve these words.",
         );
         assert_eq!(rows[0]["importance"], serde_json::json!(5));
         assert!(rows[0]["evidence_id"].as_str().unwrap().starts_with("ev_"));
+    }
+
+    /// Logical watch identity includes the provider-visible domain filter
+    /// and the local importance floor. A fresh create after deletion gets a
+    /// fresh provider idempotency key, so the provider cannot replay the
+    /// deleted monitor's original create response.
+    #[tokio::test]
+    async fn watch_identity_tracks_filters_and_recreation_gets_a_fresh_key() {
+        let (provider, creates) = spawn_mock_compare_provider_capturing_creates().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+        let original = serde_json::json!({
+            "kind": "topic",
+            "query": "agent platform",
+            "domains": ["alpha.example"],
+            "min_importance": 3
+        });
+        let create = |payload: serde_json::Value| {
+            let client = client.clone();
+            let base = base.clone();
+            let key = key.clone();
+            async move {
+                client
+                    .post(format!("{}/v1/research/watch", base))
+                    .bearer_auth(key)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let first_resp = create(original.clone()).await;
+        assert_eq!(first_resp.status(), reqwest::StatusCode::OK);
+        let first: serde_json::Value = first_resp.json().await.unwrap();
+        let first_id = first["watch"]["watch_id"].as_str().unwrap().to_string();
+        let first_key = creates.lock().unwrap_or_else(|e| e.into_inner())[0]
+            ["_received_idempotency_key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let repeat = create(original.clone()).await;
+        let repeat: serde_json::Value = repeat.json().await.unwrap();
+        assert_eq!(repeat["watch"]["watch_id"], serde_json::json!(first_id));
+        assert_eq!(creates.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+
+        let mut floor = original.clone();
+        floor["min_importance"] = serde_json::json!(4);
+        let floor_resp = create(floor).await;
+        let floor_body: serde_json::Value = floor_resp.json().await.unwrap();
+        assert_ne!(floor_body["watch"]["watch_id"], serde_json::json!(first_id));
+        assert_eq!(creates.lock().unwrap_or_else(|e| e.into_inner()).len(), 2);
+
+        let mut domains = original.clone();
+        domains["domains"] = serde_json::json!(["beta.example"]);
+        let domain_resp = create(domains).await;
+        let domain_body: serde_json::Value = domain_resp.json().await.unwrap();
+        assert_ne!(
+            domain_body["watch"]["watch_id"],
+            serde_json::json!(first_id)
+        );
+        assert_eq!(creates.lock().unwrap_or_else(|e| e.into_inner()).len(), 3);
+
+        let resp = client
+            .delete(format!("{}/v1/research/watch/{}", base, first_id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let recreated_resp = create(original).await;
+        assert_eq!(recreated_resp.status(), reqwest::StatusCode::OK);
+        let recreated: serde_json::Value = recreated_resp.json().await.unwrap();
+        assert_ne!(recreated["watch"]["watch_id"], serde_json::json!(first_id));
+        let sent = creates.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(sent.len(), 4);
+        let recreated_key = sent[3]["_received_idempotency_key"].as_str().unwrap();
+        assert_ne!(recreated_key, first_key);
     }
 
     #[tokio::test]

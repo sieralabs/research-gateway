@@ -1021,6 +1021,7 @@ mod tests {
                 metrics: &self.metrics,
                 singleflight: &self.flight,
                 agent: "tester",
+                enforce_public_targets: false,
             }
         }
     }

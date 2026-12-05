@@ -1756,7 +1756,7 @@ fn response_schemas_compare() -> serde_json::Value {
                 "evidence_id": {
                     "type": "string",
                     "nullable": true,
-                    "description": "evidence capture halaman asal nilai ini (ada juga saat empty, sebagai bukti ketiadaan); null bila URL gagal diambil"
+                    "description": "referensi evidence capture halaman yang dianalisis untuk nilai ini; saat empty, id ini menunjuk capture tempat extractor bekerja (bukan bukti bahwa field benar-benar tidak ada), dan null bila URL gagal diambil"
                 }
             }
         },

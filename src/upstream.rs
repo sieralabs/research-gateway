@@ -164,14 +164,39 @@ fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
         .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
-/// Send one JSON POST and map HTTP/transport reality to an outcome.
-/// Shared by the search provider, Firecrawl and Meta LLM clients; the request
-/// body (which can contain prompt content) is never logged.
-pub(crate) async fn send_json<T: DeserializeOwned>(
+/// Read a small optional error JSON body without letting a stalled or
+/// oversized error response delay consumers that only need the status.
+async fn error_body_json(resp: reqwest::Response) -> Option<serde_json::Value> {
+    use futures_util::StreamExt;
+
+    let read = async move {
+        let mut stream = resp.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.ok()?;
+            let remaining = 16 * 1024usize + 1 - bytes.len();
+            if remaining == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            if bytes.len() > 16 * 1024 {
+                break;
+            }
+        }
+        serde_json::from_slice::<serde_json::Value>(&bytes[..bytes.len().min(16 * 1024)]).ok()
+    };
+    tokio::time::timeout(Duration::from_millis(750), read)
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn send_json_impl<T: DeserializeOwned>(
     http: &reqwest::Client,
     url: &str,
     headers: reqwest::header::HeaderMap,
     body: &impl Serialize,
+    read_error_body: bool,
 ) -> UpstreamOutcome<T> {
     let resp = match http.post(url).headers(headers).json(body).send().await {
         Ok(r) => r,
@@ -187,11 +212,11 @@ pub(crate) async fn send_json<T: DeserializeOwned>(
         return UpstreamOutcome::QuotaExhausted;
     }
     if !(200..300).contains(&status) {
-        let error = resp
-            .text()
-            .await
-            .ok()
-            .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok());
+        let error = if read_error_body {
+            error_body_json(resp).await
+        } else {
+            None
+        };
         return UpstreamOutcome::Status { status, error };
     }
     match resp.json::<T>().await {
@@ -199,6 +224,29 @@ pub(crate) async fn send_json<T: DeserializeOwned>(
         Err(e) if e.is_timeout() => UpstreamOutcome::Timeout,
         Err(e) => UpstreamOutcome::Transport(format!("invalid upstream body: {}", e)),
     }
+}
+
+/// Send one JSON POST and map HTTP/transport reality to an outcome.
+/// Shared by the search provider, Firecrawl and Meta LLM clients; the request
+/// body (which can contain prompt content) is never logged.
+pub(crate) async fn send_json<T: DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    body: &impl Serialize,
+) -> UpstreamOutcome<T> {
+    send_json_impl(http, url, headers, body, false).await
+}
+
+/// Extraction can turn provider target errors into per-URL rows, so only
+/// that lane pays the bounded cost of reading optional error details.
+async fn send_json_reading_errors<T: DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    body: &impl Serialize,
+) -> UpstreamOutcome<T> {
+    send_json_impl(http, url, headers, body, true).await
 }
 
 // ---------------------------------------------------------------------------
@@ -308,38 +356,121 @@ pub struct ProviderFetchLink {
     pub text: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub struct ProviderFetchItem {
     /// The URL this item's content was actually fetched from (final URL
     /// after redirects, when the search provider reports one).
-    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub content: String,
     /// Length of the page as the provider measured it before `max_chars`
     /// was applied; equal to `content` length means nothing was cut.
-    #[serde(default)]
     pub total_chars: Option<u64>,
-    #[serde(default)]
     pub published_at: Option<String>,
-    #[serde(default)]
     pub links: Vec<ProviderFetchLink>,
-    #[serde(default)]
     pub truncated: bool,
     /// Per-URL failure object ({"url":..., "error":{...}}) — the call itself
     /// still returns 200 when a single page fails.
-    #[serde(default)]
     pub error: Option<serde_json::Value>,
     /// Typed extraction result when the request carried a schema. Planned
     /// failure modes (input too long, no content, schema mismatch) arrive in
     /// `answer_error`, not in `error`, because the page itself was fetched
     /// fine.
-    #[serde(default)]
     pub structured: Option<serde_json::Value>,
-    #[serde(default)]
     pub answer_error: Option<ProviderAnswerError>,
+}
+
+#[derive(Deserialize)]
+struct ProviderFetchItemWire {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    total_chars: Option<u64>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    links: Vec<ProviderFetchLink>,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    structured: Option<serde_json::Value>,
+    #[serde(default)]
+    answer_error: Option<ProviderAnswerError>,
+}
+
+/// Keenable documents a flat failure row beside the older nested shape:
+/// `error` may be the short string while `code` and `message` are siblings.
+/// Fold those siblings into the value handed to the extraction layer so the
+/// specific failure survives deserialization.
+fn fold_fetch_error(
+    error: Option<serde_json::Value>,
+    code: Option<String>,
+    message: Option<String>,
+) -> Option<serde_json::Value> {
+    match error {
+        Some(serde_json::Value::Object(mut obj)) => {
+            if let Some(code) = code {
+                obj.entry("code".to_string()).or_insert_with(|| code.into());
+            }
+            if let Some(message) = message {
+                obj.entry("message".to_string())
+                    .or_insert_with(|| message.into());
+            }
+            Some(serde_json::Value::Object(obj))
+        }
+        Some(value) => {
+            if code.is_none() && message.is_none() {
+                Some(value)
+            } else {
+                Some(serde_json::json!({
+                    "error": value,
+                    "code": code,
+                    "message": message,
+                }))
+            }
+        }
+        None => {
+            if code.is_none() && message.is_none() {
+                None
+            } else {
+                Some(serde_json::json!({
+                    "code": code,
+                    "message": message,
+                }))
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderFetchItem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = ProviderFetchItemWire::deserialize(deserializer)?;
+        Ok(Self {
+            url: wire.url,
+            title: wire.title,
+            content: wire.content,
+            total_chars: wire.total_chars,
+            published_at: wire.published_at,
+            links: wire.links,
+            truncated: wire.truncated,
+            error: fold_fetch_error(wire.error, wire.code, wire.message),
+            structured: wire.structured,
+            answer_error: wire.answer_error,
+        })
+    }
 }
 
 /// The extraction failure object: {"code", "message"}.
@@ -375,7 +506,32 @@ pub struct SearchProviderClient {
 }
 
 impl SearchProviderClient {
+    fn cleartext_key_forbidden(base_url: &str) -> bool {
+        let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+            return false;
+        };
+        if url.scheme() != "http" {
+            return false;
+        }
+        let Some(host) = url.host_str() else {
+            return true;
+        };
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .map(|ip| ip.is_loopback())
+                .unwrap_or(false);
+        !loopback
+    }
+
     pub fn new(base_url: String, title_header: String, api_key: String) -> Self {
+        let base_url = base_url.trim().trim_end_matches('/').to_string();
+        let api_key = if Self::cleartext_key_forbidden(&base_url) {
+            tracing::warn!(event = "search_provider_insecure_key_transport", "upstream");
+            String::new()
+        } else {
+            api_key
+        };
         Self {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
@@ -386,7 +542,7 @@ impl SearchProviderClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("reqwest keyed client"),
-            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            base_url,
             title_header: title_header.trim().to_string(),
             api_key,
         }
@@ -525,7 +681,7 @@ impl SearchProviderClient {
             },
             retrieval: None,
         };
-        let out: UpstreamOutcome<ProviderFetchResponse> = send_json(
+        let out: UpstreamOutcome<ProviderFetchResponse> = send_json_reading_errors(
             &self.http,
             &self.url(SEARCH_PUBLIC_FETCH_PATH),
             self.public_headers(),
@@ -552,7 +708,7 @@ impl SearchProviderClient {
             },
             retrieval: None,
         };
-        let out: UpstreamOutcome<ProviderFetchResponse> = send_json(
+        let out: UpstreamOutcome<ProviderFetchResponse> = send_json_reading_errors(
             &self.http_keyed,
             &self.url(SEARCH_KEYED_FETCH_PATH),
             self.keyed_headers(),
@@ -1375,6 +1531,28 @@ mod tests {
             .await;
         assert!(matches!(out, UpstreamOutcome::QuotaExhausted));
         assert_eq!(c.key_status().1, vec![true, true]);
+    }
+
+    #[test]
+    fn non_loopback_http_disables_keyed_provider_transport() {
+        let insecure = SearchProviderClient::new(
+            "http://provider.example".to_string(),
+            String::new(),
+            "secret".to_string(),
+        );
+        assert!(!insecure.has_key());
+        let loopback = SearchProviderClient::new(
+            "http://127.0.0.1:8080".to_string(),
+            String::new(),
+            "secret".to_string(),
+        );
+        assert!(loopback.has_key());
+        let tls = SearchProviderClient::new(
+            "https://provider.example".to_string(),
+            String::new(),
+            "secret".to_string(),
+        );
+        assert!(tls.has_key());
     }
 
     /// 429 rotates to the next key; when ALL keys are rate limited the

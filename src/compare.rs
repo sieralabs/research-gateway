@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::auth::SearchEndpoint;
-use crate::core::{CoreError, Deps};
+use crate::core::{guard_public_target, CoreError, Deps};
 use crate::store::{ProfileRow, Store, WatchPendingCreate, WatchRow};
 use crate::upstream::{
     MonitorCall, MonitorCreateBody, MonitorPageTarget, MonitorSchedule, MonitorSearchTarget,
@@ -593,37 +593,37 @@ fn profile_error(code: &str, message: impl Into<String>) -> FieldError {
     }
 }
 
-/// Normalize a URL for matching: scheme and host are case-insensitive, the
-/// path and query are not, so only those two are lowercased and a trailing
-/// slash is dropped. Two pages that differ only in path case therefore never
-/// collapse into one key.
+/// Normalize a URL for equivalence matching: scheme and host are
+/// case-insensitive. Path and query keep their exact case and non-root
+/// trailing slashes because both can identify different resources. Only
+/// the root slash is canonicalized away.
 fn normalize_url(url: &str) -> String {
     let t = url.trim();
     let Some((scheme, rest)) = t.split_once("://") else {
-        return t.trim_end_matches('/').to_string();
+        return t.to_string();
     };
     let split_at = [rest.find('/'), rest.find('?')].into_iter().flatten().min();
     let (authority, path) = match split_at {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };
+    let path = if path == "/" { "" } else { path };
     format!(
         "{}://{}{}",
         scheme.to_ascii_lowercase(),
         authority.to_ascii_lowercase(),
-        path.trim_end_matches('/')
+        path
     )
 }
 
 /// Hand each requested URL the provider item that belongs to it.
 ///
 /// The provider answers one item per requested URL in request order, so a
-/// batch of equal length is paired by position (a reordered response is
-/// never handed to the wrong URL). A shorter response is matched by
-/// normalized URL first — case and a trailing slash are not meaningful —
-/// and whatever is left is paired in order only when the counts agree, so
-/// a redirected URL is not reported as a failed page. Anything still
-/// ambiguous stays unclaimed and becomes a failed row.
+/// batch of equal length is paired by position. A shorter response is
+/// matched by exact URL first, then by an unambiguous canonical equivalent
+/// (scheme/host case or the root slash). One redirected leftover can be
+/// paired positionally; anything ambiguous stays unclaimed and becomes a
+/// failed row rather than citing another page.
 fn assign_items(urls: &[String], items: Vec<ProviderFetchItem>) -> Vec<Option<ProviderFetchItem>> {
     let mut slots: Vec<Option<ProviderFetchItem>> = items.into_iter().map(Some).collect();
     let mut assigned: Vec<Option<ProviderFetchItem>> = urls.iter().map(|_| None).collect();
@@ -634,16 +634,14 @@ fn assign_items(urls: &[String], items: Vec<ProviderFetchItem>) -> Vec<Option<Pr
         return assigned;
     }
 
-    let mut by_url: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut exact: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, slot) in slots.iter().enumerate() {
         if let Some(url) = slot.as_ref().and_then(|i| i.url.as_deref()) {
-            if !url.trim().is_empty() {
-                by_url.entry(normalize_url(url)).or_default().push(idx);
-            }
+            exact.entry(url.trim().to_string()).or_default().push(idx);
         }
     }
     for (pos, url) in urls.iter().enumerate() {
-        if let Some(indices) = by_url.get(&normalize_url(url)) {
+        if let Some(indices) = exact.get(url.trim()) {
             for &i in indices {
                 if slots[i].is_some() {
                     assigned[pos] = slots[i].take();
@@ -653,12 +651,36 @@ fn assign_items(urls: &[String], items: Vec<ProviderFetchItem>) -> Vec<Option<Pr
         }
     }
 
-    let remaining: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].is_some()).collect();
-    let unmatched: Vec<usize> = (0..urls.len()).filter(|&i| assigned[i].is_none()).collect();
-    if !remaining.is_empty() && remaining.len() == unmatched.len() {
-        for (pos, idx) in unmatched.into_iter().zip(remaining) {
+    for (pos, url) in urls.iter().enumerate() {
+        if assigned[pos].is_some() {
+            continue;
+        }
+        let key = normalize_url(url);
+        let request_matches = urls
+            .iter()
+            .enumerate()
+            .filter(|(other_pos, other)| {
+                assigned[*other_pos].is_none() && normalize_url(other) == key
+            })
+            .count();
+        let item_matches: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                let item_url = slot.as_ref()?.url.as_deref()?;
+                (slot.is_some() && normalize_url(item_url) == key).then_some(idx)
+            })
+            .collect();
+        if request_matches == 1 && item_matches.len() == 1 {
+            let idx = item_matches[0];
             assigned[pos] = slots[idx].take();
         }
+    }
+
+    let remaining: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].is_some()).collect();
+    let unmatched: Vec<usize> = (0..urls.len()).filter(|&i| assigned[i].is_none()).collect();
+    if remaining.len() == 1 && unmatched.len() == 1 {
+        assigned[unmatched[0]] = slots[remaining[0]].take();
     }
     assigned
 }
@@ -668,6 +690,11 @@ fn assign_items(urls: &[String], items: Vec<ProviderFetchItem>) -> Vec<Option<Pr
 pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOutcome, CoreError> {
     let (profile, schema) = resolve_schema(req)?;
     let urls = validate_urls(&req.urls)?;
+    if deps.enforce_public_targets {
+        for url in &urls {
+            guard_public_target(url).await?;
+        }
+    }
     let names = field_names(&schema);
     let started = Instant::now();
 
@@ -685,20 +712,24 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
             UpstreamOutcome::Ok(items) => (items, "fetch-keyed"),
             other => {
                 record_extract_failure(deps, &other);
-                if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
-                    return Err(CoreError::rate_limited(
-                        "search provider global rate limit exceeded, try again shortly",
-                        Some(retry),
-                    ));
-                }
-                match deps.search.extract_public(&urls, &schema, max_chars).await {
-                    UpstreamOutcome::Ok(items) => (items, "fetch-public"),
-                    other => {
-                        record_extract_failure(deps, &other);
-                        if let Some(items) = page_level_rejection_items(&other, &urls) {
-                            (items, "fetch-public")
-                        } else {
-                            return Err(extract_failure(other));
+                if let Some(items) = page_level_rejection_items(&other, &urls) {
+                    (items, "fetch-keyed")
+                } else {
+                    if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
+                        return Err(CoreError::rate_limited(
+                            "search provider global rate limit exceeded, try again shortly",
+                            Some(retry),
+                        ));
+                    }
+                    match deps.search.extract_public(&urls, &schema, max_chars).await {
+                        UpstreamOutcome::Ok(items) => (items, "fetch-public"),
+                        other => {
+                            record_extract_failure(deps, &other);
+                            if let Some(items) = page_level_rejection_items(&other, &urls) {
+                                (items, "fetch-public")
+                            } else {
+                                return Err(extract_failure(other));
+                            }
                         }
                     }
                 }
@@ -1377,6 +1408,7 @@ pub fn watch_spec(req: &WatchCreateRequest) -> Result<WatchSpec, CoreError> {
                     domains.push(d);
                 }
             }
+            domains.sort();
             let importance = req.min_importance.unwrap_or(DEFAULT_MIN_IMPORTANCE);
             if !(1..=5).contains(&importance) {
                 return Err(CoreError::BadInput(
@@ -1526,14 +1558,23 @@ async fn sweep_orphan_monitors(deps: &Deps<'_>) {
 
 const WATCH_CREATE_METADATA_KEY: &str = "research_gateway_create";
 
-/// The provider accepts an Idempotency-Key and indexes monitor metadata.
-/// Deriving both from the workspace plus the canonical body makes a retry
-/// of the same logical watch safe without sending the workspace itself
-/// upstream.
-fn watch_create_key(workspace: &str, body: &MonitorCreateBody) -> String {
-    let body_json = serde_json::to_string(body).unwrap_or_default();
-    let digest = Store::sha256_hex(format!("{}\n{}", workspace, body_json).as_bytes());
-    format!("rgw-{}", &digest[..48])
+/// Logical identity of one watch configuration. The provider body already
+/// carries the target, schedule, display name, page options, and normalized
+/// domain filter; the local importance floor is added because it changes
+/// what this gateway returns even when the upstream monitor body is equal.
+fn watch_logical_key(workspace: &str, spec: &WatchSpec) -> String {
+    let body_json = serde_json::to_string(&spec.body).unwrap_or_default();
+    let digest = Store::sha256_hex(
+        format!("{}\n{}\n{}", workspace, body_json, spec.min_importance).as_bytes(),
+    );
+    format!("rgwl-{}", &digest[..48])
+}
+
+/// A fresh provider idempotency key for one create operation. Unlike the
+/// logical key, this deliberately changes for a new create after deletion,
+/// so the provider cannot replay a response for a monitor we have deleted.
+fn new_watch_operation_key() -> String {
+    format!("rgw-op-{}", uuid::Uuid::new_v4().simple())
 }
 
 fn body_with_create_metadata(body: &MonitorCreateBody, key: &str) -> MonitorCreateBody {
@@ -1550,16 +1591,11 @@ fn drop_pending_create(deps: &Deps<'_>, key: &str) {
     }
 }
 
-fn equivalent_watch(deps: &Deps<'_>, spec: &WatchSpec) -> Option<WatchRow> {
-    deps.store.watch_list(deps.agent).into_iter().find(|row| {
-        row.kind == spec.kind
-            && row.target == spec.target
-            && row.interval == spec.interval
-            && row.name.as_deref() == Some(spec.name.as_str())
-            && row.watch_for == spec.watch_for
-            && row.sensitivity == spec.sensitivity
-            && row.min_importance == spec.min_importance
-    })
+fn equivalent_watch(deps: &Deps<'_>, logical_key: &str) -> Option<WatchRow> {
+    deps.store
+        .watch_list(deps.agent)
+        .into_iter()
+        .find(|row| row.logical_key == logical_key)
 }
 
 async fn lookup_monitor_by_create_key(
@@ -1605,6 +1641,7 @@ async fn cleanup_unstored_monitor(deps: &Deps<'_>, monitor_id: &str) {
 async fn persist_watch_for_monitor(
     deps: &Deps<'_>,
     spec: &WatchSpec,
+    logical_key: &str,
     monitor: &MonitorWire,
 ) -> Result<WatchRow, CoreError> {
     let status = monitor
@@ -1616,6 +1653,7 @@ async fn persist_watch_for_monitor(
         deps.agent,
         &spec.kind,
         &spec.target,
+        logical_key,
         Some(spec.name.as_str()),
         spec.watch_for.as_deref(),
         spec.sensitivity.as_deref(),
@@ -1694,7 +1732,7 @@ async fn resolve_pending_watch_create(
         drop_pending_create(deps, &pending.idempotency_key);
         return Ok(None);
     };
-    let stored = persist_watch_for_monitor(deps, &spec, &monitor).await;
+    let stored = persist_watch_for_monitor(deps, &spec, &pending.logical_key, &monitor).await;
     match stored {
         Ok(row) => {
             drop_pending_create(deps, &pending.idempotency_key);
@@ -1714,10 +1752,10 @@ async fn resolve_pending_watch_create(
 /// unattributed monitor.
 async fn resolve_pending_watch_creates(
     deps: &Deps<'_>,
-    except_key: Option<&str>,
+    except_logical_key: Option<&str>,
 ) -> Result<(), CoreError> {
     for pending in deps.store.watch_pending_list(deps.agent) {
-        if except_key == Some(pending.idempotency_key.as_str()) {
+        if except_logical_key == Some(pending.logical_key.as_str()) {
             continue;
         }
         resolve_pending_watch_create(deps, &pending).await?;
@@ -1734,32 +1772,51 @@ pub async fn watch_create(
     }
     sweep_orphan_monitors(deps).await;
     let spec = watch_spec(req)?;
-    let key = watch_create_key(deps.agent, &spec.body);
-    let provider_body = body_with_create_metadata(&spec.body, &key);
+    if deps.enforce_public_targets && spec.kind == "page" {
+        guard_public_target(&spec.target).await?;
+    }
+    let logical_key = watch_logical_key(deps.agent, &spec);
+
+    // Repeating the exact same normalized watch is idempotent at the
+    // gateway too. In particular, a client retry after a successful-but-lost
+    // response gets the original row rather than a duplicate monitor.
+    if let Some(row) = equivalent_watch(deps, &logical_key) {
+        return Ok(watch_view(&row));
+    }
+
+    resolve_pending_watch_creates(deps, Some(&logical_key)).await?;
+
+    let operation_key = new_watch_operation_key();
+    let provider_body = body_with_create_metadata(&spec.body, &operation_key);
     let body_json = serde_json::to_string(&provider_body)
         .map_err(|e| CoreError::upstream(format!("watch create body cannot serialize: {}", e)))?;
     let spec_json = serde_json::to_string(&WatchSpecSnapshot::from(&spec))
         .map_err(|e| CoreError::upstream(format!("watch create spec cannot serialize: {}", e)))?;
-
-    // Repeating the exact same watch is idempotent at the gateway too. In
-    // particular, a client retry after a successful-but-lost response gets
-    // the original row rather than a duplicate monitor.
-    if let Some(row) = equivalent_watch(deps, &spec) {
-        drop_pending_create(deps, &key);
-        return Ok(watch_view(&row));
-    }
-
-    resolve_pending_watch_creates(deps, Some(&key)).await?;
-
-    let had_pending = deps.store.watch_pending_get(deps.agent, &key).is_some();
-    deps.store
-        .watch_pending_put(deps.agent, &key, &body_json, &spec_json)
+    let (pending, fresh) = deps
+        .store
+        .watch_pending_get_or_put(
+            deps.agent,
+            &logical_key,
+            &operation_key,
+            &body_json,
+            &spec_json,
+        )
         .map_err(CoreError::upstream)?;
-
-    let mut monitor = if had_pending {
-        lookup_monitor_by_create_key(deps, &key).await?
+    let key = pending.idempotency_key.clone();
+    let provider_body = if fresh {
+        provider_body
     } else {
+        serde_json::from_str::<MonitorCreateBody>(&pending.body_json)
+            .map_err(|e| CoreError::upstream(format!("pending watch body is corrupt: {}", e)))?
+    };
+
+    // A row that already existed belongs to an uncertain earlier attempt:
+    // look up its operation metadata before replaying the create. A fresh
+    // row cannot have a monitor yet, so it goes straight to create.
+    let mut monitor = if fresh {
         None
+    } else {
+        lookup_monitor_by_create_key(deps, &key).await?
     };
     if monitor.is_none() {
         match deps.search.monitor_create(&provider_body, &key).await {
@@ -1780,7 +1837,7 @@ pub async fn watch_create(
             "the provider created a monitor without an id",
         ));
     }
-    let stored = persist_watch_for_monitor(deps, &spec, &monitor).await;
+    let stored = persist_watch_for_monitor(deps, &spec, &logical_key, &monitor).await;
     match stored {
         Ok(row) => {
             drop_pending_create(deps, &key);
@@ -1880,45 +1937,50 @@ async fn page_changes(
             Some(None) => None,
             None => {
                 let capture = version_capture(&watch.target, &item_id, version);
-                match deps.store.evidence_put(
-                    deps.agent,
-                    &capture,
-                    &watch.target,
-                    None,
-                    version.title.as_deref(),
-                    version.summary.as_deref(),
-                    None,
-                    "watch",
-                    &capture,
-                    None,
-                ) {
-                    Ok(id) => {
-                        // The mapping is what makes a later poll idempotent:
-                        // if it is not stored, stop before the cursor moves
-                        // and let the retry serve this change again.
-                        match deps
-                            .store
-                            .watch_item_put(deps.agent, &watch.id, &item_id, &id)
-                        {
-                            Ok(citation) => citation,
-                            Err(e) => {
-                                tracing::warn!(event = "watch_item_save_failed", error = %e, "watch");
-                                return Err(CoreError::upstream(format!(
+                let _evidence_write_guard = deps.store.watch_evidence_lock();
+                if let Some(citation) = deps.store.watch_item_get(&watch.id, &item_id) {
+                    citation
+                } else {
+                    match deps.store.evidence_put(
+                        deps.agent,
+                        &capture,
+                        &watch.target,
+                        None,
+                        version.title.as_deref(),
+                        version.summary.as_deref(),
+                        None,
+                        "watch",
+                        &capture,
+                        None,
+                    ) {
+                        Ok(id) => {
+                            // The mapping is what makes a later poll idempotent:
+                            // if it is not stored, stop before the cursor moves
+                            // and let the retry serve this change again.
+                            match deps
+                                .store
+                                .watch_item_put(deps.agent, &watch.id, &item_id, &id)
+                            {
+                                Ok(citation) => citation,
+                                Err(e) => {
+                                    tracing::warn!(event = "watch_item_save_failed", error = %e, "watch");
+                                    return Err(CoreError::upstream(format!(
                                     "could not record change {} for this watch; retry this page with the same cursor: {}",
                                     item_id, e
                                 )));
+                                }
                             }
                         }
-                    }
-                    Err(e) => {
-                        // Stop before the cursor moves past this change: a
-                        // retry of the same page must serve it again instead
-                        // of silently dropping it.
-                        tracing::warn!(event = "evidence_save_failed", error = %e, "watch");
-                        return Err(CoreError::upstream(format!(
+                        Err(e) => {
+                            // Stop before the cursor moves past this change: a
+                            // retry of the same page must serve it again instead
+                            // of silently dropping it.
+                            tracing::warn!(event = "evidence_save_failed", error = %e, "watch");
+                            return Err(CoreError::upstream(format!(
                             "could not save evidence for change {}; retry this page with the same cursor: {}",
                             item_id, e
                         )));
+                        }
                     }
                 }
             }
@@ -1978,46 +2040,54 @@ async fn topic_changes(
             None => {
                 let title = result.title.clone().unwrap_or_default();
                 let snippet = result.summary.clone().unwrap_or_default();
-                let hashed = format!("{}\n{}\n{}", result.url, title, snippet);
-                match deps.store.evidence_put(
-                    deps.agent,
-                    &hashed,
-                    &result.url,
-                    None,
-                    Some(title.as_str()).filter(|t| !t.is_empty()),
-                    Some(snippet.as_str()).filter(|s| !s.is_empty()),
-                    None,
-                    "watch",
-                    "",
-                    None,
-                ) {
-                    Ok(id) => {
-                        // The mapping is what makes a later poll idempotent:
-                        // if it is not stored, stop before the cursor moves
-                        // and let the retry serve this change again.
-                        match deps
-                            .store
-                            .watch_item_put(deps.agent, &watch.id, &item_id, &id)
-                        {
-                            Ok(citation) => citation,
-                            Err(e) => {
-                                tracing::warn!(event = "watch_item_save_failed", error = %e, "watch");
-                                return Err(CoreError::upstream(format!(
+                // Namespace watch captures from ordinary web-search captures:
+                // identical text found through both lanes must not let the
+                // later search relabel the watch citation's provenance.
+                let hashed = format!("watch\n{}\n{}\n{}", result.url, title, snippet);
+                let _evidence_write_guard = deps.store.watch_evidence_lock();
+                if let Some(citation) = deps.store.watch_item_get(&watch.id, &item_id) {
+                    citation
+                } else {
+                    match deps.store.evidence_put(
+                        deps.agent,
+                        &hashed,
+                        &result.url,
+                        None,
+                        Some(title.as_str()).filter(|t| !t.is_empty()),
+                        Some(snippet.as_str()).filter(|s| !s.is_empty()),
+                        None,
+                        "watch",
+                        "",
+                        None,
+                    ) {
+                        Ok(id) => {
+                            // The mapping is what makes a later poll idempotent:
+                            // if it is not stored, stop before the cursor moves
+                            // and let the retry serve this change again.
+                            match deps
+                                .store
+                                .watch_item_put(deps.agent, &watch.id, &item_id, &id)
+                            {
+                                Ok(citation) => citation,
+                                Err(e) => {
+                                    tracing::warn!(event = "watch_item_save_failed", error = %e, "watch");
+                                    return Err(CoreError::upstream(format!(
                                     "could not record change {} for this watch; retry this page with the same cursor: {}",
                                     item_id, e
                                 )));
+                                }
                             }
                         }
-                    }
-                    Err(e) => {
-                        // Stop before the cursor moves past this change: a
-                        // retry of the same page must serve it again instead
-                        // of silently dropping it.
-                        tracing::warn!(event = "evidence_save_failed", error = %e, "watch");
-                        return Err(CoreError::upstream(format!(
+                        Err(e) => {
+                            // Stop before the cursor moves past this change: a
+                            // retry of the same page must serve it again instead
+                            // of silently dropping it.
+                            tracing::warn!(event = "evidence_save_failed", error = %e, "watch");
+                            return Err(CoreError::upstream(format!(
                             "could not save evidence for change {}; retry this page with the same cursor: {}",
                             item_id, e
                         )));
+                        }
                     }
                 }
             }
@@ -2486,7 +2556,7 @@ mod tests {
     fn url_normalization_keeps_path_case() {
         assert_eq!(
             normalize_url("HTTPS://Example.COM/A/"),
-            "https://example.com/A"
+            "https://example.com/A/"
         );
         assert_ne!(
             normalize_url("https://example.com/A"),
@@ -2502,7 +2572,7 @@ mod tests {
             "https://x.example/a".to_string(),
         ];
         let item = crate::upstream::ProviderFetchItem {
-            url: Some("https://x.example/a/".to_string()),
+            url: Some("https://x.example/a".to_string()),
             title: None,
             content: "later page".to_string(),
             total_chars: None,
@@ -2557,6 +2627,20 @@ mod tests {
             "https://a.example/"
         );
         assert!(redirected[1].is_none(), "the unanswered URL has no item");
+
+        // A non-root trailing slash is not a safe equivalence. With two
+        // requests differing only that way and one response, neither side
+        // may claim the capture by guessing.
+        let slash_urls = vec![
+            "https://a.example/pricing".to_string(),
+            "https://a.example/pricing/".to_string(),
+        ];
+        let slash = assign_items(&slash_urls, vec![item("https://a.example/pricing/")]);
+        assert!(
+            slash[0].is_none(),
+            "the non-slash URL must not cite the slash page"
+        );
+        assert!(slash[1].is_some(), "the exact slash URL keeps its page");
 
         // Counts differ and no reported URL matches: nothing may be
         // guessed, so every row stays unanswered.

@@ -281,6 +281,9 @@ pub struct Deps<'a> {
     /// Authenticated agent name — used for Firecrawl credit reservations.
     /// Only the NAME travels here; never a key.
     pub agent: &'a str,
+    /// Whether caller-supplied fetch targets must pass the public-address
+    /// guard before they are handed to an upstream crawler.
+    pub enforce_public_targets: bool,
 }
 
 /// Count upstream 429/402 in the metrics; other outcomes are ignored.
@@ -3175,6 +3178,7 @@ mod tests {
                 metrics: &self.metrics,
                 singleflight: &self.flight,
                 agent: "tester",
+                enforce_public_targets: false,
             }
         }
     }

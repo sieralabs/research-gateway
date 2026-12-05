@@ -260,6 +260,10 @@ pub struct Monitor {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    // Serializes watch evidence save+link with evidence deletion. SQLite
+    // transactions cannot span the two public calls, so this in-process
+    // mutex closes the overlap that would otherwise resurrect a purged row.
+    watch_evidence: Mutex<()>,
 }
 
 fn now_secs() -> u64 {
@@ -303,6 +307,12 @@ impl ReconcileMember {
 }
 
 impl Store {
+    pub(crate) fn watch_evidence_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.watch_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn open(path: &str) -> Result<Store, String> {
         if let Some(parent) = std::path::Path::new(path).parent() {
             std::fs::create_dir_all(parent)
@@ -536,6 +546,7 @@ impl Store {
                  workspace      TEXT NOT NULL,
                  kind           TEXT NOT NULL,
                  target         TEXT NOT NULL,
+                 logical_key    TEXT NOT NULL DEFAULT '',
                  name           TEXT,
                  watch_for      TEXT,
                  sensitivity    TEXT,
@@ -565,12 +576,27 @@ impl Store {
              CREATE TABLE IF NOT EXISTS watch_pending_creates (
                  idempotency_key TEXT PRIMARY KEY,
                  workspace       TEXT NOT NULL,
+                 logical_key     TEXT NOT NULL DEFAULT '',
                  body_json       TEXT NOT NULL,
                  spec_json       TEXT NOT NULL,
                  created_at      INTEGER NOT NULL
              );",
         )
         .map_err(|e| format!("cannot create schema: {}", e))?;
+        // Logical identity columns are additive: rows written by early
+        // versions simply do not match a duplicate-create shortcut.
+        let _ = conn.execute(
+            "ALTER TABLE watches ADD COLUMN logical_key TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE watch_pending_creates ADD COLUMN logical_key TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_watch_pending_logical ON watch_pending_creates(workspace, logical_key)",
+            [],
+        );
         // Migration for DBs created before the advisories.aliases column
         // (Fable QA bug 3): add it idempotently — a duplicate-column
         // error just means it already exists. Existing rows are kept
@@ -646,6 +672,7 @@ impl Store {
         );
         let store = Store {
             conn: Mutex::new(conn),
+            watch_evidence: Mutex::new(()),
         };
         // P1 dedup: one startup pass merging LEGACY duplicate findings
         // (rows created before the canonical-id grouping — one per raw
@@ -1493,6 +1520,7 @@ impl Store {
         workspace: &str,
         id: &str,
     ) -> Result<EvidenceDeleteOutcome, String> {
+        let _watch_evidence = self.watch_evidence_lock();
         let mut conn = self
             .conn
             .lock()
@@ -1539,16 +1567,7 @@ impl Store {
         // delete would leave a remedy the API cannot carry out, so the
         // citations are cleared in the same transaction instead; a column
         // without a capture is already a documented state.
-        let needle = format!("\"evidence_id\":\"{}\"", id);
-        let replacement = "\"evidence_id\":null";
-        tx.execute(
-            "UPDATE profiles
-                SET evidence_id = NULL,
-                    fields_json = replace(fields_json, ?1, ?4)
-              WHERE workspace = ?2 AND evidence_id = ?3",
-            params![needle, workspace, id, replacement],
-        )
-        .map_err(|e| format!("profile citation update failed: {}", e))?;
+        clear_evidence_citation_in_tx(&tx, workspace, id, "profile citation update")?;
         tx.execute(
             // Purge marker, not a delete: a later /changes poll must report
             // the change with no citation rather than recreate the capture.
@@ -1902,6 +1921,7 @@ impl Store {
         workspace: &str,
         agent: &str,
     ) -> Result<Vec<RetentionPurge>, String> {
+        let _watch_evidence = self.watch_evidence_lock();
         let mut conn = self
             .conn
             .lock()
@@ -1992,18 +2012,12 @@ impl Store {
                     params![ev_id],
                 )
                 .map_err(|e| format!("retention watch item purge marker failed: {}", e))?;
-                // profiles.fields_json is compact serde output, so a
-                // citation is a literal fragment rather than a legend.
-                let needle = format!("\"evidence_id\":\"{}\"", ev_id);
-                let replacement = "\"evidence_id\":null";
-                tx.execute(
-                    "UPDATE profiles
-                        SET evidence_id = NULL,
-                            fields_json = replace(fields_json, ?1, ?4)
-                      WHERE workspace = ?2 AND evidence_id = ?3",
-                    params![needle, workspace, ev_id, replacement],
-                )
-                .map_err(|e| format!("retention profile citation update failed: {}", e))?;
+                clear_evidence_citation_in_tx(
+                    &tx,
+                    workspace,
+                    ev_id,
+                    "retention profile citation update",
+                )?;
                 // Derivative in the cache layer: the same URL's cached
                 // fetch is a copy of the purged evidence content.
                 let deleted = tx
@@ -5077,6 +5091,7 @@ pub struct WatchRow {
     pub id: String,
     pub kind: String,
     pub target: String,
+    pub logical_key: String,
     pub name: Option<String>,
     pub watch_for: Option<String>,
     pub sensitivity: Option<String>,
@@ -5093,6 +5108,7 @@ pub struct WatchRow {
 #[derive(Debug, Clone)]
 pub struct WatchPendingCreate {
     pub idempotency_key: String,
+    pub logical_key: String,
     pub body_json: String,
     pub spec_json: String,
 }
@@ -5100,6 +5116,7 @@ pub struct WatchPendingCreate {
 fn watch_pending_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchPendingCreate> {
     Ok(WatchPendingCreate {
         idempotency_key: row.get("idempotency_key")?,
+        logical_key: row.get("logical_key")?,
         body_json: row.get("body_json")?,
         spec_json: row.get("spec_json")?,
     })
@@ -5121,6 +5138,7 @@ fn watch_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchRow> {
         id: row.get("id")?,
         kind: row.get("kind")?,
         target: row.get("target")?,
+        logical_key: row.get("logical_key")?,
         name: row.get("name")?,
         watch_for: row.get("watch_for")?,
         sensitivity: row.get("sensitivity")?,
@@ -5134,6 +5152,47 @@ fn watch_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchRow> {
 
 /// Clear every per-field evidence citation in a serialized profile, for
 /// the case where the capture behind it no longer exists.
+fn clear_evidence_citation_in_tx(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    evidence_id: &str,
+    error_label: &str,
+) -> Result<(), String> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, fields_json FROM profiles WHERE workspace = ?1 AND evidence_id = ?2",
+            )
+            .map_err(|e| format!("{} prepare failed: {}", error_label, e))?;
+        let rows = stmt
+            .query_map(params![workspace, evidence_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("{} query failed: {}", error_label, e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{} row failed: {}", error_label, e))?
+    };
+    for (profile_id, fields_json) in rows {
+        let mut value = serde_json::from_str::<serde_json::Value>(&fields_json)
+            .unwrap_or_else(|_| serde_json::json!([]));
+        if let Some(fields) = value.as_array_mut() {
+            for field in fields.iter_mut() {
+                if let Some(obj) = field.as_object_mut() {
+                    if obj.get("evidence_id").and_then(|v| v.as_str()) == Some(evidence_id) {
+                        obj.insert("evidence_id".to_string(), serde_json::Value::Null);
+                    }
+                }
+            }
+        }
+        tx.execute(
+            "UPDATE profiles SET evidence_id = NULL, fields_json = ?2 WHERE id = ?1",
+            params![profile_id, value.to_string()],
+        )
+        .map_err(|e| format!("{} update failed: {}", error_label, e))?;
+    }
+    Ok(())
+}
+
 fn strip_evidence_ids(fields_json: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(fields_json) else {
         return fields_json.to_string();
@@ -5259,6 +5318,7 @@ impl Store {
         workspace: &str,
         kind: &str,
         target: &str,
+        logical_key: &str,
         name: Option<&str>,
         watch_for: Option<&str>,
         sensitivity: Option<&str>,
@@ -5285,14 +5345,15 @@ impl Store {
         let created_at = now_secs() as i64;
         conn.execute(
             "INSERT INTO watches
-                 (id, workspace, kind, target, name, watch_for, sensitivity,
+                 (id, workspace, kind, target, logical_key, name, watch_for, sensitivity,
                   interval, min_importance, monitor_id, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 id,
                 workspace,
                 kind,
                 target,
+                logical_key,
                 name,
                 watch_for,
                 sensitivity,
@@ -5308,6 +5369,7 @@ impl Store {
             id,
             kind: kind.to_string(),
             target: target.to_string(),
+            logical_key: logical_key.to_string(),
             name: name.map(|s| s.to_string()),
             watch_for: watch_for.map(|s| s.to_string()),
             sensitivity: sensitivity.map(|s| s.to_string()),
@@ -5396,39 +5458,49 @@ impl Store {
         rows.filter_map(Result::ok).collect()
     }
 
-    /// Record a monitor create before it is sent upstream.
-    pub fn watch_pending_put(
+    /// Record a monitor create before it is sent upstream, or return the
+    /// pending row already reserved for the same logical watch. The lock is
+    /// held across check-and-insert so concurrent retries share one provider
+    /// idempotency key while a fresh create after deletion receives a new one.
+    pub fn watch_pending_get_or_put(
         &self,
         workspace: &str,
+        logical_key: &str,
         idempotency_key: &str,
         body_json: &str,
         spec_json: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(WatchPendingCreate, bool), String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(existing) = conn.query_row(
+            "SELECT * FROM watch_pending_creates WHERE workspace = ?1 AND logical_key = ?2",
+            params![workspace, logical_key],
+            watch_pending_from_row,
+        ) {
+            return Ok((existing, false));
+        }
         conn.execute(
-            "INSERT OR REPLACE INTO watch_pending_creates
-                 (idempotency_key, workspace, body_json, spec_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO watch_pending_creates
+                 (idempotency_key, workspace, logical_key, body_json, spec_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 idempotency_key,
                 workspace,
+                logical_key,
                 body_json,
                 spec_json,
                 now_secs() as i64
             ],
         )
         .map_err(|e| format!("watch pending insert failed: {}", e))?;
-        Ok(())
-    }
-
-    pub fn watch_pending_get(&self, workspace: &str, key: &str) -> Option<WatchPendingCreate> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.query_row(
-            "SELECT * FROM watch_pending_creates WHERE idempotency_key = ?1 AND workspace = ?2",
-            params![key, workspace],
-            watch_pending_from_row,
-        )
-        .ok()
+        Ok((
+            WatchPendingCreate {
+                idempotency_key: idempotency_key.to_string(),
+                logical_key: logical_key.to_string(),
+                body_json: body_json.to_string(),
+                spec_json: spec_json.to_string(),
+            },
+            true,
+        ))
     }
 
     pub fn watch_pending_list(&self, workspace: &str) -> Vec<WatchPendingCreate> {
@@ -6433,6 +6505,55 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Deleting a capture clears only citation properties. A custom extracted
+    /// value that itself contains the same evidence-id text is data, not a
+    /// citation, and must survive byte-for-byte.
+    #[test]
+    fn evidence_delete_edits_profile_citations_structurally() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-profile-cite-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let ev = store
+            .evidence_put(
+                "tester",
+                "capture hash",
+                "https://rival.example/",
+                None,
+                None,
+                None,
+                None,
+                "extract",
+                "capture",
+                None,
+            )
+            .unwrap();
+        let fields = serde_json::json!([{
+            "name": "note",
+            "value": {"evidence_id": ev},
+            "empty": false,
+            "evidence_id": ev,
+        }])
+        .to_string();
+        let profile = store
+            .profile_put(
+                "tester",
+                "https://rival.example/",
+                "custom",
+                "{}",
+                &fields,
+                Some(&ev),
+                "ok",
+            )
+            .unwrap();
+        store.evidence_delete("tester", &ev).unwrap();
+        let stored = store.profile_get("tester", &profile.id).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&stored.fields_json).unwrap();
+        assert!(parsed[0]["evidence_id"].is_null());
+        assert_eq!(parsed[0]["value"]["evidence_id"], serde_json::json!(ev));
+    }
+
+    /// Round 6: the watch mapping reports what really exists — no row for a
     /// Round 6: the watch mapping reports what really exists — no row for a
     /// watch deleted mid-poll, and a purge marker instead of a stale id.
     #[test]
@@ -6448,8 +6569,8 @@ mod tests {
                 "change body",
                 "https://rival.example/changes",
                 None,
-                Some("changes"),
                 None,
+                Some("changes"),
                 None,
                 "watch",
                 "change body",
@@ -6461,6 +6582,7 @@ mod tests {
                 "tester",
                 "url",
                 "https://rival.example/changes",
+                "logical-test",
                 None,
                 None,
                 None,
