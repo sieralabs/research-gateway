@@ -518,6 +518,7 @@ impl SearchProviderClient {
         };
         let loopback = host.eq_ignore_ascii_case("localhost")
             || host
+                .trim_matches(['[', ']'])
                 .parse::<std::net::IpAddr>()
                 .map(|ip| ip.is_loopback())
                 .unwrap_or(false);
@@ -1553,6 +1554,12 @@ mod tests {
             "secret".to_string(),
         );
         assert!(tls.has_key());
+        let ipv6_loopback = SearchProviderClient::new(
+            "http://[::1]:8080".to_string(),
+            String::new(),
+            "secret".to_string(),
+        );
+        assert!(ipv6_loopback.has_key());
     }
 
     /// 429 rotates to the next key; when ALL keys are rate limited the

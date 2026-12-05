@@ -2364,6 +2364,14 @@ mod tests {
         aisa: Arc<aisa::AisaClient>,
         search: Arc<upstream::SearchProviderClient>,
     ) -> (Router, Arc<AppState>, String) {
+        test_app_with_search_enforcement(aisa, search, false)
+    }
+
+    fn test_app_with_search_enforcement(
+        aisa: Arc<aisa::AisaClient>,
+        search: Arc<upstream::SearchProviderClient>,
+        enforce_public_targets: bool,
+    ) -> (Router, Arc<AppState>, String) {
         let unique = uuid::Uuid::new_v4();
         let metrics = Arc::new(metrics::Metrics::new());
         let keys_path = std::env::temp_dir().join(format!(
@@ -2392,7 +2400,7 @@ mod tests {
             llm: Arc::new(llm::MetaMuseClient::new(String::new())),
             aisa,
             wayback_cdx_url: "https://web.archive.org/cdx/search/cdx".to_string(),
-            enforce_public_targets: false,
+            enforce_public_targets,
         });
         (build_app(auth_state, app_state.clone()), app_state, key)
     }
@@ -5311,7 +5319,14 @@ Both redirect destinations serve these words.",
     async fn spawn_test_app_with_provider(
         provider_base: String,
     ) -> (String, String, Arc<AppState>) {
-        let (app, state, key) = test_app_with_search(
+        spawn_test_app_with_provider_enforcement(provider_base, false).await
+    }
+
+    async fn spawn_test_app_with_provider_enforcement(
+        provider_base: String,
+        enforce_public_targets: bool,
+    ) -> (String, String, Arc<AppState>) {
+        let (app, state, key) = test_app_with_search_enforcement(
             Arc::new(aisa::AisaClient::new(
                 String::new(),
                 "https://api.aisa.one".to_string(),
@@ -5324,6 +5339,7 @@ Both redirect destinations serve these words.",
                 String::new(),
                 "test-provider-key".to_string(),
             )),
+            enforce_public_targets,
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -5555,6 +5571,36 @@ Both redirect destinations serve these words.",
             serde_json::json!("target_blocked")
         );
         assert_eq!(body["profiles"][0]["status"], serde_json::json!("failed"));
+    }
+
+    /// Target enforcement rejects only the unsafe URL. The approved URL in
+    /// the same batch still reaches the provider and becomes a profile.
+    #[tokio::test]
+    async fn extract_enforces_targets_per_url_without_blocking_the_batch() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, state) = spawn_test_app_with_provider_enforcement(provider, true).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/extract", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "profile": "company",
+                "urls": ["https://8.8.8.8/", "http://127.0.0.1:9/"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["ok"], serde_json::json!(1));
+        assert_eq!(body["failed"], serde_json::json!(1));
+        assert_eq!(body["profiles"][0]["status"], serde_json::json!("partial"));
+        assert_eq!(
+            body["profiles"][1]["error"]["code"],
+            serde_json::json!("target_not_public")
+        );
+        let failed_id = body["profiles"][1]["profile_id"].as_str().unwrap();
+        assert!(state.store.profile_get("tester", failed_id).is_some());
     }
 
     /// Re-fetching the same requested URL can redirect somewhere new. The
@@ -5951,18 +5997,19 @@ Both redirect destinations serve these words.",
         let mut floor = original.clone();
         floor["min_importance"] = serde_json::json!(4);
         let floor_resp = create(floor).await;
+        assert_eq!(floor_resp.status(), reqwest::StatusCode::OK);
         let floor_body: serde_json::Value = floor_resp.json().await.unwrap();
-        assert_ne!(floor_body["watch"]["watch_id"], serde_json::json!(first_id));
+        let floor_id = floor_body["watch"]["watch_id"].as_str().unwrap();
+        assert_ne!(floor_id, first_id);
         assert_eq!(creates.lock().unwrap_or_else(|e| e.into_inner()).len(), 2);
 
         let mut domains = original.clone();
         domains["domains"] = serde_json::json!(["beta.example"]);
         let domain_resp = create(domains).await;
+        assert_eq!(domain_resp.status(), reqwest::StatusCode::OK);
         let domain_body: serde_json::Value = domain_resp.json().await.unwrap();
-        assert_ne!(
-            domain_body["watch"]["watch_id"],
-            serde_json::json!(first_id)
-        );
+        let domain_id = domain_body["watch"]["watch_id"].as_str().unwrap();
+        assert_ne!(domain_id, first_id);
         assert_eq!(creates.lock().unwrap_or_else(|e| e.into_inner()).len(), 3);
 
         let resp = client

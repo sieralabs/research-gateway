@@ -597,6 +597,10 @@ impl Store {
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_watch_pending_logical ON watch_pending_creates(workspace, logical_key)",
             [],
         );
+        let _ = conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_watches_logical ON watches(workspace, logical_key) WHERE logical_key <> ''",
+            [],
+        );
         // Migration for DBs created before the advisories.aliases column
         // (Fable QA bug 3): add it idempotently — a duplicate-column
         // error just means it already exists. Existing rows are kept
@@ -5105,6 +5109,12 @@ pub struct WatchRow {
 /// A provider monitor create whose outcome is not known to be final.
 /// The row is written before the provider call so a timeout or crash can
 /// be reconciled instead of retried blindly.
+pub enum WatchCreateReservation {
+    ExistingWatch(WatchRow),
+    DeletingWatch,
+    Pending(WatchPendingCreate, bool),
+}
+
 #[derive(Debug, Clone)]
 pub struct WatchPendingCreate {
     pub idempotency_key: String,
@@ -5458,10 +5468,11 @@ impl Store {
         rows.filter_map(Result::ok).collect()
     }
 
-    /// Record a monitor create before it is sent upstream, or return the
-    /// pending row already reserved for the same logical watch. The lock is
-    /// held across check-and-insert so concurrent retries share one provider
-    /// idempotency key while a fresh create after deletion receives a new one.
+    /// Record a monitor create before it is sent upstream, return the
+    /// pending row already reserved for the same logical watch, or return
+    /// the completed watch. The database transaction spans the completed-row
+    /// check and reservation insert, so a retry that was paused while another
+    /// create finished cannot allocate a second provider operation key.
     pub fn watch_pending_get_or_put(
         &self,
         workspace: &str,
@@ -5469,16 +5480,41 @@ impl Store {
         idempotency_key: &str,
         body_json: &str,
         spec_json: &str,
-    ) -> Result<(WatchPendingCreate, bool), String> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(existing) = conn.query_row(
-            "SELECT * FROM watch_pending_creates WHERE workspace = ?1 AND logical_key = ?2",
-            params![workspace, logical_key],
-            watch_pending_from_row,
-        ) {
-            return Ok((existing, false));
+    ) -> Result<WatchCreateReservation, String> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("watch pending tx failed: {}", e))?;
+        if let Some(existing_watch) = tx
+            .query_row(
+                "SELECT * FROM watches WHERE workspace = ?1 AND logical_key = ?2 LIMIT 1",
+                params![workspace, logical_key],
+                watch_from_row,
+            )
+            .optional()
+            .map_err(|e| format!("watch logical lookup failed: {}", e))?
+        {
+            tx.commit()
+                .map_err(|e| format!("watch pending commit failed: {}", e))?;
+            if existing_watch.status == "deleting" {
+                return Ok(WatchCreateReservation::DeletingWatch);
+            }
+            return Ok(WatchCreateReservation::ExistingWatch(existing_watch));
         }
-        conn.execute(
+        if let Some(existing) = tx
+            .query_row(
+                "SELECT * FROM watch_pending_creates WHERE workspace = ?1 AND logical_key = ?2",
+                params![workspace, logical_key],
+                watch_pending_from_row,
+            )
+            .optional()
+            .map_err(|e| format!("watch pending lookup failed: {}", e))?
+        {
+            tx.commit()
+                .map_err(|e| format!("watch pending commit failed: {}", e))?;
+            return Ok(WatchCreateReservation::Pending(existing, false));
+        }
+        tx.execute(
             "INSERT INTO watch_pending_creates
                  (idempotency_key, workspace, logical_key, body_json, spec_json, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -5492,7 +5528,9 @@ impl Store {
             ],
         )
         .map_err(|e| format!("watch pending insert failed: {}", e))?;
-        Ok((
+        tx.commit()
+            .map_err(|e| format!("watch pending commit failed: {}", e))?;
+        Ok(WatchCreateReservation::Pending(
             WatchPendingCreate {
                 idempotency_key: idempotency_key.to_string(),
                 logical_key: logical_key.to_string(),
@@ -5516,6 +5554,20 @@ impl Store {
         rows.filter_map(Result::ok).collect()
     }
 
+    pub fn watch_pending_drop_logical(
+        &self,
+        workspace: &str,
+        logical_key: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM watch_pending_creates WHERE workspace = ?1 AND logical_key = ?2",
+            params![workspace, logical_key],
+        )
+        .map_err(|e| format!("watch pending logical delete failed: {}", e))?;
+        Ok(())
+    }
+
     pub fn watch_pending_drop(&self, key: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
@@ -5537,6 +5589,16 @@ impl Store {
         .ok()
     }
 
+    pub fn watch_by_logical(&self, workspace: &str, logical_key: &str) -> Option<WatchRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT * FROM watches WHERE workspace = ?1 AND logical_key = ?2 LIMIT 1",
+            params![workspace, logical_key],
+            watch_from_row,
+        )
+        .ok()
+    }
+
     /// Delete one watch and its saved-item index. Returns false when the
     /// row did not exist in this workspace.
     pub fn watch_delete(&self, workspace: &str, id: &str) -> Result<bool, String> {
@@ -5550,8 +5612,10 @@ impl Store {
                 params![id, workspace],
             )
             .map_err(|e| format!("watch delete failed: {}", e))?;
-        tx.execute("DELETE FROM watch_items WHERE watch_id = ?1", params![id])
-            .map_err(|e| format!("watch items delete failed: {}", e))?;
+        if removed > 0 {
+            tx.execute("DELETE FROM watch_items WHERE watch_id = ?1", params![id])
+                .map_err(|e| format!("watch items delete failed: {}", e))?;
+        }
         tx.commit()
             .map_err(|e| format!("watch delete commit failed: {}", e))?;
         Ok(removed > 0)
@@ -6505,6 +6569,39 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A retry that reaches reservation after the first create has already
+    /// persisted and cleared its pending row must reuse the completed watch,
+    /// never reserve a second provider operation.
+    #[test]
+    fn watch_reservation_returns_completed_logical_watch() {
+        let store = Store::open(":memory:").unwrap();
+        let row = store
+            .watch_put(
+                "tester",
+                "page",
+                "https://rival.example/pricing",
+                "logical-race",
+                Some("pricing"),
+                None,
+                None,
+                "6h",
+                3,
+                "mon_race",
+                "active",
+            )
+            .unwrap();
+        let reservation = store
+            .watch_pending_get_or_put("tester", "logical-race", "op-new", "{}", "{}")
+            .unwrap();
+        match reservation {
+            WatchCreateReservation::ExistingWatch(existing) => assert_eq!(existing.id, row.id),
+            WatchCreateReservation::Pending(_, _) | WatchCreateReservation::DeletingWatch => {
+                panic!("duplicate operation reserved")
+            }
+        }
+    }
+
+    /// Deleting a capture clears only citation properties. A custom extracted
     /// Deleting a capture clears only citation properties. A custom extracted
     /// value that itself contains the same evidence-id text is data, not a
     /// citation, and must survive byte-for-byte.

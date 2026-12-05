@@ -37,7 +37,7 @@ use serde_json::{json, Value};
 
 use crate::auth::SearchEndpoint;
 use crate::core::{guard_public_target, CoreError, Deps};
-use crate::store::{ProfileRow, Store, WatchPendingCreate, WatchRow};
+use crate::store::{ProfileRow, Store, WatchCreateReservation, WatchPendingCreate, WatchRow};
 use crate::upstream::{
     MonitorCall, MonitorCreateBody, MonitorPageTarget, MonitorSchedule, MonitorSearchTarget,
     MonitorWire, ProviderAnswerError, ProviderFetchItem, UpstreamOutcome, MAX_MARKDOWN_CHARS,
@@ -685,15 +685,57 @@ fn assign_items(urls: &[String], items: Vec<ProviderFetchItem>) -> Vec<Option<Pr
     assigned
 }
 
+fn core_error_message(error: &CoreError) -> String {
+    match error {
+        CoreError::BadInput(message)
+        | CoreError::NotFound(message)
+        | CoreError::Conflict(message) => message.clone(),
+        CoreError::RateLimited { message, .. } => message.clone(),
+        CoreError::Upstream { message, .. } => message.clone(),
+    }
+}
+
+fn target_rejection_item(url: &str, code: &str, message: String) -> ProviderFetchItem {
+    ProviderFetchItem {
+        url: Some(url.to_string()),
+        title: None,
+        content: String::new(),
+        total_chars: None,
+        published_at: None,
+        links: Vec::new(),
+        truncated: false,
+        error: Some(json!({
+            "code": code,
+            "message": message,
+        })),
+        structured: None,
+        answer_error: None,
+    }
+}
+
 /// Run typed extraction for one URL list. Never fails because one URL
 /// failed: every requested URL comes back as a row.
 pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOutcome, CoreError> {
     let (profile, schema) = resolve_schema(req)?;
     let urls = validate_urls(&req.urls)?;
-    if deps.enforce_public_targets {
-        for url in &urls {
-            guard_public_target(url).await?;
+    let mut preflight_rejections: HashMap<usize, ProviderFetchItem> = HashMap::new();
+    let mut fetch_urls = Vec::new();
+    let mut fetch_positions = Vec::new();
+    for (pos, url) in urls.iter().enumerate() {
+        if deps.enforce_public_targets {
+            match guard_public_target(url).await {
+                Ok(()) => {}
+                Err(e) => {
+                    preflight_rejections.insert(
+                        pos,
+                        target_rejection_item(url, "target_not_public", core_error_message(&e)),
+                    );
+                    continue;
+                }
+            }
         }
+        fetch_positions.push(pos);
+        fetch_urls.push(url.clone());
     }
     let names = field_names(&schema);
     let started = Instant::now();
@@ -706,13 +748,18 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
     }
 
     let max_chars = MAX_MARKDOWN_CHARS as u32;
-    let (items, backend) = if deps.search.has_key() {
-        let keyed = deps.search.extract_keyed(&urls, &schema, max_chars).await;
+    let (items, backend) = if fetch_urls.is_empty() {
+        (Vec::new(), "preflight")
+    } else if deps.search.has_key() {
+        let keyed = deps
+            .search
+            .extract_keyed(&fetch_urls, &schema, max_chars)
+            .await;
         match keyed {
             UpstreamOutcome::Ok(items) => (items, "fetch-keyed"),
             other => {
                 record_extract_failure(deps, &other);
-                if let Some(items) = page_level_rejection_items(&other, &urls) {
+                if let Some(items) = page_level_rejection_items(&other, &fetch_urls) {
                     (items, "fetch-keyed")
                 } else {
                     if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
@@ -721,11 +768,15 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
                             Some(retry),
                         ));
                     }
-                    match deps.search.extract_public(&urls, &schema, max_chars).await {
+                    match deps
+                        .search
+                        .extract_public(&fetch_urls, &schema, max_chars)
+                        .await
+                    {
                         UpstreamOutcome::Ok(items) => (items, "fetch-public"),
                         other => {
                             record_extract_failure(deps, &other);
-                            if let Some(items) = page_level_rejection_items(&other, &urls) {
+                            if let Some(items) = page_level_rejection_items(&other, &fetch_urls) {
                                 (items, "fetch-public")
                             } else {
                                 return Err(extract_failure(other));
@@ -736,11 +787,15 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
             }
         }
     } else {
-        match deps.search.extract_public(&urls, &schema, max_chars).await {
+        match deps
+            .search
+            .extract_public(&fetch_urls, &schema, max_chars)
+            .await
+        {
             UpstreamOutcome::Ok(items) => (items, "fetch-public"),
             other => {
                 record_extract_failure(deps, &other);
-                if let Some(items) = page_level_rejection_items(&other, &urls) {
+                if let Some(items) = page_level_rejection_items(&other, &fetch_urls) {
                     (items, "fetch-public")
                 } else {
                     return Err(extract_failure(other));
@@ -754,10 +809,19 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
     );
     deps.metrics.record_provider(ROUTE_EXTRACT, backend);
 
-    let assigned = assign_items(&urls, items);
+    let assigned = assign_items(&fetch_urls, items);
+    let mut assigned_by_position: HashMap<usize, Option<ProviderFetchItem>> = HashMap::new();
+    for (pos, item) in fetch_positions.iter().copied().zip(assigned) {
+        assigned_by_position.insert(pos, item);
+    }
 
     let mut profiles = Vec::with_capacity(urls.len());
-    for (requested, item) in urls.iter().zip(assigned) {
+    for (pos, requested) in urls.iter().enumerate() {
+        let item = if let Some(item) = preflight_rejections.remove(&pos) {
+            Some(item)
+        } else {
+            assigned_by_position.remove(&pos).flatten()
+        };
         profiles.push(profile_one(deps, requested, item, &profile, &schema, &names).await);
     }
     let failed = profiles.iter().filter(|p| p.status == "failed").count();
@@ -1595,7 +1659,7 @@ fn equivalent_watch(deps: &Deps<'_>, logical_key: &str) -> Option<WatchRow> {
     deps.store
         .watch_list(deps.agent)
         .into_iter()
-        .find(|row| row.logical_key == logical_key)
+        .find(|row| row.logical_key == logical_key && row.status != "deleting")
 }
 
 async fn lookup_monitor_by_create_key(
@@ -1670,6 +1734,10 @@ async fn persist_watch_for_monitor(
         }
         Err(e) => {
             if let Some(existing) = deps.store.watch_by_monitor(deps.agent, &monitor.id) {
+                return Ok(existing);
+            }
+            if let Some(existing) = deps.store.watch_by_logical(deps.agent, logical_key) {
+                cleanup_unstored_monitor(deps, &monitor.id).await;
                 return Ok(existing);
             }
             cleanup_unstored_monitor(deps, &monitor.id).await;
@@ -1792,7 +1860,7 @@ pub async fn watch_create(
         .map_err(|e| CoreError::upstream(format!("watch create body cannot serialize: {}", e)))?;
     let spec_json = serde_json::to_string(&WatchSpecSnapshot::from(&spec))
         .map_err(|e| CoreError::upstream(format!("watch create spec cannot serialize: {}", e)))?;
-    let (pending, fresh) = deps
+    let (pending, fresh) = match deps
         .store
         .watch_pending_get_or_put(
             deps.agent,
@@ -1801,7 +1869,17 @@ pub async fn watch_create(
             &body_json,
             &spec_json,
         )
-        .map_err(CoreError::upstream)?;
+        .map_err(CoreError::upstream)?
+    {
+        WatchCreateReservation::ExistingWatch(row) => return Ok(watch_view(&row)),
+        WatchCreateReservation::DeletingWatch => {
+            return Err(CoreError::Conflict(
+                "this watch is being deleted; retry the create after the delete finishes"
+                    .to_string(),
+            ))
+        }
+        WatchCreateReservation::Pending(pending, fresh) => (pending, fresh),
+    };
     let key = pending.idempotency_key.clone();
     let provider_body = if fresh {
         provider_body
@@ -1866,12 +1944,23 @@ pub async fn watch_delete(deps: &Deps<'_>, id: &str) -> Result<(), CoreError> {
         .store
         .watch_get(deps.agent, id)
         .ok_or_else(|| CoreError::NotFound(format!("unknown watch id: {}", id)))?;
+    let prior_status = row.status.clone();
+    deps.store
+        .watch_status_set(deps.agent, id, "deleting")
+        .map_err(CoreError::upstream)?;
     match deps.search.monitor_delete(&row.monitor_id).await {
         MonitorCall::Ok(()) | MonitorCall::Rejected { status: 404, .. } => {}
         other => {
-            monitor_result(other, "watch delete")?;
+            let result = monitor_result(other, "watch delete");
+            if let Err(e) = deps.store.watch_status_set(deps.agent, id, &prior_status) {
+                tracing::warn!(event = "watch_status_restore_failed", error = %e, "watch");
+            }
+            result?;
         }
     }
+    deps.store
+        .watch_pending_drop_logical(deps.agent, &row.logical_key)
+        .map_err(CoreError::upstream)?;
     deps.store
         .watch_delete(deps.agent, id)
         .map_err(CoreError::upstream)?;
@@ -2043,7 +2132,8 @@ async fn topic_changes(
                 // Namespace watch captures from ordinary web-search captures:
                 // identical text found through both lanes must not let the
                 // later search relabel the watch citation's provenance.
-                let hashed = format!("watch\n{}\n{}\n{}", result.url, title, snippet);
+                let hashed = serde_json::to_string(&json!(["watch", result.url, title, snippet]))
+                    .unwrap_or_default();
                 let _evidence_write_guard = deps.store.watch_evidence_lock();
                 if let Some(citation) = deps.store.watch_item_get(&watch.id, &item_id) {
                     citation
