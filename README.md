@@ -256,9 +256,9 @@ encoded pagination fields changed. `next_offset` in the JSON body carries
 the same cursor.
 
 Search pagination uses result offsets inside the upstream provider's single
-ranked window of 50 results (`offset + limit <= 50`). The gateway asks for
-one extra result when possible and emits a search `Link` only when that
-extra result proves a next page exists:
+ranked window of 50 results (offset capped at 50). The gateway captures that
+full window and emits a search `Link` only when rows beyond the requested
+slice prove a next page exists:
 
 ```http
 Link: </v1/research/search?offset=10&limit=10>; rel="next"

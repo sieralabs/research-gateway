@@ -81,7 +81,7 @@ pub struct SearchRequest {
     #[serde(default)]
     pub sort: Option<String>,
     /// Zero-based result offset. The provider exposes one ranked window of
-    /// at most 50 results, so offset + limit must stay inside that window.
+    /// at most 50 results, so offset is capped at that boundary.
     #[serde(default)]
     pub offset: u64,
 }
@@ -964,17 +964,17 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
             )))
         }
     };
-    let end = req.offset.saturating_add(u64::from(limit));
-    if end > u64::from(SEARCH_MAX_LIMIT) {
+    if req.offset > u64::from(SEARCH_MAX_LIMIT) {
         return Err(CoreError::BadInput(format!(
-            "offset + limit must be at most {}",
+            "offset must be at most {}",
             SEARCH_MAX_LIMIT
         )));
     }
-    // Ask for one extra result when the provider window has room for it;
-    // that extra row is how the gateway knows a next page exists without
-    // inventing a cursor the provider does not support.
-    let capture_limit = end.saturating_add(1).min(u64::from(SEARCH_MAX_LIMIT)) as u32;
+    // The provider has no cursor or offset parameter. Capture its whole
+    // ranked window on every page so local sorting/filtering sees the same
+    // result set for each slice; a smaller lookahead could reorder freshness
+    // pages or hide later site matches.
+    let capture_limit = SEARCH_MAX_LIMIT;
     if let Some(site) = &req.site {
         if !valid_site_or_path(site) {
             return Err(CoreError::BadInput(
@@ -1137,9 +1137,9 @@ fn shape_search_page_for_request(
 ) -> (Vec<SearchResult>, Option<u64>) {
     let shaped = shape_search_results(items, req.site.as_deref(), freshness_sort);
     let end = req.offset.saturating_add(u64::from(limit));
-    // The upstream call asks for one row beyond the page whenever the
-    // provider's 50-result window permits it. A row beyond `end` is positive
-    // proof of a next page; without it no cursor is emitted.
+    // The upstream call captures the provider's full 50-result window. A row
+    // beyond `end` is positive proof of a next page; without it no cursor is
+    // emitted because the provider exposes no cursor beyond that window.
     let next_offset = ((shaped.len() as u64) > end).then_some(end);
     let offset = usize::try_from(req.offset).unwrap_or(usize::MAX);
     let results = shaped

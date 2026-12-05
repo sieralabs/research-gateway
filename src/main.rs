@@ -6054,9 +6054,23 @@ Both redirect destinations serve these words.",
         assert_eq!(body["offset"], serde_json::json!(2));
         assert!(body.get("next_offset").is_none());
 
+        // A continuation near the end of the provider window is valid even
+        // when fewer than `limit` slots remain; it simply returns a short or
+        // empty final page.
+        let resp = client
+            .post(format!("{}/v1/research/search", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({"query": "machine learning", "limit": 10, "offset": 45}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["offset"], serde_json::json!(45));
+
         let captured = provider.search_bodies.lock().unwrap().clone();
-        assert_eq!(captured[0]["max_results"], serde_json::json!(3));
-        assert_eq!(captured[1]["max_results"], serde_json::json!(5));
+        assert_eq!(captured[0]["max_results"], serde_json::json!(50));
+        assert_eq!(captured[1]["max_results"], serde_json::json!(50));
     }
 
     #[tokio::test]

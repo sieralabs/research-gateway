@@ -593,7 +593,7 @@ fn request_schemas() -> serde_json::Value {
                 "mode": { "type": "string", "description": "provider retrieval mode, passed through" },
                 "snippet_max_length": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "snippet length in characters" },
                 "sort": { "type": "string", "enum": ["relevance", "freshness"], "default": "relevance", "description": "freshness sorts newest published_at first, undated results last" },
-                "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "zero-based result offset; offset + limit must be at most 50 because the provider exposes one ranked 50-result window" }
+                "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "zero-based result offset; offset is capped at 50 because the provider exposes one ranked 50-result window" }
             }
         },
         "AisaSearchRequest": {

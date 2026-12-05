@@ -169,7 +169,7 @@ Because these endpoints use JSON POST bodies, the target is a continuation
 descriptor, not a GET URL: repeat the original request body with the encoded
 pagination fields changed. Fetch pagination is in characters
 (<code>offset</code>, <code>max_chars</code>); search pagination is in results
-(<code>offset</code>, <code>limit</code>, with <code>offset + limit &lt;= 50</code>).
+(<code>offset</code>, <code>limit</code>; <code>offset</code> is capped at 50).
 Batch responses may contain several comma-separated link-values; their
 <code>item=N</code> parameter identifies the zero-based batch item.</p>
 
