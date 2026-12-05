@@ -318,7 +318,8 @@ impl Store {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create db dir {}: {}", parent.display(), e))?;
         }
-        let conn = Connection::open(path).map_err(|e| format!("cannot open db {}: {}", path, e))?;
+        let mut conn =
+            Connection::open(path).map_err(|e| format!("cannot open db {}: {}", path, e))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 5000;
@@ -606,51 +607,74 @@ impl Store {
         // Move duplicate rows created by early versions onto legacy keys.
         // Keeping them visible preserves each monitor's distinct history;
         // queued pauses stop duplicate polling without deleting that history.
-        let duplicate_rows: Vec<(String, String, String, String)> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, workspace, logical_key, monitor_id FROM watches
-                     WHERE logical_key <> ''
-                     ORDER BY workspace, logical_key, created_at, id",
+        // The scan, rekeying, pause queue, and unique index are one SQLite
+        // transaction: an interrupted startup either migrates completely or
+        // still looks unmigrated on the next open.
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| format!("watch duplicate migration tx failed: {}", e))?;
+            let duplicate_rows: Vec<(String, String, String, String)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, workspace, logical_key, monitor_id FROM watches
+                         WHERE logical_key <> ''
+                         ORDER BY workspace, logical_key, created_at, id",
+                    )
+                    .map_err(|e| format!("watch duplicate scan failed: {}", e))?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })
+                    .map_err(|e| format!("watch duplicate scan failed: {}", e))?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("watch duplicate scan failed: {}", e))?
+            };
+            let mut kept = std::collections::HashMap::new();
+            for (watch_id, workspace, logical_key, monitor_id) in duplicate_rows {
+                if kept
+                    .insert((workspace.clone(), logical_key.clone()), ())
+                    .is_none()
+                {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE watches SET logical_key = ?2 WHERE id = ?1",
+                    params![watch_id, format!("{}-legacy-{}", logical_key, watch_id)],
                 )
-                .map_err(|e| format!("watch duplicate scan failed: {}", e))?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })
-                .map_err(|e| format!("watch duplicate scan failed: {}", e))?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("watch duplicate scan failed: {}", e))?
-        };
-        let mut kept = std::collections::HashMap::new();
-        for (watch_id, workspace, logical_key, monitor_id) in duplicate_rows {
-            if kept
-                .insert((workspace.clone(), logical_key.clone()), ())
-                .is_none()
-            {
-                continue;
+                .map_err(|e| format!("watch duplicate legacy migration failed: {}", e))?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO watch_pause_pending (monitor_id, workspace, watch_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![monitor_id, workspace, watch_id, now_secs() as i64],
+                )
+                .map_err(|e| format!("watch duplicate pause migration failed: {}", e))?;
             }
-            conn.execute(
-                "UPDATE watches SET logical_key = ?2 WHERE id = ?1",
-                params![watch_id, format!("{}-legacy-{}", logical_key, watch_id)],
+            // Recover databases left behind by the non-transactional migration:
+            // a rekeyed legacy row without its pause job is still duplicate
+            // polling. Original logical keys are hexadecimal, so `-legacy-`
+            // can only come from this migration. Paused/disabled rows do not
+            // need another provider call.
+            tx.execute(
+                "INSERT OR IGNORE INTO watch_pause_pending (monitor_id, workspace, watch_id, created_at)
+                 SELECT monitor_id, workspace, id, ?1 FROM watches
+                 WHERE instr(logical_key, '-legacy-') > 0
+                   AND status NOT IN ('paused', 'disabled')",
+                params![now_secs() as i64],
             )
-            .map_err(|e| format!("watch duplicate legacy migration failed: {}", e))?;
-            conn.execute(
-                "INSERT OR IGNORE INTO watch_pause_pending (monitor_id, workspace, watch_id, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![monitor_id, workspace, watch_id, now_secs() as i64],
+            .map_err(|e| format!("watch legacy pause recovery failed: {}", e))?;
+            tx.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_watches_logical ON watches(workspace, logical_key) WHERE logical_key <> ''",
+                [],
             )
-            .map_err(|e| format!("watch duplicate pause migration failed: {}", e))?;
+            .map_err(|e| format!("watch logical unique index failed: {}", e))?;
+            tx.commit()
+                .map_err(|e| format!("watch duplicate migration commit failed: {}", e))?;
         }
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_watches_logical ON watches(workspace, logical_key) WHERE logical_key <> ''",
-            [],
-        )
-        .map_err(|e| format!("watch logical unique index failed: {}", e))?;
         // Migration for DBs created before the advisories.aliases column
         // (Fable QA bug 3): add it idempotently — a duplicate-column
         // error just means it already exists. Existing rows are kept
@@ -5708,14 +5732,6 @@ impl Store {
         let tx = conn
             .transaction()
             .map_err(|e| format!("watch delete transaction failed: {}", e))?;
-        let logical_key: Option<String> = tx
-            .query_row(
-                "SELECT logical_key FROM watches WHERE id = ?1 AND workspace = ?2",
-                params![id, workspace],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("watch delete lookup failed: {}", e))?;
         let removed = tx
             .execute(
                 "DELETE FROM watches WHERE id = ?1 AND workspace = ?2",
@@ -5730,31 +5746,6 @@ impl Store {
                 params![id],
             )
             .map_err(|e| format!("watch pause pending delete failed: {}", e))?;
-            if let Some(logical_key) = logical_key.filter(|key| !key.contains("-legacy-")) {
-                let legacy_prefix = format!("{}-legacy-%", logical_key);
-                let survivor: Option<String> = tx
-                    .query_row(
-                        "SELECT id FROM watches
-                         WHERE workspace = ?1 AND logical_key LIKE ?2 AND status = 'active'
-                         ORDER BY created_at, id LIMIT 1",
-                        params![workspace, legacy_prefix],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| format!("watch legacy survivor lookup failed: {}", e))?;
-                if let Some(survivor_id) = survivor {
-                    tx.execute(
-                        "UPDATE watches SET logical_key = ?2 WHERE id = ?1",
-                        params![survivor_id, logical_key],
-                    )
-                    .map_err(|e| format!("watch legacy survivor promotion failed: {}", e))?;
-                    tx.execute(
-                        "DELETE FROM watch_pause_pending WHERE watch_id = ?1",
-                        params![survivor_id],
-                    )
-                    .map_err(|e| format!("watch legacy pause cancellation failed: {}", e))?;
-                }
-            }
         }
         tx.commit()
             .map_err(|e| format!("watch delete commit failed: {}", e))?;
@@ -6710,8 +6701,9 @@ mod tests {
     }
 
     /// Upgrading a database that already has duplicate logical watches keeps
-    /// the oldest row, queues the losing monitors as orphans, and leaves the
-    /// unique index enforceable.
+    /// every row visible, queues the losing monitors for pausing, and leaves
+    /// the unique index enforceable. Deleting the original does not promote a
+    /// paused history row, so an identical create can start a fresh monitor.
     #[test]
     fn open_migrates_duplicate_logical_watches() {
         let path =
@@ -6750,10 +6742,25 @@ mod tests {
         assert_eq!(pauses.len(), 1);
         assert_eq!(pauses[0].monitor_id, "mon-dup");
         assert_eq!(pauses[0].watch_id, "watch-dup");
+        assert!(store
+            .watch_put(
+                "tester",
+                "page",
+                "https://x.example",
+                "dup-key",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon-conflict",
+                "active",
+            )
+            .is_err());
         assert!(store.watch_delete("tester", "watch-old").unwrap());
         let dup = store.watch_get("tester", "watch-dup").unwrap();
-        assert_eq!(dup.logical_key, "dup-key");
-        assert!(store.watch_pause_pending_list().is_empty());
+        assert_eq!(dup.logical_key, "dup-key-legacy-watch-dup");
+        assert_eq!(store.watch_pause_pending_list().len(), 1);
         assert!(store
             .watch_put(
                 "tester",
@@ -6768,7 +6775,99 @@ mod tests {
                 "mon-third",
                 "active",
             )
-            .is_err());
+            .is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A database interrupted after rekeying but before queueing is repaired
+    /// on the next open: the legacy row is queued again unless it is already
+    /// paused or disabled upstream.
+    #[test]
+    fn open_recovers_legacy_rows_missing_pause_jobs() {
+        let path = std::env::temp_dir().join(format!(
+            "rgw-store-watch-legacy-recover-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(path.to_str().unwrap()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE watches (
+                    id TEXT PRIMARY KEY, workspace TEXT NOT NULL, kind TEXT NOT NULL,
+                    target TEXT NOT NULL, logical_key TEXT NOT NULL DEFAULT '',
+                    name TEXT, watch_for TEXT, sensitivity TEXT, interval TEXT NOT NULL,
+                    min_importance INTEGER NOT NULL, monitor_id TEXT NOT NULL,
+                    status TEXT NOT NULL, created_at INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            for (id, key, monitor, status) in [
+                ("watch-old", "dup-key", "mon-old", "active"),
+                ("watch-dup", "dup-key-legacy-watch-dup", "mon-dup", "active"),
+                (
+                    "watch-done",
+                    "dup-key-legacy-watch-done",
+                    "mon-done",
+                    "paused",
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO watches VALUES (?1,'tester','page','https://x.example',?2,NULL,NULL,NULL,'6h',3,?3,?4,1)",
+                    params![id, key, monitor, status],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let pauses = store.watch_pause_pending_list();
+        assert_eq!(pauses.len(), 1);
+        assert_eq!(pauses[0].monitor_id, "mon-dup");
+        assert_eq!(pauses[0].watch_id, "watch-dup");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// If the pause insert cannot be written, the migration transaction rolls
+    /// back the rekeying too. The next startup can therefore retry the whole
+    /// migration instead of seeing a unique key with no queued pause.
+    #[test]
+    fn failed_pause_migration_rolls_back_watch_rekeying() {
+        let path = std::env::temp_dir().join(format!(
+            "rgw-store-watch-dup-rollback-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(path.to_str().unwrap()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE watches (
+                    id TEXT PRIMARY KEY, workspace TEXT NOT NULL, kind TEXT NOT NULL,
+                    target TEXT NOT NULL, logical_key TEXT NOT NULL DEFAULT '',
+                    name TEXT, watch_for TEXT, sensitivity TEXT, interval TEXT NOT NULL,
+                    min_importance INTEGER NOT NULL, monitor_id TEXT NOT NULL,
+                    status TEXT NOT NULL, created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE watch_pause_pending (monitor_id TEXT PRIMARY KEY);",
+            )
+            .unwrap();
+            for (id, monitor, created) in [("watch-old", "mon-old", 1), ("watch-dup", "mon-dup", 2)]
+            {
+                conn.execute(
+                    "INSERT INTO watches VALUES (?1,'tester','page','https://x.example','dup-key',NULL,NULL,NULL,'6h',3,?2,'active',?3)",
+                    params![id, monitor, created],
+                )
+                .unwrap();
+            }
+        }
+        assert!(Store::open(path.to_str().unwrap()).is_err());
+        let conn = Connection::open(path.to_str().unwrap()).unwrap();
+        let keys: Vec<String> = conn
+            .prepare("SELECT logical_key FROM watches ORDER BY created_at")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(keys, vec!["dup-key".to_string(), "dup-key".to_string()]);
         let _ = std::fs::remove_file(&path);
     }
 
