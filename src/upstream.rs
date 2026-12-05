@@ -948,6 +948,8 @@ pub struct MonitorVersion {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MonitorResult {
     #[serde(default)]
+    pub id: String,
+    #[serde(default)]
     pub url: String,
     #[serde(default)]
     pub title: Option<String>,
@@ -956,7 +958,7 @@ pub struct MonitorResult {
     #[serde(default)]
     pub importance: Option<i64>,
     #[serde(default)]
-    pub matched_at: String,
+    pub matched_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1018,6 +1020,7 @@ fn provider_error_of(body: &str) -> (String, String) {
             .and_then(|m| m.as_str())
             .or_else(|| v.get("message").and_then(|m| m.as_str()))
             .or_else(|| v.get("detail").and_then(|d| d.as_str()))
+            .or_else(|| err.and_then(|e| e.as_str()))
             .unwrap_or("provider rejected the request");
         return (code.to_string(), message.to_string());
     }
@@ -1654,5 +1657,26 @@ mod tests {
         let scrape_secs = FIRECRAWL_SCRAPE_TIMEOUT_MS as u64 / 1_000;
         assert!(FIRECRAWL_CLIENT_TIMEOUT_SECS > scrape_secs);
         assert!(FIRECRAWL_CLIENT_TIMEOUT_SECS - scrape_secs >= 25);
+    }
+
+    #[test]
+    fn monitor_result_accepts_null_timestamp_and_keeps_id() {
+        let wire: MonitorResultList = serde_json::from_str(
+            r#"{"data":[{"id":"res_null","url":"https://x.example","matched_at":null},{"id":"res_time","url":"https://y.example","matched_at":"2026-12-04T01:00:00Z"}],"has_more":false}"#,
+        )
+        .unwrap();
+        assert_eq!(wire.data[0].id, "res_null");
+        assert!(wire.data[0].matched_at.is_none());
+        assert_eq!(
+            wire.data[1].matched_at.as_deref(),
+            Some("2026-12-04T01:00:00Z")
+        );
+    }
+
+    #[test]
+    fn provider_error_preserves_string_error_message() {
+        let (_code, message) =
+            provider_error_of(r#"{"error":"interval must be at least 10 minutes"}"#);
+        assert_eq!(message, "interval must be at least 10 minutes");
     }
 }

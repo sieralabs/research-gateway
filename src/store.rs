@@ -5403,6 +5403,9 @@ impl Store {
     }
 
     /// Register a watch. Fails when the per-workspace cap is reached.
+    /// Production creates use `watch_put_if_pending` so a stale provider
+    /// result cannot be written after its delete completed.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn watch_put(
         &self,
@@ -5470,6 +5473,115 @@ impl Store {
             status: status.to_string(),
             created_at,
         })
+    }
+
+    /// Register a watch only while its create operation is still pending,
+    /// and clear that operation in the same transaction. This closes the
+    /// race where a delete finishes while a retry is paused upstream and the
+    /// retry later writes a row for the monitor that was just deleted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn watch_put_if_pending(
+        &self,
+        workspace: &str,
+        kind: &str,
+        target: &str,
+        logical_key: &str,
+        name: Option<&str>,
+        watch_for: Option<&str>,
+        sensitivity: Option<&str>,
+        interval: &str,
+        min_importance: i64,
+        monitor_id: &str,
+        status: &str,
+        idempotency_key: &str,
+    ) -> Result<WatchRow, String> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("watch pending write tx failed: {}", e))?;
+        let pending_exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM watch_pending_creates WHERE workspace = ?1 AND logical_key = ?2 AND idempotency_key = ?3)",
+                params![workspace, logical_key, idempotency_key],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| format!("watch pending write lookup failed: {}", e))?
+            != 0;
+        if !pending_exists {
+            return Err("watch create operation is no longer pending".to_string());
+        }
+        let count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM watches WHERE workspace = ?1",
+                params![workspace],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("watch count failed: {}", e))?;
+        if count as usize >= WATCH_CAP_PER_WORKSPACE {
+            return Err(format!(
+                "watch cap reached (max {} per workspace)",
+                WATCH_CAP_PER_WORKSPACE
+            ));
+        }
+        let id = new_row_id("watch", workspace, target);
+        let created_at = now_secs() as i64;
+        tx.execute(
+            "INSERT INTO watches
+                 (id, workspace, kind, target, logical_key, name, watch_for, sensitivity,
+                  interval, min_importance, monitor_id, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                id,
+                workspace,
+                kind,
+                target,
+                logical_key,
+                name,
+                watch_for,
+                sensitivity,
+                interval,
+                min_importance,
+                monitor_id,
+                status,
+                created_at
+            ],
+        )
+        .map_err(|e| format!("watch insert failed: {}", e))?;
+        tx.execute(
+            "DELETE FROM watch_pending_creates WHERE workspace = ?1 AND logical_key = ?2 AND idempotency_key = ?3",
+            params![workspace, logical_key, idempotency_key],
+        )
+        .map_err(|e| format!("watch pending write cleanup failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("watch pending write commit failed: {}", e))?;
+        Ok(WatchRow {
+            id,
+            kind: kind.to_string(),
+            target: target.to_string(),
+            logical_key: logical_key.to_string(),
+            name: name.map(|s| s.to_string()),
+            watch_for: watch_for.map(|s| s.to_string()),
+            sensitivity: sensitivity.map(|s| s.to_string()),
+            interval: interval.to_string(),
+            min_importance,
+            monitor_id: monitor_id.to_string(),
+            status: status.to_string(),
+            created_at,
+        })
+    }
+
+    /// Mark a migration-paused watch unless a delete owns its transition.
+    /// Keeping the pause job queued for a deleting row lets a failed delete
+    /// be followed by the pause instead of restoring a stale active state.
+    pub fn watch_pause_mark_active(&self, workspace: &str, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn
+            .execute(
+                "UPDATE watches SET status = 'paused' WHERE workspace = ?1 AND id = ?2 AND status <> 'deleting'",
+                params![workspace, id],
+            )
+            .map_err(|e| format!("watch pause status failed: {}", e))?;
+        Ok(changed > 0)
     }
 
     /// Newest watches of one workspace.
@@ -6869,6 +6981,81 @@ mod tests {
             .unwrap();
         assert_eq!(keys, vec!["dup-key".to_string(), "dup-key".to_string()]);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn watch_put_if_pending_rejects_stale_operations() {
+        let store = Store::open(":memory:").unwrap();
+        let reserved = store
+            .watch_pending_get_or_put("tester", "logical", "op-1", "{}", "{}")
+            .unwrap();
+        assert!(matches!(reserved, WatchCreateReservation::Pending(_, true)));
+        let row = store
+            .watch_put_if_pending(
+                "tester",
+                "page",
+                "https://x.example",
+                "logical",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon-1",
+                "active",
+                "op-1",
+            )
+            .unwrap();
+        assert_eq!(row.monitor_id, "mon-1");
+        assert!(store.watch_pending_list("tester").is_empty());
+        let err = store
+            .watch_put_if_pending(
+                "tester",
+                "page",
+                "https://x.example",
+                "logical",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon-deleted",
+                "active",
+                "op-1",
+            )
+            .unwrap_err();
+        assert!(err.contains("no longer pending"));
+    }
+
+    #[test]
+    fn pause_mark_does_not_overwrite_deleting() {
+        let store = Store::open(":memory:").unwrap();
+        let row = store
+            .watch_put(
+                "tester",
+                "page",
+                "https://x.example",
+                "logical-pause",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon-pause",
+                "active",
+            )
+            .unwrap();
+        store
+            .watch_status_set("tester", &row.id, "deleting")
+            .unwrap();
+        assert!(!store.watch_pause_mark_active("tester", &row.id).unwrap());
+        assert_eq!(
+            store.watch_get("tester", &row.id).unwrap().status,
+            "deleting"
+        );
+        store.watch_status_set("tester", &row.id, "active").unwrap();
+        assert!(store.watch_pause_mark_active("tester", &row.id).unwrap());
+        assert_eq!(store.watch_get("tester", &row.id).unwrap().status, "paused");
     }
 
     /// A retry that reaches reservation after the first create has already

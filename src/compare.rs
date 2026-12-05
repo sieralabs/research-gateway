@@ -496,7 +496,7 @@ fn is_empty_value(value: &Value, field_schema: Option<&Value>) -> bool {
         Value::String(s) => {
             let t = s.trim();
             if t.is_empty() {
-                return true;
+                return !schema_allows_value(field_schema, value);
             }
             let sentinel = t.eq_ignore_ascii_case("null") || t.eq_ignore_ascii_case("unknown");
             sentinel && !schema_allows(field_schema, t)
@@ -1629,11 +1629,13 @@ pub async fn sweep_legacy_watch_pauses(search: &SearchProviderClient, store: &St
     for pending in store.watch_pause_pending_list() {
         match search.monitor_pause(&pending.monitor_id).await {
             MonitorCall::Ok(_) => {
-                if let Err(e) =
-                    store.watch_status_set(&pending.workspace, &pending.watch_id, "paused")
-                {
-                    tracing::warn!(event = "legacy_watch_pause_status_failed", error = %e, "watch");
-                    continue;
+                match store.watch_pause_mark_active(&pending.workspace, &pending.watch_id) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => {
+                        tracing::warn!(event = "legacy_watch_pause_status_failed", error = %e, "watch");
+                        continue;
+                    }
                 }
                 if let Err(e) = store.watch_pause_pending_drop(&pending.monitor_id) {
                     tracing::warn!(event = "legacy_watch_pause_drop_failed", error = %e, "watch");
@@ -1751,13 +1753,14 @@ async fn persist_watch_for_monitor(
     spec: &WatchSpec,
     logical_key: &str,
     monitor: &MonitorWire,
+    idempotency_key: &str,
 ) -> Result<WatchRow, CoreError> {
     let status = monitor
         .status
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "active".to_string());
-    match deps.store.watch_put(
+    match deps.store.watch_put_if_pending(
         deps.agent,
         &spec.kind,
         &spec.target,
@@ -1769,6 +1772,7 @@ async fn persist_watch_for_monitor(
         spec.min_importance,
         &monitor.id,
         &status,
+        idempotency_key,
     ) {
         Ok(row) => {
             if let Err(e) = deps.store.watch_status_set(deps.agent, &row.id, &status) {
@@ -1850,7 +1854,14 @@ async fn resolve_pending_watch_create(
         drop_pending_create(deps, &pending.idempotency_key);
         return Ok(None);
     };
-    let stored = persist_watch_for_monitor(deps, &spec, &pending.logical_key, &monitor).await;
+    let stored = persist_watch_for_monitor(
+        deps,
+        &spec,
+        &pending.logical_key,
+        &monitor,
+        &pending.idempotency_key,
+    )
+    .await;
     match stored {
         Ok(row) => {
             drop_pending_create(deps, &pending.idempotency_key);
@@ -1965,7 +1976,7 @@ pub async fn watch_create(
             "the provider created a monitor without an id",
         ));
     }
-    let stored = persist_watch_for_monitor(deps, &spec, &logical_key, &monitor).await;
+    let stored = persist_watch_for_monitor(deps, &spec, &logical_key, &monitor, &key).await;
     match stored {
         Ok(row) => {
             drop_pending_create(deps, &key);
@@ -1994,6 +2005,11 @@ pub async fn watch_delete(deps: &Deps<'_>, id: &str) -> Result<(), CoreError> {
         .store
         .watch_get(deps.agent, id)
         .ok_or_else(|| CoreError::NotFound(format!("unknown watch id: {}", id)))?;
+    if row.status == "deleting" {
+        return Err(CoreError::Conflict(
+            "this watch is already being deleted; retry after that delete finishes".to_string(),
+        ));
+    }
     let prior_status = row.status.clone();
     deps.store
         .watch_status_set(deps.agent, id, "deleting")
@@ -2172,7 +2188,15 @@ async fn topic_changes(
         if result.url.trim().is_empty() {
             continue;
         }
-        let item_id = format!("{}|{}", result.url, result.matched_at);
+        let item_id = match result
+            .matched_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(matched_at) => format!("{}|{}", result.url, matched_at),
+            None if !result.id.trim().is_empty() => format!("{}|id:{}", result.url, result.id),
+            None => format!("{}|missing-matched-at", result.url),
+        };
         let evidence_id = match deps.store.watch_item_get(&watch.id, &item_id) {
             Some(Some(id)) => Some(id),
             Some(None) => None,
@@ -2242,7 +2266,7 @@ async fn topic_changes(
             items: Vec::new(),
             diff: None,
             fetched_at: None,
-            matched_at: Some(result.matched_at.clone()).filter(|s| !s.trim().is_empty()),
+            matched_at: result.matched_at.clone().filter(|s| !s.trim().is_empty()),
             importance: result.importance,
             notified: None,
         });
@@ -2294,10 +2318,10 @@ mod tests {
                 // id that does not exist, so the fixture stores one first.
                 let ev = store
                     .evidence_put(
-                        "agent-a", "", url, None, None, None, None, "fetch", "body", None,
+                        "agent-a", url, url, None, None, None, None, "fetch", "body", None,
                     )
                     .expect("evidence put");
-                let fields = fields.replace("ev_x", &ev).replace("ev_2", &ev);
+                let fields = fields.replace("ev_1", &ev).replace("ev_2", &ev);
                 store
                     .profile_put("agent-a", url, kind, "{}", &fields, Some(&ev), "ok")
                     .expect("profile put")
@@ -2532,6 +2556,16 @@ mod tests {
             rows[1].evidence_id.as_deref()
         );
         assert_eq!(matrix.empty_cells, 3);
+    }
+
+    #[test]
+    fn blank_string_const_is_data_not_empty() {
+        let schema = json!({"type": "string", "const": ""});
+        assert!(!is_empty_value(
+            &Value::String(String::new()),
+            Some(&schema)
+        ));
+        assert!(is_empty_value(&Value::String(String::new()), None));
     }
 
     #[test]

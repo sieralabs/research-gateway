@@ -5007,6 +5007,7 @@ mod tests {
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let monitor_rows = monitors.clone();
         let monitor_rows_for_patch = monitors.clone();
+        let monitor_rows_for_delete = monitors.clone();
         let idempotent_ids: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let create_keys = idempotent_ids.clone();
@@ -5146,13 +5147,15 @@ Both redirect destinations serve these words.",
                     "title": "Rival ships multi-agent research",
                     "summary": "Rival launched a multi-agent research mode.",
                     "importance": 5,
-                    "matched_at": "2026-12-04T02:00:00Z"
+                    "id": "res_null_timestamp",
+                    "matched_at": null
                 }),
                 serde_json::json!({
                     "url": "https://rival.example/changelog",
                     "title": "Changelog: button colour",
                     "summary": "Cosmetic change.",
                     "importance": 2,
+                    "id": "res_timestamped",
                     "matched_at": "2026-12-04T01:00:00Z"
                 }),
             ]
@@ -5307,9 +5310,14 @@ Both redirect destinations serve these words.",
             )
             .route(
                 "/v1/monitors/{id}",
-                axum::routing::delete(move || {
+                axum::routing::delete(move |axum::extract::Path(id): axum::extract::Path<String>| {
                     let deletes = delete_counter.clone();
+                    let monitors = monitor_rows_for_delete.clone();
                     async move {
+                        let rows = monitors.lock().unwrap_or_else(|e| e.into_inner());
+                        if !rows.iter().any(|m| m["id"] == serde_json::json!(id)) {
+                            return axum::http::StatusCode::NOT_FOUND;
+                        }
                         deletes.fetch_add(1, Ordering::SeqCst);
                         axum::http::StatusCode::NO_CONTENT
                     }
@@ -5449,11 +5457,21 @@ Both redirect destinations serve these words.",
             .unwrap()
             .contains("no longer exists"));
         assert!(bad["evidence_id"].is_null());
-        assert!(bad["fields"]
+        let good_names: std::collections::BTreeSet<_> = good["fields"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|f| f["empty"] == serde_json::json!(true)));
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        let bad_fields = bad["fields"].as_array().unwrap();
+        let bad_names: std::collections::BTreeSet<_> = bad_fields
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(bad_names, good_names);
+        assert!(bad_fields
+            .iter()
+            .all(|f| f["empty"] == serde_json::json!(true) && f["value"].is_null()));
 
         // The capture is readable evidence, scoped to the caller.
         assert!(state
@@ -5557,8 +5575,11 @@ Both redirect destinations serve these words.",
             hq["cells"][1]["value"],
             serde_json::json!("Berlin, Germany")
         );
-        for cell in hq["cells"].as_array().unwrap() {
-            assert!(cell["evidence_id"].as_str().unwrap().starts_with("ev_"));
+        for (idx, cell) in hq["cells"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(
+                cell["evidence_id"].as_str().unwrap(),
+                extracted["profiles"][idx]["evidence_id"].as_str().unwrap()
+            );
         }
         assert!(matrix["empty_cells"].as_u64().unwrap() >= 1);
 

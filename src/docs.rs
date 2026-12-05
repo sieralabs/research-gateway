@@ -1873,7 +1873,7 @@ fn response_schemas_compare() -> serde_json::Value {
                 "name": { "type": "string" },
                 "interval": { "type": "string" },
                 "monitor_id": { "type": "string", "description": "id monitor di provider" },
-                "status": { "type": "string", "enum": ["active", "paused", "completed", "disabled"] },
+                "status": { "type": "string", "enum": ["active", "paused", "completed", "disabled", "deleting"] },
                 "created_at": { "type": "integer" },
                 "watch_for": { "type": "string" },
                 "sensitivity": { "type": "string" },
