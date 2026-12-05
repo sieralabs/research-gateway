@@ -5033,6 +5033,24 @@ mod tests {
                     })),
                 );
             }
+            if urls.len() > 1 {
+                if let Some((index, _)) = urls.iter().enumerate().find(|(_, url)| {
+                    url.as_str()
+                        .unwrap_or_default()
+                        .contains("private-index.example")
+                }) {
+                    return (
+                        axum::http::StatusCode::FORBIDDEN,
+                        axum::Json(serde_json::json!({
+                            "error": {
+                                "code": "private_url_not_allowed",
+                                "message": "URL resolves to a private address",
+                                "param": format!("urls[{}]", index)
+                            }
+                        })),
+                    );
+                }
+            }
             let mut results = Vec::new();
             for entry in urls {
                 let url = entry.as_str().unwrap_or("").to_string();
@@ -5486,6 +5504,43 @@ Both redirect destinations serve these words.",
         assert_eq!(stored.profile_kind, "company");
     }
 
+    /// An indexed provider rejection preserves the bad URL's row even when
+    /// the shared limiter refuses the retry: remaining URLs become explicit
+    /// rate-limited rows instead of disappearing into a batch-wide 429.
+    #[tokio::test]
+    async fn extract_retry_limit_returns_per_url_failures() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, state) = spawn_test_app_with_provider(provider).await;
+        for _ in 0..4 {
+            assert!(state
+                .limits
+                .check_search_global(auth::SearchEndpoint::Fetch)
+                .is_none());
+        }
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/extract", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "profile": "company",
+                "urls": ["https://private-index.example/", "https://alt.example/"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let rows = body["profiles"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["status"], serde_json::json!("failed"));
+        assert_eq!(
+            rows[0]["error"]["code"],
+            serde_json::json!("private_url_not_allowed")
+        );
+        assert_eq!(rows[1]["status"], serde_json::json!("failed"));
+        assert_eq!(rows[1]["error"]["code"], serde_json::json!("rate_limited"));
+    }
+
     #[tokio::test]
     async fn extract_custom_schema_returns_only_the_requested_field() {
         let provider = spawn_mock_compare_provider().await;
@@ -5603,6 +5658,66 @@ Both redirect destinations serve these words.",
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    /// Inconclusive DNS during pending-watch recovery is not a confirmed
+    /// target-policy violation: it must neither delete provider history nor
+    /// block unrelated watch creates. The pending operation stays recoverable.
+    #[tokio::test]
+    async fn unresolvable_pending_watch_stays_recoverable_without_blocking_creates() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, state) = spawn_test_app_with_provider_enforcement(provider, true).await;
+        let pending_key = "rgw-test-unresolvable-pending";
+        let target = "https://definitely-unresolvable.invalid/";
+        let pending_body = serde_json::json!({
+            "type": "page",
+            "name": "unresolvable page",
+            "page": {
+                "url": target,
+                "watch_for": "text",
+                "sensitivity": "meaningful"
+            },
+            "schedule": {"type": "interval", "value": "6h"},
+            "metadata": {"research_gateway_create": pending_key}
+        });
+        let pending_spec = serde_json::json!({
+            "kind": "page",
+            "target": target,
+            "interval": "6h",
+            "name": "unresolvable page",
+            "watch_for": "text",
+            "sensitivity": "meaningful",
+            "min_importance": 3
+        });
+        state
+            .store
+            .watch_pending_get_or_put(
+                "tester",
+                "logical-unresolvable-pending",
+                pending_key,
+                &pending_body.to_string(),
+                &pending_spec.to_string(),
+            )
+            .expect("pending create row");
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://example.com/"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(state
+            .store
+            .watch_pending_list("tester")
+            .iter()
+            .any(|p| p.idempotency_key == pending_key));
+        assert!(state.store.watch_orphan_list("tester").is_empty());
     }
 
     /// A watch the local store refuses (cap reached) must not leave the

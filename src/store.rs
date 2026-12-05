@@ -5698,23 +5698,35 @@ impl Store {
         workspace: &str,
         idempotency_key: &str,
         monitor_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("watch pending orphan tx failed: {}", e))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO watch_orphans (monitor_id, workspace, created_at) VALUES (?1, ?2, ?3)",
-            params![monitor_id, workspace, now_secs() as i64],
-        )
-        .map_err(|e| format!("watch pending orphan insert failed: {}", e))?;
-        tx.execute(
-            "DELETE FROM watch_pending_creates WHERE workspace = ?1 AND idempotency_key = ?2",
-            params![workspace, idempotency_key],
-        )
-        .map_err(|e| format!("watch pending orphan cleanup failed: {}", e))?;
+        let owned: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM watches WHERE workspace = ?1 AND monitor_id = ?2",
+                params![workspace, monitor_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("watch orphan owner lookup failed: {}", e))?;
+        let pending_removed = tx
+            .execute(
+                "DELETE FROM watch_pending_creates WHERE workspace = ?1 AND idempotency_key = ?2",
+                params![workspace, idempotency_key],
+            )
+            .map_err(|e| format!("watch pending orphan cleanup failed: {}", e))?;
+        let claimed = owned == 0 && pending_removed > 0;
+        if claimed {
+            tx.execute(
+                "INSERT OR REPLACE INTO watch_orphans (monitor_id, workspace, created_at) VALUES (?1, ?2, ?3)",
+                params![monitor_id, workspace, now_secs() as i64],
+            )
+            .map_err(|e| format!("watch pending orphan insert failed: {}", e))?;
+        }
         tx.commit()
-            .map_err(|e| format!("watch pending orphan commit failed: {}", e))
+            .map_err(|e| format!("watch pending orphan commit failed: {}", e))?;
+        Ok(claimed)
     }
 
     /// Write the provider-reported status back to a watch row, so the
@@ -7131,6 +7143,51 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("no longer pending"));
+    }
+
+    #[test]
+    fn pending_orphan_is_claimed_only_for_unowned_pending_monitors() {
+        let store = Store::open(":memory:").unwrap();
+        assert!(matches!(
+            store
+                .watch_pending_get_or_put("tester", "logical", "op-claim", "{}", "{}")
+                .unwrap(),
+            WatchCreateReservation::Pending(_, true)
+        ));
+        assert!(store
+            .watch_pending_orphan("tester", "op-claim", "mon-orphan")
+            .unwrap());
+        assert_eq!(store.watch_orphan_list("tester"), vec!["mon-orphan"]);
+
+        assert!(matches!(
+            store
+                .watch_pending_get_or_put("tester", "logical-owned", "op-owned", "{}", "{}")
+                .unwrap(),
+            WatchCreateReservation::Pending(_, true)
+        ));
+        store
+            .watch_put_if_pending(
+                "tester",
+                "page",
+                "https://x.example",
+                "logical-owned",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon-owned",
+                "active",
+                "op-owned",
+            )
+            .unwrap();
+        assert!(!store
+            .watch_pending_orphan("tester", "op-owned", "mon-owned")
+            .unwrap());
+        assert!(!store
+            .watch_orphan_list("tester")
+            .iter()
+            .any(|id| id == "mon-owned"));
     }
 
     #[test]

@@ -36,7 +36,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::auth::SearchEndpoint;
-use crate::core::{guard_public_target, CoreError, Deps};
+use crate::core::{
+    classify_public_target, guard_public_target, CoreError, Deps, PublicTargetRejection,
+};
 use crate::store::{ProfileRow, Store, WatchCreateReservation, WatchPendingCreate, WatchRow};
 use crate::upstream::{
     MonitorCall, MonitorCreateBody, MonitorPageTarget, MonitorSchedule, MonitorSearchTarget,
@@ -758,10 +760,22 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
             if first_keyed_attempt {
                 first_keyed_attempt = false;
             } else if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
-                return Err(CoreError::rate_limited(
-                    "search provider global rate limit exceeded, try again shortly",
-                    Some(retry),
-                ));
+                for (pos, url) in fetch_positions.iter().copied().zip(fetch_urls.iter()) {
+                    preflight_rejections.insert(
+                        pos,
+                        target_rejection_item(
+                            url,
+                            "rate_limited",
+                            format!(
+                                "search provider global rate limit exceeded; retry after {} seconds",
+                                retry
+                            ),
+                        ),
+                    );
+                }
+                fetch_positions.clear();
+                fetch_urls.clear();
+                break UpstreamOutcome::Ok(Vec::new());
             }
             let outcome = deps
                 .search
@@ -1838,13 +1852,16 @@ async fn persist_watch_for_monitor(
                 }
                 return Ok(existing);
             }
-            if let Err(err) =
-                deps.store
-                    .watch_pending_orphan(deps.agent, idempotency_key, &monitor.id)
+            match deps
+                .store
+                .watch_pending_orphan(deps.agent, idempotency_key, &monitor.id)
             {
-                tracing::warn!(event = "watch_pending_orphan_failed", error = %err, "watch");
+                Ok(true) => cleanup_unstored_monitor(deps, &monitor.id).await,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(event = "watch_pending_orphan_failed", error = %err, "watch")
+                }
             }
-            cleanup_unstored_monitor(deps, &monitor.id).await;
             Err(CoreError::Conflict(format!("watch not stored: {}", e)))
         }
     }
@@ -1867,16 +1884,25 @@ async fn resolve_pending_watch_create(
     let mut monitor = lookup_monitor_by_create_key(deps, &pending.idempotency_key).await?;
     if let (Some(spec), Some(found)) = (spec.as_ref(), monitor.as_ref()) {
         if deps.enforce_public_targets && spec.kind == "page" {
-            if let Err(policy_error) = guard_public_target(&spec.target).await {
+            if let Err(policy_error) = classify_public_target(&spec.target).await {
                 tracing::warn!(
                     event = "watch_pending_policy_cleanup",
                     error = ?policy_error,
                     "watch"
                 );
-                deps.store
+                if policy_error == PublicTargetRejection::Unresolvable {
+                    // DNS is inconclusive rather than a confirmed violation:
+                    // keep the operation for a later recovery without blocking
+                    // this unrelated create, and never delete recoverable history.
+                    return Ok(None);
+                }
+                if deps
+                    .store
                     .watch_pending_orphan(deps.agent, &pending.idempotency_key, &found.id)
-                    .map_err(CoreError::upstream)?;
-                cleanup_unstored_monitor(deps, &found.id).await;
+                    .map_err(CoreError::upstream)?
+                {
+                    cleanup_unstored_monitor(deps, &found.id).await;
+                }
                 return Ok(None);
             }
         }
@@ -1888,15 +1914,21 @@ async fn resolve_pending_watch_create(
             return Ok(None);
         };
         if let Some(spec) = spec.as_ref() {
-            if deps.enforce_public_targets
-                && spec.kind == "page"
-                && guard_public_target(&spec.target).await.is_err()
-            {
-                // No monitor exists upstream, so an unapproved target can
-                // simply retire its uncertainty record; unrelated watches
-                // must not stay blocked behind it.
-                drop_pending_create(deps, &pending.idempotency_key);
-                return Ok(None);
+            if deps.enforce_public_targets && spec.kind == "page" {
+                match classify_public_target(&spec.target).await {
+                    Ok(()) => {}
+                    Err(PublicTargetRejection::Unresolvable) => {
+                        // Inconclusive DNS: keep the operation recoverable, but
+                        // let this unrelated create continue.
+                        return Ok(None);
+                    }
+                    Err(_) => {
+                        // No monitor exists upstream, so a confirmed violation
+                        // can retire its uncertainty record.
+                        drop_pending_create(deps, &pending.idempotency_key);
+                        return Ok(None);
+                    }
+                }
             }
         }
         match deps
