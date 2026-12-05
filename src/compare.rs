@@ -753,10 +753,27 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
     let (items, backend) = if fetch_urls.is_empty() {
         (Vec::new(), "preflight")
     } else if deps.search.has_key() {
-        let keyed = deps
-            .search
-            .extract_keyed(&fetch_urls, &schema, max_chars)
-            .await;
+        let keyed = loop {
+            let outcome = deps
+                .search
+                .extract_keyed(&fetch_urls, &schema, max_chars)
+                .await;
+            if let Some((bad_index, error)) = private_url_rejection_index(&outcome) {
+                if bad_index < fetch_urls.len() {
+                    let url = fetch_urls.remove(bad_index);
+                    let original_pos = fetch_positions.remove(bad_index);
+                    preflight_rejections.insert(
+                        original_pos,
+                        target_rejection_item(&url, &error.code, error.message),
+                    );
+                    if fetch_urls.is_empty() {
+                        break UpstreamOutcome::Ok(Vec::new());
+                    }
+                    continue;
+                }
+            }
+            break outcome;
+        };
         match keyed {
             UpstreamOutcome::Ok(items) => (items, "fetch-keyed"),
             other => {
@@ -848,6 +865,28 @@ fn record_extract_failure<T>(deps: &Deps<'_>, outcome: &UpstreamOutcome<T>) {
 /// (the documented example is one blocked URL returning 403 target_blocked).
 /// They are page failures, not credential or schema failures, so convert them
 /// back into one failed row per requested URL and preserve the provider code.
+fn private_url_rejection_index(
+    outcome: &UpstreamOutcome<Vec<ProviderFetchItem>>,
+) -> Option<(usize, FieldError)> {
+    let UpstreamOutcome::Status {
+        error: Some(body), ..
+    } = outcome
+    else {
+        return None;
+    };
+    let error = error_of(body);
+    if error.code != "private_url_not_allowed" {
+        return None;
+    }
+    let nested = body.get("error").filter(|e| e.is_object()).unwrap_or(body);
+    let param = nested
+        .get("param")
+        .or_else(|| body.get("param"))
+        .and_then(Value::as_str)?;
+    let digits: String = param.strip_prefix("urls[")?.strip_suffix(']')?.to_string();
+    Some((digits.parse().ok()?, error))
+}
+
 fn page_level_rejection_items(
     outcome: &UpstreamOutcome<Vec<ProviderFetchItem>>,
     urls: &[String],
@@ -1234,12 +1273,13 @@ pub fn compare(deps: &Deps<'_>, req: &CompareRequest) -> Result<CompareOutcome, 
         )));
     }
     let mut rows = Vec::with_capacity(ids.len());
-    for id in &ids {
-        match deps.store.profile_get(deps.agent, id) {
+    for (id, row) in ids
+        .iter()
+        .zip(deps.store.profiles_get_many(deps.agent, &ids))
+    {
+        match row {
             Some(p) => rows.push(p),
-            None => {
-                return Err(CoreError::NotFound(format!("unknown profile id: {}", id)));
-            }
+            None => return Err(CoreError::NotFound(format!("unknown profile id: {}", id))),
         }
     }
     Ok(build_matrix(&rows))
@@ -1774,12 +1814,7 @@ async fn persist_watch_for_monitor(
         &status,
         idempotency_key,
     ) {
-        Ok(row) => {
-            if let Err(e) = deps.store.watch_status_set(deps.agent, &row.id, &status) {
-                tracing::warn!(event = "watch_status_save_failed", error = %e, "watch");
-            }
-            Ok(deps.store.watch_get(deps.agent, &row.id).unwrap_or(row))
-        }
+        Ok(row) => Ok(deps.store.watch_get(deps.agent, &row.id).unwrap_or(row)),
         Err(e) => {
             if let Some(existing) = deps.store.watch_by_monitor(deps.agent, &monitor.id) {
                 return Ok(existing);
@@ -1793,6 +1828,12 @@ async fn persist_watch_for_monitor(
                     ));
                 }
                 return Ok(existing);
+            }
+            if let Err(err) =
+                deps.store
+                    .watch_pending_orphan(deps.agent, idempotency_key, &monitor.id)
+            {
+                tracing::warn!(event = "watch_pending_orphan_failed", error = %err, "watch");
             }
             cleanup_unstored_monitor(deps, &monitor.id).await;
             Err(CoreError::Conflict(format!("watch not stored: {}", e)))
@@ -1813,6 +1854,12 @@ async fn resolve_pending_watch_create(
     deps: &Deps<'_>,
     pending: &WatchPendingCreate,
 ) -> Result<Option<WatchRow>, CoreError> {
+    let spec = pending_spec(pending);
+    if let Some(spec) = spec.as_ref() {
+        if deps.enforce_public_targets && spec.kind == "page" {
+            guard_public_target(&spec.target).await?;
+        }
+    }
     let mut monitor = lookup_monitor_by_create_key(deps, &pending.idempotency_key).await?;
     if monitor.is_none() {
         let Ok(body) = serde_json::from_str::<MonitorCreateBody>(&pending.body_json) else {
@@ -1848,7 +1895,7 @@ async fn resolve_pending_watch_create(
         ));
     }
 
-    let Some(spec) = pending_spec(pending) else {
+    let Some(spec) = spec else {
         tracing::warn!(event = "watch_pending_spec_corrupt", "watch");
         cleanup_unstored_monitor(deps, &monitor.id).await;
         drop_pending_create(deps, &pending.idempotency_key);
@@ -2003,17 +2050,17 @@ static WATCH_DELETE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::syn
 /// upstream (404) still removes the local row, so a stale watch can
 /// always be cleaned up.
 pub async fn watch_delete(deps: &Deps<'_>, id: &str) -> Result<(), CoreError> {
-    let row = deps
-        .store
-        .watch_get(deps.agent, id)
-        .ok_or_else(|| CoreError::NotFound(format!("unknown watch id: {}", id)))?;
     // Serialize live deletes in this process without persisting ownership in
-    // SQLite. A retry after restart can therefore reclaim an interrupted
-    // `deleting` row and finish it through the idempotent provider-404 path.
+    // SQLite. The row is read only after this lock: a queued retry cannot
+    // carry a stale logical key across a completed delete and recreate.
     let _delete_guard = WATCH_DELETE_LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
         .await;
+    let row = deps
+        .store
+        .watch_get(deps.agent, id)
+        .ok_or_else(|| CoreError::NotFound(format!("unknown watch id: {}", id)))?;
     let prior_status = row.status.clone();
     deps.store
         .watch_status_set(deps.agent, id, "deleting")
@@ -2021,9 +2068,16 @@ pub async fn watch_delete(deps: &Deps<'_>, id: &str) -> Result<(), CoreError> {
     match deps.search.monitor_delete(&row.monitor_id).await {
         MonitorCall::Ok(()) | MonitorCall::Rejected { status: 404, .. } => {}
         other => {
+            let definite_refusal = matches!(other, MonitorCall::Rejected { .. });
             let result = monitor_result(other, "watch delete");
-            if let Err(e) = deps.store.watch_status_set(deps.agent, id, &prior_status) {
-                tracing::warn!(event = "watch_status_restore_failed", error = %e, "watch");
+            // A transport/timeout outcome can mean the provider deleted the
+            // monitor but the response was lost. Keep `deleting` then; the
+            // retry is idempotent through upstream 404. Restore only after
+            // a definitive provider refusal proves the monitor still exists.
+            if definite_refusal {
+                if let Err(e) = deps.store.watch_status_set(deps.agent, id, &prior_status) {
+                    tracing::warn!(event = "watch_status_restore_failed", error = %e, "watch");
+                }
             }
             result?;
         }
@@ -2100,17 +2154,16 @@ async fn page_changes(
                 if let Some(citation) = deps.store.watch_item_get(&watch.id, &item_id) {
                     citation
                 } else {
-                    match deps.store.evidence_put(
+                    match deps.store.evidence_put_watch_item(
                         deps.agent,
                         &capture,
                         &watch.target,
-                        None,
                         version.title.as_deref(),
                         version.summary.as_deref(),
-                        None,
                         "watch",
                         &capture,
-                        None,
+                        &watch.id,
+                        &item_id,
                     ) {
                         Ok(id) => {
                             // The mapping is what makes a later poll idempotent:
@@ -2216,17 +2269,16 @@ async fn topic_changes(
                 if let Some(citation) = deps.store.watch_item_get(&watch.id, &item_id) {
                     citation
                 } else {
-                    match deps.store.evidence_put(
+                    match deps.store.evidence_put_watch_item(
                         deps.agent,
                         &hashed,
                         &result.url,
-                        None,
                         Some(title.as_str()).filter(|t| !t.is_empty()),
                         Some(snippet.as_str()).filter(|s| !s.is_empty()),
-                        None,
                         "watch",
                         "",
-                        None,
+                        &watch.id,
+                        &item_id,
                     ) {
                         Ok(id) => {
                             // The mapping is what makes a later poll idempotent:

@@ -1152,6 +1152,7 @@ impl Store {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -1193,6 +1194,7 @@ impl Store {
             None,
             visibility,
             entity,
+            None,
         )
     }
 
@@ -1235,6 +1237,7 @@ impl Store {
             Some(origin_fetched_at),
             None,
             None,
+            None,
         )
     }
 
@@ -1260,6 +1263,7 @@ impl Store {
         origin_fetched_at: Option<i64>,
         visibility: Option<&str>,
         entity: Option<&str>,
+        watch_link: Option<(&str, &str)>,
     ) -> Result<String, String> {
         let content_hash = Self::sha256_hex(hashed_content.as_bytes());
         let id = Self::evidence_id(workspace, &content_hash);
@@ -1332,6 +1336,15 @@ impl Store {
                     ],
                 )
                 .map_err(|e| format!("evidence update failed: {}", e))?;
+                if let Some((watch_id, item_key)) = watch_link {
+                    tx.execute(
+                        "INSERT INTO watch_items (watch_id, item_key, evidence_id, purged, saved_at)
+                         VALUES (?1, ?2, ?3, 0, ?4)
+                         ON CONFLICT(watch_id, item_key) DO UPDATE SET evidence_id = excluded.evidence_id, purged = 0, saved_at = excluded.saved_at",
+                        params![watch_id, item_key, existing_id, now],
+                    )
+                    .map_err(|e| format!("watch item link failed: {}", e))?;
+                }
                 tx.commit()
                     .map_err(|e| format!("evidence commit failed: {}", e))?;
                 Ok(existing_id)
@@ -1363,11 +1376,54 @@ impl Store {
                     ],
                 )
                 .map_err(|e| format!("evidence insert failed: {}", e))?;
+                if let Some((watch_id, item_key)) = watch_link {
+                    tx.execute(
+                        "INSERT INTO watch_items (watch_id, item_key, evidence_id, purged, saved_at)
+                         VALUES (?1, ?2, ?3, 0, ?4)
+                         ON CONFLICT(watch_id, item_key) DO UPDATE SET evidence_id = excluded.evidence_id, purged = 0, saved_at = excluded.saved_at",
+                        params![watch_id, item_key, id, now],
+                    )
+                    .map_err(|e| format!("watch item link failed: {}", e))?;
+                }
                 tx.commit()
                     .map_err(|e| format!("evidence commit failed: {}", e))?;
                 Ok(id)
             }
         }
+    }
+
+    /// Save a watch capture and its saved-item citation in one transaction.
+    /// The redundant outer upsert may still run for compatibility, but a
+    /// crash after this commit can never leave capture without its link.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evidence_put_watch_item(
+        &self,
+        workspace: &str,
+        hashed_content: &str,
+        url: &str,
+        title: Option<&str>,
+        snippet: Option<&str>,
+        source: &str,
+        markdown: &str,
+        watch_id: &str,
+        item_key: &str,
+    ) -> Result<String, String> {
+        self.evidence_put_inner(
+            workspace,
+            hashed_content,
+            url,
+            None,
+            title,
+            snippet,
+            None,
+            source,
+            markdown,
+            None,
+            None,
+            None,
+            None,
+            Some((watch_id, item_key)),
+        )
     }
 
     /// Full evidence record by id (markdown included), or None.
@@ -5392,6 +5448,7 @@ impl Store {
 
     /// One profile, scoped to its workspace (another agent's profile is
     /// indistinguishable from a missing one).
+    #[cfg(test)]
     pub fn profile_get(&self, workspace: &str, id: &str) -> Option<ProfileRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
@@ -5609,6 +5666,55 @@ impl Store {
             watch_from_row,
         )
         .ok()
+    }
+
+    /// Load requested profiles in one read transaction, preserving request
+    /// order. This keeps every compared column on one database snapshot even
+    /// when two extractions cite the same capture.
+    pub fn profiles_get_many(&self, workspace: &str, ids: &[String]) -> Vec<Option<ProfileRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(tx) = conn.unchecked_transaction() else {
+            return ids.iter().map(|_| None).collect();
+        };
+        ids.iter()
+            .map(|id| {
+                tx.query_row(
+                    "SELECT * FROM profiles WHERE id = ?1 AND workspace = ?2",
+                    params![id, workspace],
+                    profile_from_row,
+                )
+                .optional()
+                .ok()
+                .flatten()
+            })
+            .collect()
+    }
+
+    /// Convert a failed pending create into an orphan-cleanup job atomically.
+    /// Retries can no longer adopt the monitor while its provider delete is
+    /// still in flight.
+    pub fn watch_pending_orphan(
+        &self,
+        workspace: &str,
+        idempotency_key: &str,
+        monitor_id: &str,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("watch pending orphan tx failed: {}", e))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO watch_orphans (monitor_id, workspace, created_at) VALUES (?1, ?2, ?3)",
+            params![monitor_id, workspace, now_secs() as i64],
+        )
+        .map_err(|e| format!("watch pending orphan insert failed: {}", e))?;
+        tx.execute(
+            "DELETE FROM watch_pending_creates WHERE workspace = ?1 AND idempotency_key = ?2",
+            params![workspace, idempotency_key],
+        )
+        .map_err(|e| format!("watch pending orphan cleanup failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("watch pending orphan commit failed: {}", e))
     }
 
     /// Write the provider-reported status back to a watch row, so the

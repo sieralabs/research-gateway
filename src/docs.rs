@@ -1482,7 +1482,7 @@ fn response_schemas_triage() -> serde_json::Value {
             "description": "Satu paket dari upload + hasilnya — 'scanned dan bersih' bisa dibedakan dari 'tidak pernah dicek'.",
             "required": ["name", "status", "temuan_count"],
             "properties": {
-                "name": { "type": "string" },
+                "name": { "type": "string", "nullable": true },
                 "version": { "type": "string" },
                 "ecosystem": { "type": "string" },
                 "status": { "type": "string", "enum": ["scanned", "unsupported", "unscannable", "failed"] },
@@ -1747,7 +1747,7 @@ fn response_schemas_compare() -> serde_json::Value {
             "type": "object",
             "required": ["name", "value", "empty"],
             "properties": {
-                "name": { "type": "string" },
+                "name": { "type": "string", "nullable": true },
                 "value": { "description": "nilai hasil ekstraksi; null saat empty" },
                 "empty": {
                     "type": "boolean",
