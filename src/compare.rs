@@ -753,7 +753,16 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
     let (items, backend) = if fetch_urls.is_empty() {
         (Vec::new(), "preflight")
     } else if deps.search.has_key() {
+        let mut first_keyed_attempt = true;
         let keyed = loop {
+            if first_keyed_attempt {
+                first_keyed_attempt = false;
+            } else if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
+                return Err(CoreError::rate_limited(
+                    "search provider global rate limit exceeded, try again shortly",
+                    Some(retry),
+                ));
+            }
             let outcome = deps
                 .search
                 .extract_keyed(&fetch_urls, &schema, max_chars)
@@ -1855,18 +1864,41 @@ async fn resolve_pending_watch_create(
     pending: &WatchPendingCreate,
 ) -> Result<Option<WatchRow>, CoreError> {
     let spec = pending_spec(pending);
-    if let Some(spec) = spec.as_ref() {
+    let mut monitor = lookup_monitor_by_create_key(deps, &pending.idempotency_key).await?;
+    if let (Some(spec), Some(found)) = (spec.as_ref(), monitor.as_ref()) {
         if deps.enforce_public_targets && spec.kind == "page" {
-            guard_public_target(&spec.target).await?;
+            if let Err(policy_error) = guard_public_target(&spec.target).await {
+                tracing::warn!(
+                    event = "watch_pending_policy_cleanup",
+                    error = ?policy_error,
+                    "watch"
+                );
+                deps.store
+                    .watch_pending_orphan(deps.agent, &pending.idempotency_key, &found.id)
+                    .map_err(CoreError::upstream)?;
+                cleanup_unstored_monitor(deps, &found.id).await;
+                return Ok(None);
+            }
         }
     }
-    let mut monitor = lookup_monitor_by_create_key(deps, &pending.idempotency_key).await?;
     if monitor.is_none() {
         let Ok(body) = serde_json::from_str::<MonitorCreateBody>(&pending.body_json) else {
             tracing::warn!(event = "watch_pending_body_corrupt", "watch");
             drop_pending_create(deps, &pending.idempotency_key);
             return Ok(None);
         };
+        if let Some(spec) = spec.as_ref() {
+            if deps.enforce_public_targets
+                && spec.kind == "page"
+                && guard_public_target(&spec.target).await.is_err()
+            {
+                // No monitor exists upstream, so an unapproved target can
+                // simply retire its uncertainty record; unrelated watches
+                // must not stay blocked behind it.
+                drop_pending_create(deps, &pending.idempotency_key);
+                return Ok(None);
+            }
+        }
         match deps
             .search
             .monitor_create(&body, &pending.idempotency_key)
