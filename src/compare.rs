@@ -3075,6 +3075,7 @@ mod tests {
             ("ProfileColumn", "evidence_id"),
             ("CompareCell", "evidence_id"),
             ("WatchChangesResponse", "next_cursor"),
+            ("Watch", "name"),
         ] {
             assert_eq!(
                 schemas[schema]["properties"][field]["nullable"],

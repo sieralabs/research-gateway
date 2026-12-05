@@ -5332,17 +5332,22 @@ Both redirect destinations serve these words.",
                     let deletes = delete_counter.clone();
                     let monitors = monitor_rows_for_delete.clone();
                     async move {
-                        let rows = monitors.lock().unwrap_or_else(|e| e.into_inner());
-                        if !rows.iter().any(|m| m["id"] == serde_json::json!(id)) {
+                        let mut rows = monitors.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(position) = rows
+                            .iter()
+                            .position(|m| m["id"] == serde_json::json!(id))
+                        else {
                             return axum::http::StatusCode::NOT_FOUND;
-                        }
+                        };
                         deletes.fetch_add(1, Ordering::SeqCst);
-                        if rows.iter().any(|m| {
-                            m["id"] == serde_json::json!(id)
-                                && m["name"].as_str().unwrap_or_default().contains("delete-error")
-                        }) {
+                        if rows[position]["name"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .contains("delete-error")
+                        {
                             return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
                         }
+                        rows.remove(position);
                         axum::http::StatusCode::NO_CONTENT
                     }
                 })
@@ -5996,7 +6001,7 @@ Both redirect destinations serve these words.",
     async fn watch_create_cleans_up_the_monitor_when_the_store_refuses() {
         let (provider, deletes, _creates, _pauses) =
             spawn_mock_compare_provider_counting_deletes().await;
-        let (base, key, state) = spawn_test_app_with_provider(provider).await;
+        let (base, key, state) = spawn_test_app_with_provider(provider.clone()).await;
         for i in 0..store::WATCH_CAP_PER_WORKSPACE {
             state
                 .store
@@ -6033,6 +6038,22 @@ Both redirect destinations serve these words.",
             deletes.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "the orphaned upstream monitor must be deleted"
+        );
+        let monitors: serde_json::Value = client
+            .get(format!("{}/v1/monitors", provider))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !monitors["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == serde_json::json!("mon_mock_1")),
+            "cleanup must remove the monitor created by the refused watch"
         );
     }
 

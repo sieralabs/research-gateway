@@ -1870,7 +1870,7 @@ fn response_schemas_compare() -> serde_json::Value {
                 "watch_id": { "type": "string", "description": "watch_..." },
                 "kind": { "type": "string" },
                 "target": { "type": "string", "description": "URL (page) atau query (topic)" },
-                "name": { "type": "string" },
+                "name": { "type": "string", "nullable": true },
                 "interval": { "type": "string" },
                 "monitor_id": { "type": "string", "description": "id monitor di provider" },
                 "status": { "type": "string", "enum": ["active", "paused", "completed", "disabled", "deleting"] },
