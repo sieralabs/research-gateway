@@ -1096,6 +1096,18 @@ fn validate_fetch_window(req: &FetchRequest) -> Result<FetchWindow, CoreError> {
 
 /// Slice a character window without splitting Unicode scalar values.
 /// Returns (window, window_len, more_after_window).
+/// A continuation cursor is useful only if it can begin a valid positive
+/// window. At the capture boundary itself there is no valid next request,
+/// so the response must omit the cursor rather than emit one validation
+/// always rejects.
+fn continuation_offset(offset: u64, window_len: u64, more: bool) -> Option<u64> {
+    if !more || window_len == 0 {
+        return None;
+    }
+    let next = offset.saturating_add(window_len);
+    (next < MAX_FETCH_CHARS as u64).then_some(next)
+}
+
 fn slice_chars_window(
     content: &str,
     offset: u64,
@@ -1330,11 +1342,7 @@ fn page_as_outcome(page: Page, url: String, window: FetchWindow) -> FetchOutcome
         body: None,
         offset: window.offset,
         max_chars: window.max_chars,
-        next_offset: if more && window_len > 0 {
-            Some(window.offset + window_len)
-        } else {
-            None
-        },
+        next_offset: continuation_offset(window.offset, window_len, more),
         evidence_id: None, // set by fetch() after the evidence save
         fetched_at: now_secs(),
         served_at: 0, // stamped by fetch() at response time
@@ -1515,11 +1523,7 @@ async fn fetch_raw_uncached(
         body: Some(body),
         offset: window.offset,
         max_chars: window.max_chars,
-        next_offset: if more && window_len > 0 {
-            Some(window.offset + window_len)
-        } else {
-            None
-        },
+        next_offset: continuation_offset(window.offset, window_len, more),
         evidence_id: None,
         fetched_at: now_secs(),
         served_at: 0,
@@ -1885,11 +1889,7 @@ async fn fetch_uncached(
                 body: None,
                 offset: window.offset,
                 max_chars: window.max_chars,
-                next_offset: if truncated && window_len > 0 {
-                    Some(window.offset + window_len)
-                } else {
-                    None
-                },
+                next_offset: continuation_offset(window.offset, window_len, truncated),
                 evidence_id: None, // set by fetch() after the evidence save
                 fetched_at: now_secs(),
                 served_at: 0, // stamped by fetch() at response time
@@ -4375,6 +4375,13 @@ mod tests {
         assert_eq!(tail, "abcd");
         assert_eq!(len, 4);
         assert!(!more);
+    }
+
+    #[test]
+    fn continuation_cursor_never_crosses_the_capture_boundary() {
+        assert_eq!(continuation_offset(450_000, 50_000, true), None);
+        assert_eq!(continuation_offset(449_999, 50_000, true), Some(499_999));
+        assert_eq!(continuation_offset(0, 50_000, false), None);
     }
 
     #[test]
