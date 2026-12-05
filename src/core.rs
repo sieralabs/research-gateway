@@ -2675,11 +2675,23 @@ fn save_fetch_evidence(
     } else {
         truncated
     };
+    // A partial capture is not interchangeable evidence for identical text
+    // found elsewhere or at another window: fold URL and offset into the
+    // dedup key while storing only the fetched text itself.
+    let partial_hash_input = partial_offset.map(|offset| {
+        format!(
+            "{}
+[partial-offset:{}]
+{}",
+            url, offset, markdown
+        )
+    });
+    let hashed_content = partial_hash_input.as_deref().unwrap_or(markdown);
     let preserve_snippet = partial_offset.is_some();
     let result = match (origin_fetched_at, preserve_snippet) {
         (None, false) => deps.store.evidence_put(
             deps.agent,
-            markdown,
+            hashed_content,
             url,
             final_url,
             title,
@@ -2691,7 +2703,7 @@ fn save_fetch_evidence(
         ),
         (None, true) => deps.store.evidence_put_preserving_snippet(
             deps.agent,
-            markdown,
+            hashed_content,
             url,
             final_url,
             title,
@@ -2703,7 +2715,7 @@ fn save_fetch_evidence(
         ),
         (Some(origin), false) => deps.store.evidence_put_preserving_fetch_time(
             deps.agent,
-            markdown,
+            hashed_content,
             url,
             final_url,
             title,
@@ -2716,7 +2728,7 @@ fn save_fetch_evidence(
         ),
         (Some(origin), true) => deps.store.evidence_put_preserving_fetch_time_and_snippet(
             deps.agent,
-            markdown,
+            hashed_content,
             url,
             final_url,
             title,
@@ -5513,45 +5525,51 @@ mod tests {
     }
 
     #[test]
-    fn partial_evidence_refresh_fills_a_missing_offset_snippet() {
-        let h = TestHarness::new("partial-fill");
-        h.store
-            .evidence_put(
-                "tester",
-                "suffix text",
-                "https://example.com/page",
-                None,
-                None,
-                None,
-                None,
-                "search",
-                "suffix text",
-                Some(false),
-            )
-            .expect("legacy evidence without offset metadata");
+    fn partial_evidence_dedup_keeps_url_and_offset_provenance() {
+        let h = TestHarness::new("partial-provenance");
         let deps = h.deps();
-        let id = save_fetch_evidence(
+        let first = save_fetch_evidence(
             &deps,
-            "https://example.com/page",
+            "https://a.example.com/page",
             None,
             None,
             "search",
-            "suffix text",
+            "same suffix",
             Some(false),
             None,
             None,
-            Some(50_000),
+            Some(10),
         )
-        .expect("partial evidence refresh");
-        let row = h.store.evidence_get(&id).expect("evidence row");
-        assert!(
-            row.snippet
-                .as_deref()
-                .unwrap_or("")
-                .contains("character offset 50000"),
-            "snippet: {:?}",
-            row.snippet
+        .expect("first partial evidence");
+        let second = save_fetch_evidence(
+            &deps,
+            "https://b.example.com/page",
+            None,
+            None,
+            "search",
+            "same suffix",
+            Some(false),
+            None,
+            None,
+            Some(20),
+        )
+        .expect("second partial evidence");
+        assert_ne!(
+            first, second,
+            "identical text at another URL/window is distinct evidence"
         );
+        let first_row = h.store.evidence_get(&first).expect("first row");
+        let second_row = h.store.evidence_get(&second).expect("second row");
+        assert!(first_row
+            .snippet
+            .as_deref()
+            .unwrap_or("")
+            .contains("character offset 10"));
+        assert!(second_row
+            .snippet
+            .as_deref()
+            .unwrap_or("")
+            .contains("character offset 20"));
     }
 
     /// A synthetic fetch result: the markdown is saved as evidence (as
