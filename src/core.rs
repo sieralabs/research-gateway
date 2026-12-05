@@ -2418,7 +2418,11 @@ fn batch_provider_budget_retry(err: &CoreError) -> Option<u64> {
             message,
             retry_after_s,
         } if message.starts_with("search provider global rate limit exceeded") => {
-            Some(retry_after_s.unwrap_or(1).clamp(1, 2))
+            let wait = retry_after_s.unwrap_or(1);
+            // Only a per-second window is worth waiting for inside the
+            // batch. An hourly exhaustion must fail fast so the item does
+            // not occupy a concurrency slot needed by quota-free raw fetches.
+            (wait <= 2).then_some(wait.max(1))
         }
         _ => None,
     }
