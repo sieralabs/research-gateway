@@ -1824,6 +1824,8 @@ async fn cleanup_unstored_monitor(deps: &Deps<'_>, monitor_id: &str) {
 /// Persist the local watch for a provider monitor. If a concurrent retry
 /// already persisted the same monitor, that row wins and the monitor is
 /// never deleted from underneath it.
+const PENDING_DNS_DEFERRED_MSG: &str = "url host does not resolve";
+
 async fn persist_watch_for_monitor(
     deps: &Deps<'_>,
     spec: &WatchSpec,
@@ -1841,7 +1843,7 @@ async fn persist_watch_for_monitor(
             Err(PublicTargetRejection::Unresolvable) => {
                 // DNS is inconclusive: keep the pending row so a later pass can
                 // adopt or clean up the monitor once classification succeeds.
-                return Err(CoreError::BadInput("url host does not resolve".to_string()));
+                return Err(CoreError::BadInput(PENDING_DNS_DEFERRED_MSG.to_string()));
             }
             Err(policy_error) => {
                 match deps
@@ -2043,7 +2045,15 @@ async fn resolve_pending_watch_create(
         &pending.idempotency_key,
     )
     .await;
-    stored.map(Some)
+    match stored {
+        Err(CoreError::BadInput(message)) if message == PENDING_DNS_DEFERRED_MSG => {
+            // Recovery must not reject an unrelated create when DNS becomes
+            // inconclusive only at the commit point; the pending row remains
+            // for a later reconciliation pass.
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
 }
 
 /// Finish older uncertain creates before issuing a new one. If the provider
