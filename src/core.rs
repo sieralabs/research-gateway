@@ -621,15 +621,117 @@ fn result_matches_site(raw_url: &str, site: &str) -> bool {
             && (site_path.ends_with('/') || path.as_bytes().get(site_path.len()) == Some(&b'/')))
 }
 
-/// Newest-first ordering for freshness searches. The provider emits ISO
-/// timestamps; undated or malformed values sort last while preserving
-/// their relative provider order through Rust's stable sort.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let month_prime = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let day_of_year = (153 * month_prime + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn parse_fixed_u32(input: &str) -> Option<u32> {
+    if input.is_empty() || !input.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    input.parse().ok()
+}
+
+/// Parse the provider's ISO-like publication timestamps well enough for
+/// chronological ordering. Date-only values are midnight UTC; a missing
+/// time-zone is treated as UTC. Malformed values return None and sort as
+/// undated rather than masquerading as a timestamp.
+fn published_unix_seconds(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if value.len() < 10 {
+        return None;
+    }
+    let year: i64 = value.get(0..4)?.parse().ok()?;
+    if value.as_bytes().get(4) != Some(&b'-') || value.as_bytes().get(7) != Some(&b'-') {
+        return None;
+    }
+    let month = parse_fixed_u32(value.get(5..7)?)?;
+    let day = parse_fixed_u32(value.get(8..10)?)?;
+    if !valid_date_ymd(year, month as i64, day as i64) {
+        return None;
+    }
+    let mut hour = 0i64;
+    let mut minute = 0i64;
+    let mut second = 0i64;
+    let mut offset_seconds = 0i64;
+    if value.len() > 10 {
+        if !matches!(
+            value.as_bytes().get(10),
+            Some(b'T') | Some(b't') | Some(b' ')
+        ) {
+            return None;
+        }
+        let time = value.get(11..)?;
+        let zone_start = time
+            .char_indices()
+            .skip(1)
+            .find(|(_, ch)| matches!(ch, 'Z' | 'z' | '+' | '-'))
+            .map(|(idx, _)| idx)
+            .unwrap_or(time.len());
+        let (clock, zone) = time.split_at(zone_start);
+        let parts: Vec<&str> = clock.split(':').collect();
+        if parts.len() < 2 || parts.len() > 3 {
+            return None;
+        }
+        hour = i64::from(parse_fixed_u32(parts[0])?);
+        minute = i64::from(parse_fixed_u32(parts[1])?);
+        if parts.len() == 3 {
+            let secs = parts[2].split_once('.').map(|(whole, frac)| {
+                if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                    None
+                } else {
+                    parse_fixed_u32(whole)
+                }
+            });
+            second = i64::from(match secs {
+                Some(v) => v?,
+                None => parse_fixed_u32(parts[2])?,
+            });
+        }
+        if hour >= 24 || minute >= 60 || second >= 61 {
+            return None;
+        }
+        if !zone.is_empty() {
+            if zone.eq_ignore_ascii_case("z") {
+                offset_seconds = 0;
+            } else {
+                let sign = if zone.starts_with('-') { -1 } else { 1 };
+                let digits = &zone[1..];
+                let (zh, zm) = if let Some((h, m)) = digits.split_once(':') {
+                    (parse_fixed_u32(h)?, parse_fixed_u32(m)?)
+                } else if digits.len() == 4 {
+                    (
+                        parse_fixed_u32(&digits[..2])?,
+                        parse_fixed_u32(&digits[2..])?,
+                    )
+                } else {
+                    return None;
+                };
+                if zh >= 24 || zm >= 60 {
+                    return None;
+                }
+                offset_seconds = sign * (i64::from(zh) * 3600 + i64::from(zm) * 60);
+            }
+        }
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset_seconds)
+}
+
+/// Newest-first ordering for freshness searches. Undated or malformed
+/// values sort last while preserving their relative provider order through
+/// Rust's stable sort.
 fn sort_results_by_freshness(results: &mut [SearchResult]) {
-    results.sort_by(|a, b| match (&a.published_at, &b.published_at) {
-        (Some(pa), Some(pb)) => pb.cmp(pa),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
+    results.sort_by(|a, b| {
+        let a_ts = a.published_at.as_deref().and_then(published_unix_seconds);
+        let b_ts = b.published_at.as_deref().and_then(published_unix_seconds);
+        b_ts.cmp(&a_ts)
     });
 }
 
@@ -4417,6 +4519,44 @@ mod tests {
                 "https://example.com/new",
                 "https://example.com/old",
                 "https://example.com/undated"
+            ]
+        );
+    }
+
+    #[test]
+    fn freshness_sort_compares_instants_across_offset_formats() {
+        let mut results = vec![
+            SearchResult {
+                url: "https://example.com/offset".into(),
+                title: "offset".into(),
+                snippet: String::new(),
+                // 10:00 UTC, although its wall-clock hour is larger.
+                published_at: Some("2025-01-01T12:00:00+02:00".into()),
+                acquired_at: None,
+            },
+            SearchResult {
+                url: "https://example.com/malformed".into(),
+                title: "malformed".into(),
+                snippet: String::new(),
+                published_at: Some("not-a-date".into()),
+                acquired_at: None,
+            },
+            SearchResult {
+                url: "https://example.com/utc".into(),
+                title: "utc".into(),
+                snippet: String::new(),
+                published_at: Some("2025-01-01T11:30:00Z".into()),
+                acquired_at: None,
+            },
+        ];
+        sort_results_by_freshness(&mut results);
+        let urls: Vec<&str> = results.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://example.com/utc",
+                "https://example.com/offset",
+                "https://example.com/malformed"
             ]
         );
     }
