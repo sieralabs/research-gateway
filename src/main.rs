@@ -5647,6 +5647,19 @@ Both redirect destinations serve these words.",
                 extracted["profiles"][idx]["evidence_id"].as_str().unwrap()
             );
         }
+        let name_row = matrix["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["field"] == serde_json::json!("name"))
+            .unwrap();
+        for (idx, cell) in name_row["cells"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(
+                cell["evidence_id"].as_str().unwrap(),
+                extracted["profiles"][idx]["evidence_id"].as_str().unwrap(),
+                "each populated name cell must cite its own URL capture"
+            );
+        }
         assert!(matrix["empty_cells"].as_u64().unwrap() >= 1);
 
         // One id is not a comparison.
@@ -5817,6 +5830,100 @@ Both redirect destinations serve these words.",
             "only the unrelated create may reach the provider"
         );
         assert!(state.store.watch_pending_list("tester").is_empty());
+    }
+
+    /// Regression for the original lost-response case: the provider already
+    /// has a monitor tagged with the pending operation key. Recovery must
+    /// adopt that monitor rather than creating a duplicate.
+    #[tokio::test]
+    async fn pending_recovery_adopts_the_monitor_created_before_the_lost_response() {
+        let (provider, creates) = spawn_mock_compare_provider_capturing_creates().await;
+        let pending_key = "rgw-test-lost-create-response";
+        let pending_body = serde_json::json!({
+            "type": "page",
+            "name": "lost response watch",
+            "page": {"url": "https://lost.example/pricing", "sensitivity": "meaningful"},
+            "schedule": {"type": "interval", "value": "6h"},
+            "metadata": {"research_gateway_create": pending_key}
+        });
+        reqwest::Client::new()
+            .post(format!("{}/v1/monitors", provider))
+            .header("Idempotency-Key", pending_key)
+            .json(&pending_body)
+            .send()
+            .await
+            .unwrap();
+
+        let (base, key, state) = spawn_test_app_with_provider(provider.clone()).await;
+        let pending_spec = serde_json::json!({
+            "kind": "page",
+            "target": "https://lost.example/pricing",
+            "interval": "6h",
+            "name": "lost response watch",
+            "watch_for": null,
+            "sensitivity": "meaningful",
+            "min_importance": 3
+        });
+        state
+            .store
+            .watch_pending_get_or_put(
+                "tester",
+                "logical-lost-response",
+                pending_key,
+                &pending_body.to_string(),
+                &pending_spec.to_string(),
+            )
+            .expect("pending create row");
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://unrelated.example/pricing"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let resp = client
+            .get(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let listed: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(listed["count"], serde_json::json!(2));
+        let monitors: serde_json::Value = client
+            .get(format!("{}/v1/monitors", provider))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rows = monitors["data"].as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "recovery must not duplicate the lost monitor"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(
+                    |m| m["metadata"]["research_gateway_create"] == serde_json::json!(pending_key)
+                )
+                .count(),
+            1
+        );
+        assert!(state.store.watch_pending_list("tester").is_empty());
+        assert_eq!(
+            creates.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            2,
+            "only the original provider create and the unrelated create may be sent"
+        );
     }
 
     /// A watch the local store refuses (cap reached) must not leave the
@@ -6060,7 +6167,7 @@ Both redirect destinations serve these words.",
     #[tokio::test]
     async fn watch_page_round_trip_lists_changes_once_and_deletes() {
         let provider = spawn_mock_compare_provider().await;
-        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider.clone()).await;
         let client = reqwest::Client::new();
 
         let resp = client
@@ -6084,7 +6191,8 @@ Both redirect destinations serve these words.",
         assert_eq!(watch["interval"], serde_json::json!("1h"));
         assert_eq!(watch["sensitivity"], serde_json::json!("any"));
         assert_eq!(watch["status"], serde_json::json!("active"));
-        assert!(watch["monitor_id"].as_str().unwrap().starts_with("mon_"));
+        let monitor_id = watch["monitor_id"].as_str().unwrap().to_string();
+        assert!(monitor_id.starts_with("mon_"));
 
         let resp = client
             .get(format!("{}/v1/research/watch", base))
@@ -6152,6 +6260,22 @@ Both redirect destinations serve these words.",
             .unwrap();
         let listed: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(listed["count"], serde_json::json!(0));
+        let monitors: serde_json::Value = client
+            .get(format!("{}/v1/monitors", provider))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !monitors["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == serde_json::json!(monitor_id)),
+            "the created provider monitor must be deleted"
+        );
 
         // Deleting twice is a 404.
         let resp = client

@@ -1705,13 +1705,17 @@ pub async fn sweep_legacy_watch_pauses(search: &SearchProviderClient, store: &St
                 }
             }
             MonitorCall::Rejected { status: 404, .. } => {
-                if let Err(e) =
-                    store.watch_status_set(&pending.workspace, &pending.watch_id, "disabled")
-                {
-                    tracing::warn!(event = "legacy_watch_missing_status_failed", error = %e, "watch");
-                }
-                if let Err(e) = store.watch_pause_pending_drop(&pending.monitor_id) {
-                    tracing::warn!(event = "legacy_watch_pause_drop_failed", error = %e, "watch");
+                match store.watch_pause_mark_disabled(&pending.workspace, &pending.watch_id) {
+                    Ok(true) => {
+                        if let Err(e) = store.watch_pause_pending_drop(&pending.monitor_id) {
+                            tracing::warn!(event = "legacy_watch_pause_drop_failed", error = %e, "watch");
+                        }
+                    }
+                    Ok(false) => continue,
+                    Err(e) => {
+                        tracing::warn!(event = "legacy_watch_missing_status_failed", error = %e, "watch");
+                        continue;
+                    }
                 }
             }
             MonitorCall::RateLimited { .. } => break,
@@ -1844,11 +1848,16 @@ async fn persist_watch_for_monitor(
                 return Ok(existing);
             }
             if let Some(existing) = deps.store.watch_by_logical(deps.agent, logical_key) {
-                cleanup_unstored_monitor(deps, &monitor.id).await;
-                // The duplicate monitor is either gone or queued in
-                // watch_orphans, so this operation no longer needs its
-                // metadata reservation.
-                drop_pending_create(deps, idempotency_key);
+                match deps
+                    .store
+                    .watch_pending_orphan(deps.agent, idempotency_key, &monitor.id)
+                {
+                    Ok(true) => cleanup_unstored_monitor(deps, &monitor.id).await,
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(event = "watch_pending_orphan_failed", error = %err, "watch")
+                    }
+                }
                 if existing.status == "deleting" {
                     return Err(CoreError::Conflict(
                         "this watch is being deleted; retry the create after the delete finishes"
@@ -2119,10 +2128,11 @@ pub async fn watch_delete(deps: &Deps<'_>, id: &str) -> Result<(), CoreError> {
         .store
         .watch_get(deps.agent, id)
         .ok_or_else(|| CoreError::NotFound(format!("unknown watch id: {}", id)))?;
-    let prior_status = row.status.clone();
-    deps.store
-        .watch_status_set(deps.agent, id, "deleting")
-        .map_err(CoreError::upstream)?;
+    let prior_status = deps
+        .store
+        .watch_mark_deleting(deps.agent, id)
+        .map_err(CoreError::upstream)?
+        .unwrap_or_else(|| row.status.clone());
     match deps.search.monitor_delete(&row.monitor_id).await {
         MonitorCall::Ok(()) | MonitorCall::Rejected { status: 404, .. } => {}
         other => {
@@ -2622,6 +2632,15 @@ mod tests {
         assert_eq!(matrix.fields, vec!["name", "founded", "stars"]);
         assert_eq!(matrix.rows.len(), 3);
         assert_eq!(matrix.profiles.len(), 2);
+        let names = &matrix.rows[0];
+        assert_eq!(names.field, "name");
+        for (idx, cell) in names.cells.iter().enumerate() {
+            assert_eq!(
+                cell.evidence_id.as_deref(),
+                rows[idx].evidence_id.as_deref(),
+                "each populated name cell must cite its own profile capture"
+            );
+        }
         let founded = &matrix.rows[1];
         assert!(founded.cells[0].empty);
         assert!(

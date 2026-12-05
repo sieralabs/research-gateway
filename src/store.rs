@@ -5746,13 +5746,13 @@ impl Store {
                 |r| r.get(0),
             )
             .map_err(|e| format!("watch orphan owner lookup failed: {}", e))?;
-        let pending_removed = tx
+        let _pending_removed = tx
             .execute(
                 "DELETE FROM watch_pending_creates WHERE workspace = ?1 AND idempotency_key = ?2",
                 params![workspace, idempotency_key],
             )
             .map_err(|e| format!("watch pending orphan cleanup failed: {}", e))?;
-        let claimed = owned == 0 && pending_removed > 0;
+        let claimed = owned == 0;
         if claimed {
             tx.execute(
                 "INSERT OR REPLACE INTO watch_orphans (monitor_id, workspace, created_at) VALUES (?1, ?2, ?3)",
@@ -5775,6 +5775,49 @@ impl Store {
         )
         .map_err(|e| format!("watch status update failed: {}", e))?;
         Ok(())
+    }
+
+    /// Atomically claim a watch for deletion and return the status it had
+    /// inside the same write transaction. This prevents a concurrent pause
+    /// completion from being captured as the pre-delete state after it
+    /// actually finished before the delete claim.
+    pub fn watch_mark_deleting(&self, workspace: &str, id: &str) -> Result<Option<String>, String> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("watch delete claim tx failed: {}", e))?;
+        let prior: Option<String> = tx
+            .query_row(
+                "SELECT status FROM watches WHERE workspace = ?1 AND id = ?2",
+                params![workspace, id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("watch delete claim lookup failed: {}", e))?;
+        if let Some(status) = prior.clone() {
+            tx.execute(
+                "UPDATE watches SET status = 'deleting' WHERE workspace = ?1 AND id = ?2",
+                params![workspace, id],
+            )
+            .map_err(|e| format!("watch delete claim failed: {}", e))?;
+            tx.commit()
+                .map_err(|e| format!("watch delete claim commit failed: {}", e))?;
+            Ok(Some(status))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Mark a missing legacy monitor disabled unless a delete owns the row.
+    pub fn watch_pause_mark_disabled(&self, workspace: &str, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn
+            .execute(
+                "UPDATE watches SET status = 'disabled' WHERE workspace = ?1 AND id = ?2 AND status <> 'deleting'",
+                params![workspace, id],
+            )
+            .map_err(|e| format!("watch pause disabled status failed: {}", e))?;
+        Ok(changed > 0)
     }
 
     /// Queue a provider monitor whose delete failed, so the next create
@@ -7195,6 +7238,23 @@ mod tests {
             .watch_pending_orphan("tester", "op-claim", "mon-orphan")
             .unwrap());
         assert_eq!(store.watch_orphan_list("tester"), vec!["mon-orphan"]);
+        let err = store
+            .watch_put_if_pending(
+                "tester",
+                "page",
+                "https://orphan.example",
+                "logical",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon-orphan",
+                "active",
+                "op-claim",
+            )
+            .unwrap_err();
+        assert!(err.contains("no longer pending"));
 
         assert!(matches!(
             store
@@ -7256,6 +7316,15 @@ mod tests {
         store.watch_status_set("tester", &row.id, "active").unwrap();
         assert!(store.watch_pause_mark_active("tester", &row.id).unwrap());
         assert_eq!(store.watch_get("tester", &row.id).unwrap().status, "paused");
+        assert_eq!(
+            store.watch_mark_deleting("tester", &row.id).unwrap(),
+            Some("paused".to_string())
+        );
+        assert!(!store.watch_pause_mark_disabled("tester", &row.id).unwrap());
+        assert_eq!(
+            store.watch_get("tester", &row.id).unwrap().status,
+            "deleting"
+        );
     }
 
     /// A retry that reaches reservation after the first create has already
