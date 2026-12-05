@@ -35,6 +35,7 @@
 //! returned, never forwarded from the agent's Bearer token.
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Search provider endpoint paths, appended to the configured base URL
@@ -127,8 +128,13 @@ pub enum UpstreamOutcome<T> {
     RateLimited { retry_after_s: Option<u64> },
     /// HTTP 402 — upstream credit quota exhausted. NEVER retry after this.
     QuotaExhausted,
-    /// Any other non-2xx status.
-    Status { status: u16 },
+    /// Any other non-2xx status. The parsed error body is kept when the
+    /// provider sent JSON; several endpoints use the body to distinguish
+    /// a page failure from a request or credential failure.
+    Status {
+        status: u16,
+        error: Option<serde_json::Value>,
+    },
     /// Network / protocol error (connection refused, TLS, invalid body...).
     Transport(String),
     /// The request timed out.
@@ -144,7 +150,7 @@ impl<T> UpstreamOutcome<T> {
                 UpstreamOutcome::RateLimited { retry_after_s }
             }
             UpstreamOutcome::QuotaExhausted => UpstreamOutcome::QuotaExhausted,
-            UpstreamOutcome::Status { status } => UpstreamOutcome::Status { status },
+            UpstreamOutcome::Status { status, error } => UpstreamOutcome::Status { status, error },
             UpstreamOutcome::Transport(e) => UpstreamOutcome::Transport(e),
             UpstreamOutcome::Timeout => UpstreamOutcome::Timeout,
         }
@@ -181,7 +187,12 @@ pub(crate) async fn send_json<T: DeserializeOwned>(
         return UpstreamOutcome::QuotaExhausted;
     }
     if !(200..300).contains(&status) {
-        return UpstreamOutcome::Status { status };
+        let error = resp
+            .text()
+            .await
+            .ok()
+            .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok());
+        return UpstreamOutcome::Status { status, error };
     }
     match resp.json::<T>().await {
         Ok(parsed) => UpstreamOutcome::Ok(parsed),
@@ -552,18 +563,48 @@ impl SearchProviderClient {
     }
 
     /// Create a provider monitor (watch). Keyed only: monitors live in the
-    /// organization behind the key.
-    pub async fn monitor_create(&self, body: &MonitorCreateBody) -> MonitorCall<MonitorWire> {
+    /// organization behind the key. The provider honors Idempotency-Key
+    /// for 24 hours, so an uncertain create can be retried safely.
+    pub async fn monitor_create(
+        &self,
+        body: &MonitorCreateBody,
+        idempotency_key: &str,
+    ) -> MonitorCall<MonitorWire> {
         if !self.has_key() {
             return MonitorCall::Unavailable {
                 message: WATCH_NEEDS_KEY.to_string(),
             };
         }
-        let req = self
+        let mut req = self
             .http_keyed
             .post(self.monitor_url(""))
             .headers(self.keyed_headers())
             .json(body);
+        if !idempotency_key.trim().is_empty() {
+            req = req.header("Idempotency-Key", idempotency_key);
+        }
+        monitor_json(req).await
+    }
+
+    /// Find monitors carrying one exact metadata value. Used to recover a
+    /// monitor whose create response timed out, including after the
+    /// provider's 24-hour idempotency window has expired.
+    pub async fn monitor_list_by_metadata(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> MonitorCall<MonitorList> {
+        if !self.has_key() {
+            return MonitorCall::Unavailable {
+                message: WATCH_NEEDS_KEY.to_string(),
+            };
+        }
+        let filter = format!("metadata[{}]", key);
+        let req = self
+            .http_keyed
+            .get(self.monitor_url(""))
+            .headers(self.keyed_headers())
+            .query(&[(filter.as_str(), value), ("limit", "100")]);
         monitor_json(req).await
     }
 
@@ -649,7 +690,7 @@ impl SearchProviderClient {
 pub const WATCH_NEEDS_KEY: &str =
     "watches need the keyed search provider (SEARCH_API_KEY is empty)";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorPageTarget {
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -658,7 +699,7 @@ pub struct MonitorPageTarget {
     pub sensitivity: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorSearchTarget {
     pub query: String,
     /// The provider calls it `include_domains`; a bare `domains` field is
@@ -667,7 +708,7 @@ pub struct MonitorSearchTarget {
     pub domains: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorSchedule {
     /// The provider takes `cron`, `interval` or `once`; the gateway only
     /// ever asks for an interval.
@@ -687,7 +728,7 @@ impl MonitorSchedule {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorCreateBody {
     pub name: String,
     #[serde(rename = "type")]
@@ -697,6 +738,10 @@ pub struct MonitorCreateBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<MonitorSearchTarget>,
     pub schedule: MonitorSchedule,
+    /// Opaque recovery tag, echoed by the provider and queryable through
+    /// the monitor list endpoint when a create response is uncertain.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub metadata: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -739,6 +784,12 @@ pub struct MonitorResult {
     pub importance: Option<i64>,
     #[serde(default)]
     pub matched_at: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MonitorList {
+    #[serde(default)]
+    pub data: Vec<MonitorWire>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

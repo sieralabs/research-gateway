@@ -29,7 +29,7 @@
 //! GET /v1/monitors/{id}/results lists new search results with
 //! `min_importance`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -37,10 +37,11 @@ use serde_json::{json, Value};
 
 use crate::auth::SearchEndpoint;
 use crate::core::{CoreError, Deps};
-use crate::store::{ProfileRow, WatchRow};
+use crate::store::{ProfileRow, Store, WatchPendingCreate, WatchRow};
 use crate::upstream::{
     MonitorCall, MonitorCreateBody, MonitorPageTarget, MonitorSchedule, MonitorSearchTarget,
     MonitorWire, ProviderAnswerError, ProviderFetchItem, UpstreamOutcome, MAX_MARKDOWN_CHARS,
+    WATCH_NEEDS_KEY,
 };
 
 /// Routes as they appear in metrics (one label per endpoint).
@@ -542,18 +543,29 @@ fn field_names(schema: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Extract the per-URL failure object ({"error": {"code", "message"}})
-/// into the gateway's shape, tolerating a plain string.
+/// Extract a per-URL failure into the gateway's shape. The provider has
+/// used both {"error": {"code", "message"}} and the flatter
+/// {"error": "Not found", "code", "message"}; keep the specific code and
+/// long message instead of collapsing either one to fetch_failed.
 fn error_of(value: &Value) -> FieldError {
-    let err = value.get("error").unwrap_or(value);
+    let nested = value.get("error").filter(|err| err.is_object());
+    let err = nested.unwrap_or(value);
     let code = err
         .get("code")
+        .or_else(|| value.get("code"))
         .and_then(Value::as_str)
         .unwrap_or("fetch_failed");
     let message = err
         .get("message")
+        .or_else(|| value.get("message"))
         .and_then(Value::as_str)
         .map(str::to_string)
+        .or_else(|| {
+            value
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .or_else(|| err.as_str().map(str::to_string))
         .unwrap_or_else(|| "the provider could not fetch this URL".to_string());
     FieldError {
@@ -683,7 +695,11 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
                     UpstreamOutcome::Ok(items) => (items, "fetch-public"),
                     other => {
                         record_extract_failure(deps, &other);
-                        return Err(extract_failure(other));
+                        if let Some(items) = page_level_rejection_items(&other, &urls) {
+                            (items, "fetch-public")
+                        } else {
+                            return Err(extract_failure(other));
+                        }
                     }
                 }
             }
@@ -693,7 +709,11 @@ pub async fn extract(deps: &Deps<'_>, req: &ExtractRequest) -> Result<ExtractOut
             UpstreamOutcome::Ok(items) => (items, "fetch-public"),
             other => {
                 record_extract_failure(deps, &other);
-                return Err(extract_failure(other));
+                if let Some(items) = page_level_rejection_items(&other, &urls) {
+                    (items, "fetch-public")
+                } else {
+                    return Err(extract_failure(other));
+                }
             }
         }
     };
@@ -727,6 +747,55 @@ fn record_extract_failure<T>(deps: &Deps<'_>, outcome: &UpstreamOutcome<T>) {
     }
 }
 
+/// Whole-call target failures happen when every URL failed the same way
+/// (the documented example is one blocked URL returning 403 target_blocked).
+/// They are page failures, not credential or schema failures, so convert them
+/// back into one failed row per requested URL and preserve the provider code.
+fn page_level_rejection_items(
+    outcome: &UpstreamOutcome<Vec<ProviderFetchItem>>,
+    urls: &[String],
+) -> Option<Vec<ProviderFetchItem>> {
+    let UpstreamOutcome::Status {
+        error: Some(body), ..
+    } = outcome
+    else {
+        return None;
+    };
+    let error = error_of(body);
+    if !matches!(
+        error.code.as_str(),
+        "target_blocked"
+            | "target_paywalled"
+            | "target_wrong_page"
+            | "target_http_error"
+            | "content_not_extracted"
+            | "target_timeout"
+            | "target_unreachable"
+            | "page_not_found"
+    ) {
+        return None;
+    }
+    Some(
+        urls.iter()
+            .map(|url| ProviderFetchItem {
+                url: Some(url.clone()),
+                title: None,
+                content: String::new(),
+                total_chars: None,
+                published_at: None,
+                links: Vec::new(),
+                truncated: false,
+                error: Some(json!({
+                    "code": error.code.clone(),
+                    "message": error.message.clone(),
+                })),
+                structured: None,
+                answer_error: None,
+            })
+            .collect(),
+    )
+}
+
 fn extract_failure(outcome: UpstreamOutcome<Vec<ProviderFetchItem>>) -> CoreError {
     match outcome {
         UpstreamOutcome::RateLimited { retry_after_s } => {
@@ -738,11 +807,11 @@ fn extract_failure(outcome: UpstreamOutcome<Vec<ProviderFetchItem>>) -> CoreErro
         UpstreamOutcome::QuotaExhausted => {
             CoreError::upstream("search provider quota exhausted during extraction")
         }
-        UpstreamOutcome::Status { status: 400 } => CoreError::BadInput(
+        UpstreamOutcome::Status { status: 400, .. } => CoreError::BadInput(
             "search provider rejected the extraction request (400); check the schema limits"
                 .to_string(),
         ),
-        UpstreamOutcome::Status { status } => CoreError::upstream(format!(
+        UpstreamOutcome::Status { status, .. } => CoreError::upstream(format!(
             "search provider returned status {} during extraction",
             status
         )),
@@ -825,15 +894,16 @@ async fn profile_one(
     } else {
         item.content.clone()
     };
+    let mut evidence_save_error = None;
     let evidence_id = if markdown.trim().is_empty() {
         None
     } else {
         match deps.store.evidence_put(
             deps.agent,
-            // The requested URL is part of the dedup key: two pages that
-            // return byte-identical markdown keep their own row, so a
-            // profile never cites the other page's capture.
-            &format!("{}\n{}", requested, markdown),
+            // The requested URL and final URL are both part of the dedup
+            // key: identical markdown served from two different redirect
+            // destinations is not the same capture.
+            &format!("{}\n{}\n{}", requested, final_url, markdown),
             requested,
             Some(final_url.as_str()),
             item.title.as_deref(),
@@ -846,6 +916,7 @@ async fn profile_one(
             Ok(id) => Some(id),
             Err(e) => {
                 tracing::warn!(event = "evidence_save_failed", error = %e, "extract");
+                evidence_save_error = Some(e);
                 None
             }
         }
@@ -870,20 +941,33 @@ async fn profile_one(
         });
     }
 
-    let (status, error) = match (&item.answer_error, evidence_id.is_some()) {
-        (Some(err), true) => ("partial".to_string(), Some(answer_error(err))),
-        // The provider reported an error and nothing was captured, so no
-        // evidence backs this row: it is failed, not partial.
-        (Some(err), false) => ("failed".to_string(), Some(answer_error(err))),
-        (None, false) => (
+    let (status, error) = if let Some(storage_error) = evidence_save_error {
+        (
             "failed".to_string(),
             Some(profile_error(
-                "empty_capture",
-                "the provider returned neither content nor a structured result",
+                "evidence_save_failed",
+                format!(
+                    "the capture could not be stored; retry the extraction: {}",
+                    storage_error
+                ),
             )),
-        ),
-        (None, true) if any_empty => ("partial".to_string(), None),
-        (None, true) => ("ok".to_string(), None),
+        )
+    } else {
+        match (&item.answer_error, evidence_id.is_some()) {
+            (Some(err), true) => ("partial".to_string(), Some(answer_error(err))),
+            // The provider reported an error and nothing was captured, so no
+            // evidence backs this row: it is failed, not partial.
+            (Some(err), false) => ("failed".to_string(), Some(answer_error(err))),
+            (None, false) => (
+                "failed".to_string(),
+                Some(profile_error(
+                    "empty_capture",
+                    "the provider returned neither content nor a structured result",
+                )),
+            ),
+            (None, true) if any_empty => ("partial".to_string(), None),
+            (None, true) => ("ok".to_string(), None),
+        }
     };
 
     let stored = deps.store.profile_put(
@@ -1105,6 +1189,49 @@ pub struct WatchSpec {
     pub min_importance: i64,
 }
 
+/// Serializable local half of a pending monitor create. It is what the
+/// original caller asked for, kept so an uncertain provider create can be
+/// completed later without asking the client to retry first.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WatchSpecSnapshot {
+    kind: String,
+    target: String,
+    interval: String,
+    name: String,
+    watch_for: Option<String>,
+    sensitivity: Option<String>,
+    min_importance: i64,
+}
+
+impl From<&WatchSpec> for WatchSpecSnapshot {
+    fn from(spec: &WatchSpec) -> Self {
+        Self {
+            kind: spec.kind.clone(),
+            target: spec.target.clone(),
+            interval: spec.interval.clone(),
+            name: spec.name.clone(),
+            watch_for: spec.watch_for.clone(),
+            sensitivity: spec.sensitivity.clone(),
+            min_importance: spec.min_importance,
+        }
+    }
+}
+
+impl WatchSpecSnapshot {
+    fn into_spec(self, body: MonitorCreateBody) -> WatchSpec {
+        WatchSpec {
+            body,
+            kind: self.kind,
+            target: self.target,
+            interval: self.interval,
+            name: self.name,
+            watch_for: self.watch_for,
+            sensitivity: self.sensitivity,
+            min_importance: self.min_importance,
+        }
+    }
+}
+
 pub fn watch_spec(req: &WatchCreateRequest) -> Result<WatchSpec, CoreError> {
     let kind = req.kind.trim().to_ascii_lowercase();
     let interval_raw = req
@@ -1203,6 +1330,7 @@ pub fn watch_spec(req: &WatchCreateRequest) -> Result<WatchSpec, CoreError> {
                 }),
                 search: None,
                 schedule: MonitorSchedule::interval(interval.clone()),
+                metadata: None,
             };
             Ok(WatchSpec {
                 body,
@@ -1269,6 +1397,7 @@ pub fn watch_spec(req: &WatchCreateRequest) -> Result<WatchSpec, CoreError> {
                     },
                 }),
                 schedule: MonitorSchedule::interval(interval.clone()),
+                metadata: None,
             };
             Ok(WatchSpec {
                 body,
@@ -1333,10 +1462,20 @@ fn monitor_result<T>(call: MonitorCall<T>, action: &str) -> Result<T, CoreError>
                 "{} rejected by the provider ({} {}): {}",
                 action, status, code, message
             ))),
-            401 | 403 => Err(CoreError::upstream(format!(
+            401 => Err(CoreError::upstream(format!(
                 "the provider rejected the gateway's API key ({} {}): {}; watches need a valid key",
                 status, code, message
             ))),
+            403 if code == "monitor_limit_reached" => Err(CoreError::Conflict(format!(
+                "{} refused by the provider monitor limit: {}",
+                action, message
+            ))),
+            403 if matches!(code.as_str(), "invalid_api_key" | "missing_api_key" | "unauthorized") => {
+                Err(CoreError::upstream(format!(
+                    "the provider rejected the gateway's API key ({} {}): {}; watches need a valid key",
+                    status, code, message
+                )))
+            }
             402 | 409 => Err(CoreError::Conflict(format!(
                 "{} refused by the provider ({}): {}",
                 action, code, message
@@ -1350,6 +1489,15 @@ fn monitor_result<T>(call: MonitorCall<T>, action: &str) -> Result<T, CoreError>
                 action, status, code, message
             ))),
         },
+    }
+}
+
+/// Extract the error half of a monitor call that is already known not to
+/// be a success, without requiring the success type to implement Debug.
+fn monitor_failure<T>(call: MonitorCall<T>, action: &str) -> CoreError {
+    match monitor_result(call, action) {
+        Err(e) => e,
+        Ok(_) => CoreError::upstream("provider monitor call unexpectedly succeeded"),
     }
 }
 
@@ -1376,25 +1524,95 @@ async fn sweep_orphan_monitors(deps: &Deps<'_>) {
     }
 }
 
-pub async fn watch_create(
-    deps: &Deps<'_>,
-    req: &WatchCreateRequest,
-) -> Result<WatchView, CoreError> {
-    sweep_orphan_monitors(deps).await;
-    let spec = watch_spec(req)?;
-    let monitor: MonitorWire =
-        monitor_result(deps.search.monitor_create(&spec.body).await, "watch create")?;
-    if monitor.id.trim().is_empty() {
-        return Err(CoreError::upstream(
-            "the provider created a monitor without an id",
-        ));
+const WATCH_CREATE_METADATA_KEY: &str = "research_gateway_create";
+
+/// The provider accepts an Idempotency-Key and indexes monitor metadata.
+/// Deriving both from the workspace plus the canonical body makes a retry
+/// of the same logical watch safe without sending the workspace itself
+/// upstream.
+fn watch_create_key(workspace: &str, body: &MonitorCreateBody) -> String {
+    let body_json = serde_json::to_string(body).unwrap_or_default();
+    let digest = Store::sha256_hex(format!("{}\n{}", workspace, body_json).as_bytes());
+    format!("rgw-{}", &digest[..48])
+}
+
+fn body_with_create_metadata(body: &MonitorCreateBody, key: &str) -> MonitorCreateBody {
+    let mut with_metadata = body.clone();
+    let mut metadata = BTreeMap::new();
+    metadata.insert(WATCH_CREATE_METADATA_KEY.to_string(), key.to_string());
+    with_metadata.metadata = Some(metadata);
+    with_metadata
+}
+
+fn drop_pending_create(deps: &Deps<'_>, key: &str) {
+    if let Err(e) = deps.store.watch_pending_drop(key) {
+        tracing::warn!(event = "watch_pending_drop_failed", error = %e, "watch");
     }
+}
+
+fn equivalent_watch(deps: &Deps<'_>, spec: &WatchSpec) -> Option<WatchRow> {
+    deps.store.watch_list(deps.agent).into_iter().find(|row| {
+        row.kind == spec.kind
+            && row.target == spec.target
+            && row.interval == spec.interval
+            && row.name.as_deref() == Some(spec.name.as_str())
+            && row.watch_for == spec.watch_for
+            && row.sensitivity == spec.sensitivity
+            && row.min_importance == spec.min_importance
+    })
+}
+
+async fn lookup_monitor_by_create_key(
+    deps: &Deps<'_>,
+    key: &str,
+) -> Result<Option<MonitorWire>, CoreError> {
+    let listed = monitor_result(
+        deps.search
+            .monitor_list_by_metadata(WATCH_CREATE_METADATA_KEY, key)
+            .await,
+        "watch pending lookup",
+    )?;
+    Ok(listed.data.into_iter().find(|m| !m.id.trim().is_empty()))
+}
+
+/// Delete a provider monitor that could not be represented locally. A
+/// failed delete is queued in watch_orphans, never silently forgotten.
+async fn cleanup_unstored_monitor(deps: &Deps<'_>, monitor_id: &str) {
+    match deps.search.monitor_delete(monitor_id).await {
+        MonitorCall::Ok(()) | MonitorCall::Rejected { status: 404, .. } => {}
+        other => {
+            if let Err(err) = monitor_result(other, "watch orphan cleanup") {
+                tracing::warn!(
+                    event = "watch_orphan_cleanup_failed",
+                    error = ?err,
+                    "watch"
+                );
+                if let Err(err) = deps.store.watch_orphan_put(deps.agent, monitor_id) {
+                    tracing::warn!(
+                        event = "watch_orphan_queue_failed",
+                        error = %err,
+                        "watch"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Persist the local watch for a provider monitor. If a concurrent retry
+/// already persisted the same monitor, that row wins and the monitor is
+/// never deleted from underneath it.
+async fn persist_watch_for_monitor(
+    deps: &Deps<'_>,
+    spec: &WatchSpec,
+    monitor: &MonitorWire,
+) -> Result<WatchRow, CoreError> {
     let status = monitor
         .status
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "active".to_string());
-    let stored = match deps.store.watch_put(
+    match deps.store.watch_put(
         deps.agent,
         &spec.kind,
         &spec.target,
@@ -1406,45 +1624,173 @@ pub async fn watch_create(
         &monitor.id,
         &status,
     ) {
-        Ok(row) => row,
-        Err(e) => {
-            // Local cap or storage failure: remove the upstream monitor so
-            // it does not linger as an orphan nobody can list or delete.
-            // A delete the provider refuses is queued and retried by the
-            // next create, never dropped.
-            match deps.search.monitor_delete(&monitor.id).await {
-                MonitorCall::Ok(()) | MonitorCall::Rejected { status: 404, .. } => {}
-                other => {
-                    if let Err(err) = monitor_result(other, "watch orphan cleanup") {
-                        tracing::warn!(
-                            event = "watch_orphan_cleanup_failed",
-                            error = ?err,
-                            "watch"
-                        );
-                        if let Err(err) = deps.store.watch_orphan_put(deps.agent, &monitor.id) {
-                            tracing::warn!(
-                                event = "watch_orphan_queue_failed",
-                                error = %err,
-                                "watch"
-                            );
-                        }
-                    }
-                }
+        Ok(row) => {
+            if let Err(e) = deps.store.watch_status_set(deps.agent, &row.id, &status) {
+                tracing::warn!(event = "watch_status_save_failed", error = %e, "watch");
             }
-            return Err(CoreError::Conflict(format!("watch not stored: {}", e)));
+            Ok(deps.store.watch_get(deps.agent, &row.id).unwrap_or(row))
         }
-    };
-    // The provider status is part of the watch, so store it: the response
-    // is then built from the row that was actually written.
-    if let Err(e) = deps.store.watch_status_set(deps.agent, &stored.id, &status) {
-        tracing::warn!(event = "watch_status_save_failed", error = %e, "watch");
+        Err(e) => {
+            if let Some(existing) = deps.store.watch_by_monitor(deps.agent, &monitor.id) {
+                return Ok(existing);
+            }
+            cleanup_unstored_monitor(deps, &monitor.id).await;
+            Err(CoreError::Conflict(format!("watch not stored: {}", e)))
+        }
     }
-    let view = deps
-        .store
-        .watch_get(deps.agent, &stored.id)
-        .map(|row| watch_view(&row))
-        .unwrap_or_else(|| watch_view(&stored));
-    Ok(view)
+}
+
+fn pending_spec(pending: &WatchPendingCreate) -> Option<WatchSpec> {
+    let body = serde_json::from_str::<MonitorCreateBody>(&pending.body_json).ok()?;
+    let snapshot = serde_json::from_str::<WatchSpecSnapshot>(&pending.spec_json).ok()?;
+    Some(snapshot.into_spec(body))
+}
+
+/// Resolve one uncertain create. The metadata lookup is authoritative even
+/// after the provider's 24-hour idempotency window; when no monitor exists,
+/// replaying the same body with the same Idempotency-Key is safe.
+async fn resolve_pending_watch_create(
+    deps: &Deps<'_>,
+    pending: &WatchPendingCreate,
+) -> Result<Option<WatchRow>, CoreError> {
+    let mut monitor = lookup_monitor_by_create_key(deps, &pending.idempotency_key).await?;
+    if monitor.is_none() {
+        let Ok(body) = serde_json::from_str::<MonitorCreateBody>(&pending.body_json) else {
+            tracing::warn!(event = "watch_pending_body_corrupt", "watch");
+            drop_pending_create(deps, &pending.idempotency_key);
+            return Ok(None);
+        };
+        match deps
+            .search
+            .monitor_create(&body, &pending.idempotency_key)
+            .await
+        {
+            MonitorCall::Ok(found) => monitor = Some(found),
+            MonitorCall::Rejected { status, .. } if status < 500 => {
+                // A definitive rejection means the original request did not
+                // produce a recoverable monitor.
+                drop_pending_create(deps, &pending.idempotency_key);
+                return Ok(None);
+            }
+            other => {
+                return Err(monitor_failure(other, "pending watch create"));
+            }
+        }
+    }
+
+    let Some(monitor) = monitor else {
+        drop_pending_create(deps, &pending.idempotency_key);
+        return Ok(None);
+    };
+    if monitor.id.trim().is_empty() {
+        return Err(CoreError::upstream(
+            "the provider created a monitor without an id",
+        ));
+    }
+
+    let Some(spec) = pending_spec(pending) else {
+        tracing::warn!(event = "watch_pending_spec_corrupt", "watch");
+        cleanup_unstored_monitor(deps, &monitor.id).await;
+        drop_pending_create(deps, &pending.idempotency_key);
+        return Ok(None);
+    };
+    let stored = persist_watch_for_monitor(deps, &spec, &monitor).await;
+    match stored {
+        Ok(row) => {
+            drop_pending_create(deps, &pending.idempotency_key);
+            Ok(Some(row))
+        }
+        Err(e) => {
+            // persist_watch_for_monitor has either deleted the monitor or
+            // queued that delete in watch_orphans, so the uncertainty is resolved.
+            drop_pending_create(deps, &pending.idempotency_key);
+            Err(e)
+        }
+    }
+}
+
+/// Finish older uncertain creates before issuing a new one. If the provider
+/// cannot be queried, the new create is refused rather than risking another
+/// unattributed monitor.
+async fn resolve_pending_watch_creates(
+    deps: &Deps<'_>,
+    except_key: Option<&str>,
+) -> Result<(), CoreError> {
+    for pending in deps.store.watch_pending_list(deps.agent) {
+        if except_key == Some(pending.idempotency_key.as_str()) {
+            continue;
+        }
+        resolve_pending_watch_create(deps, &pending).await?;
+    }
+    Ok(())
+}
+
+pub async fn watch_create(
+    deps: &Deps<'_>,
+    req: &WatchCreateRequest,
+) -> Result<WatchView, CoreError> {
+    if !deps.search.has_key() {
+        return Err(CoreError::upstream(WATCH_NEEDS_KEY));
+    }
+    sweep_orphan_monitors(deps).await;
+    let spec = watch_spec(req)?;
+    let key = watch_create_key(deps.agent, &spec.body);
+    let provider_body = body_with_create_metadata(&spec.body, &key);
+    let body_json = serde_json::to_string(&provider_body)
+        .map_err(|e| CoreError::upstream(format!("watch create body cannot serialize: {}", e)))?;
+    let spec_json = serde_json::to_string(&WatchSpecSnapshot::from(&spec))
+        .map_err(|e| CoreError::upstream(format!("watch create spec cannot serialize: {}", e)))?;
+
+    // Repeating the exact same watch is idempotent at the gateway too. In
+    // particular, a client retry after a successful-but-lost response gets
+    // the original row rather than a duplicate monitor.
+    if let Some(row) = equivalent_watch(deps, &spec) {
+        drop_pending_create(deps, &key);
+        return Ok(watch_view(&row));
+    }
+
+    resolve_pending_watch_creates(deps, Some(&key)).await?;
+
+    let had_pending = deps.store.watch_pending_get(deps.agent, &key).is_some();
+    deps.store
+        .watch_pending_put(deps.agent, &key, &body_json, &spec_json)
+        .map_err(CoreError::upstream)?;
+
+    let mut monitor = if had_pending {
+        lookup_monitor_by_create_key(deps, &key).await?
+    } else {
+        None
+    };
+    if monitor.is_none() {
+        match deps.search.monitor_create(&provider_body, &key).await {
+            MonitorCall::Ok(created) => monitor = Some(created),
+            rejected @ MonitorCall::Rejected { status, .. } if status < 500 => {
+                drop_pending_create(deps, &key);
+                return Err(monitor_failure(rejected, "watch create"));
+            }
+            other => {
+                return Err(monitor_failure(other, "watch create"));
+            }
+        }
+    }
+
+    let monitor = monitor.expect("monitor is always set after create");
+    if monitor.id.trim().is_empty() {
+        return Err(CoreError::upstream(
+            "the provider created a monitor without an id",
+        ));
+    }
+    let stored = persist_watch_for_monitor(deps, &spec, &monitor).await;
+    match stored {
+        Ok(row) => {
+            drop_pending_create(deps, &key);
+            Ok(watch_view(&row))
+        }
+        Err(e) => {
+            drop_pending_create(deps, &key);
+            Err(e)
+        }
+    }
 }
 
 pub fn watch_list(deps: &Deps<'_>) -> WatchListOutcome {
@@ -2228,6 +2574,55 @@ mod tests {
             "no guessing when counts and URLs both disagree"
         );
     }
+    #[test]
+    fn flat_per_url_errors_keep_the_provider_code_and_message() {
+        let err = error_of(&json!({
+            "error": "Not found",
+            "code": "page_not_found",
+            "message": "The page does not exist at this URL. Check that the URL is correct."
+        }));
+        assert_eq!(err.code, "page_not_found");
+        assert!(err.message.contains("does not exist"));
+
+        let nested = error_of(&json!({
+            "error": {"code": "target_blocked", "message": "The site refused the fetcher"}
+        }));
+        assert_eq!(nested.code, "target_blocked");
+        assert!(nested.message.contains("refused"));
+    }
+
+    #[test]
+    fn whole_call_target_rejection_becomes_per_url_failures() {
+        let outcome = UpstreamOutcome::Status {
+            status: 403,
+            error: Some(json!({
+                "error": "Forbidden",
+                "code": "target_blocked",
+                "message": "The site refused Keenable's fetcher."
+            })),
+        };
+        let urls = vec!["https://blocked.example/a".to_string()];
+        let items = page_level_rejection_items(&outcome, &urls).expect("page failure rows");
+        assert_eq!(items.len(), 1);
+        let error = items[0].error.as_ref().unwrap();
+        assert_eq!(error["code"], json!("target_blocked"));
+        assert!(error["message"].as_str().unwrap().contains("refused"));
+    }
+
+    #[test]
+    fn whole_call_credential_rejection_stays_a_request_error() {
+        let outcome = UpstreamOutcome::Status {
+            status: 403,
+            error: Some(json!({
+                "error": "Forbidden",
+                "code": "invalid_api_key",
+                "message": "The key is revoked."
+            })),
+        };
+        let urls = vec!["https://blocked.example/a".to_string()];
+        assert!(page_level_rejection_items(&outcome, &urls).is_none());
+    }
+
     #[test]
     fn published_schema_allows_the_nulls_the_payload_emits() {
         let spec = crate::docs::openapi_json();

@@ -302,7 +302,7 @@ pub fn openapi_json() -> serde_json::Value {
                 "get": {
                     "tags": ["watch"],
                     "summary": "Daftar watch milik agen pemanggil (maks 100/workspace) + status provider (status terakhir yang tercatat saat watch dibuat, bukan cek live)",
-                    "description": "status adalah nilai yang tercatat saat watch dibuat atau terakhir disinkronkan, bukan pembacaan langsung ke provider: watch yang di-pause di sisi provider tetap tampil active sampai ada panggilan /changes atau delete.",
+                    "description": "status adalah nilai yang tercatat saat watch dibuat, bukan pembacaan langsung ke provider. Panggilan /changes tidak memperbarui status, sehingga watch yang di-pause di sisi provider tetap tampil dengan status yang tercatat.",
                     "responses": std_responses("WatchListResponse")
                 },
                 "post": {

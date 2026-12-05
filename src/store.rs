@@ -561,6 +561,13 @@ impl Store {
                  monitor_id TEXT PRIMARY KEY,
                  workspace  TEXT NOT NULL,
                  created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS watch_pending_creates (
+                 idempotency_key TEXT PRIMARY KEY,
+                 workspace       TEXT NOT NULL,
+                 body_json       TEXT NOT NULL,
+                 spec_json       TEXT NOT NULL,
+                 created_at      INTEGER NOT NULL
              );",
         )
         .map_err(|e| format!("cannot create schema: {}", e))?;
@@ -5080,6 +5087,24 @@ pub struct WatchRow {
     pub created_at: i64,
 }
 
+/// A provider monitor create whose outcome is not known to be final.
+/// The row is written before the provider call so a timeout or crash can
+/// be reconciled instead of retried blindly.
+#[derive(Debug, Clone)]
+pub struct WatchPendingCreate {
+    pub idempotency_key: String,
+    pub body_json: String,
+    pub spec_json: String,
+}
+
+fn watch_pending_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchPendingCreate> {
+    Ok(WatchPendingCreate {
+        idempotency_key: row.get("idempotency_key")?,
+        body_json: row.get("body_json")?,
+        spec_json: row.get("spec_json")?,
+    })
+}
+
 fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProfileRow> {
     Ok(ProfileRow {
         id: row.get("id")?,
@@ -5289,7 +5314,7 @@ impl Store {
             interval: interval.to_string(),
             min_importance,
             monitor_id: monitor_id.to_string(),
-            status: "active".to_string(),
+            status: status.to_string(),
             created_at,
         })
     }
@@ -5369,6 +5394,75 @@ impl Store {
             return Vec::new();
         };
         rows.filter_map(Result::ok).collect()
+    }
+
+    /// Record a monitor create before it is sent upstream.
+    pub fn watch_pending_put(
+        &self,
+        workspace: &str,
+        idempotency_key: &str,
+        body_json: &str,
+        spec_json: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT OR REPLACE INTO watch_pending_creates
+                 (idempotency_key, workspace, body_json, spec_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                idempotency_key,
+                workspace,
+                body_json,
+                spec_json,
+                now_secs() as i64
+            ],
+        )
+        .map_err(|e| format!("watch pending insert failed: {}", e))?;
+        Ok(())
+    }
+
+    pub fn watch_pending_get(&self, workspace: &str, key: &str) -> Option<WatchPendingCreate> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT * FROM watch_pending_creates WHERE idempotency_key = ?1 AND workspace = ?2",
+            params![key, workspace],
+            watch_pending_from_row,
+        )
+        .ok()
+    }
+
+    pub fn watch_pending_list(&self, workspace: &str) -> Vec<WatchPendingCreate> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT * FROM watch_pending_creates WHERE workspace = ?1 ORDER BY created_at",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![workspace], watch_pending_from_row) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn watch_pending_drop(&self, key: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM watch_pending_creates WHERE idempotency_key = ?1",
+            params![key],
+        )
+        .map_err(|e| format!("watch pending delete failed: {}", e))?;
+        Ok(())
+    }
+
+    /// The local watch using one provider monitor id, scoped to a workspace.
+    pub fn watch_by_monitor(&self, workspace: &str, monitor_id: &str) -> Option<WatchRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT * FROM watches WHERE monitor_id = ?1 AND workspace = ?2",
+            params![monitor_id, workspace],
+            watch_from_row,
+        )
+        .ok()
     }
 
     /// Delete one watch and its saved-item index. Returns false when the

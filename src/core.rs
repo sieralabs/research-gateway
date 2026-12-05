@@ -734,7 +734,7 @@ fn public_failure(public: UpstreamOutcome<Vec<crate::upstream::ProviderSearchIte
         ),
         UpstreamOutcome::Timeout => CoreError::timeout("search provider timed out"),
         UpstreamOutcome::QuotaExhausted => CoreError::upstream("search provider quota exhausted"),
-        UpstreamOutcome::Status { status } => {
+        UpstreamOutcome::Status { status, .. } => {
             CoreError::upstream(format!("search provider returned status {}", status))
         }
         UpstreamOutcome::Transport(e) => {
@@ -763,7 +763,7 @@ fn public_or_keyed_failure(
         }
         UpstreamOutcome::QuotaExhausted => "search provider keyed quota exhausted".to_string(),
         UpstreamOutcome::Timeout => "search provider timed out".to_string(),
-        UpstreamOutcome::Status { status } => {
+        UpstreamOutcome::Status { status, .. } => {
             format!("search provider returned status {}", status)
         }
         UpstreamOutcome::Transport(e) => format!("search provider failed: {}", e),
@@ -818,7 +818,7 @@ fn fetch_failure<T>(outcome: UpstreamOutcome<T>, what: &str) -> Failure {
             timeout: false,
             message: format!("search provider {} quota exhausted", what),
         },
-        UpstreamOutcome::Status { status } => Failure {
+        UpstreamOutcome::Status { status, .. } => Failure {
             rate_limited: None,
             timeout: false,
             message: format!("search provider {} returned status {}", what, status),

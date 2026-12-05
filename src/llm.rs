@@ -802,7 +802,7 @@ fn outcome_category<T>(outcome: &UpstreamOutcome<T>) -> String {
         UpstreamOutcome::RateLimited { .. } => "rate_limited".to_string(),
         UpstreamOutcome::QuotaExhausted => "quota_exhausted".to_string(),
         UpstreamOutcome::Timeout => "timeout".to_string(),
-        UpstreamOutcome::Status { status } => format!("status_{}", status),
+        UpstreamOutcome::Status { status, .. } => format!("status_{}", status),
         UpstreamOutcome::Transport(_) => "transport".to_string(),
     }
 }
@@ -812,7 +812,7 @@ fn outcome_category<T>(outcome: &UpstreamOutcome<T>) -> String {
 fn is_transient<T>(outcome: &UpstreamOutcome<T>) -> bool {
     match outcome {
         UpstreamOutcome::Timeout | UpstreamOutcome::Transport(_) => true,
-        UpstreamOutcome::Status { status } => (500..600).contains(status),
+        UpstreamOutcome::Status { status, .. } => (500..600).contains(status),
         _ => false,
     }
 }
@@ -824,7 +824,7 @@ fn outcome_error(outcome: UpstreamOutcome<MuseReply>) -> LlmError {
         UpstreamOutcome::RateLimited { retry_after_s } => LlmError::RateLimited { retry_after_s },
         UpstreamOutcome::Timeout => LlmError::Timeout,
         UpstreamOutcome::QuotaExhausted => LlmError::Upstream("muse quota exhausted".into()),
-        UpstreamOutcome::Status { status } => {
+        UpstreamOutcome::Status { status, .. } => {
             LlmError::Upstream(format!("muse upstream status {}", status))
         }
         UpstreamOutcome::Transport(e) => {
@@ -1134,7 +1134,10 @@ mod tests {
                     }
                     Step::Timeout => UpstreamOutcome::Timeout,
                     Step::QuotaExhausted => UpstreamOutcome::QuotaExhausted,
-                    Step::Status(status) => UpstreamOutcome::Status { status },
+                    Step::Status(status) => UpstreamOutcome::Status {
+                        status,
+                        error: None,
+                    },
                     Step::Transport => {
                         UpstreamOutcome::Transport("scripted transport failure".into())
                     }

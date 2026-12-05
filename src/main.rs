@@ -4929,18 +4929,57 @@ mod tests {
         let creates: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let create_bodies = creates.clone();
+        let monitors: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let monitor_rows = monitors.clone();
+        let idempotent_ids: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let create_keys = idempotent_ids.clone();
 
         async fn mock_fetch(
             axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> axum::Json<serde_json::Value> {
+        ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
             let urls = body["urls"].as_array().cloned().unwrap_or_default();
+            if urls.len() == 1
+                && urls[0]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("blocked.example")
+            {
+                return (
+                    axum::http::StatusCode::FORBIDDEN,
+                    axum::Json(serde_json::json!({
+                        "error": "Forbidden",
+                        "code": "target_blocked",
+                        "message": "The site refused Keenable's fetcher.",
+                        "type": "target_error",
+                        "retryable": false
+                    })),
+                );
+            }
             let mut results = Vec::new();
             for entry in urls {
                 let url = entry.as_str().unwrap_or("").to_string();
                 if url.contains("dead.example") {
                     results.push(serde_json::json!({
                         "url": url,
-                        "error": {"code": "fetch_failed", "message": "upstream answered 404"}
+                        "error": "Not found",
+                        "code": "fetch_failed",
+                        "message": "upstream answered 404"
+                    }));
+                } else if url.contains("redir-a.example") || url.contains("redir-b.example") {
+                    let final_url = if url.contains("redir-a.example") {
+                        "https://cdn.example/alpha"
+                    } else {
+                        "https://cdn.example/beta"
+                    };
+                    results.push(serde_json::json!({
+                        "url": final_url,
+                        "title": "Redirected",
+                        "content": "# Same markdown
+
+Both redirect destinations serve these words.",
+                        "structured": {"name": "Redirected"}
                     }));
                 } else if url.contains("alt.example") {
                     results.push(serde_json::json!({
@@ -4971,7 +5010,10 @@ mod tests {
                     }));
                 }
             }
-            axum::Json(serde_json::json!({"results": results}))
+            (
+                axum::http::StatusCode::OK,
+                axum::Json(serde_json::json!({"results": results})),
+            )
         }
 
         let create_counter = counter.clone();
@@ -5036,65 +5078,143 @@ mod tests {
             .route("/v1/fetch/public", axum::routing::post(mock_fetch))
             .route(
                 "/v1/monitors",
-                axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-                    let n = create_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                    create_bodies
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(body.clone());
-                    async move {
-                        // Enforce the contract the live provider enforces
-                        // (probed 2026-12-04): the schedule is `{type,
-                        // value}` and the domain filter is
-                        // `search.include_domains`.
-                        let mut unsupported: Vec<&str> = Vec::new();
-                        if body["schedule"]["type"] != serde_json::json!("interval") {
-                            unsupported.push("schedule.type");
-                        }
-                        if body["schedule"]["value"].is_null() {
-                            unsupported.push("schedule.value");
-                        }
-                        if body["schedule"].get("interval").is_some() {
-                            unsupported.push("schedule.interval");
-                        }
-                        if body["search"].get("domains").is_some() {
-                            unsupported.push("search.domains");
-                        }
-                        if let Some(list) = body["search"].get("include_domains") {
-                            if !list.is_array() {
-                                unsupported.push("search.include_domains");
+                axum::routing::post(
+                    move |headers: axum::http::HeaderMap,
+                          axum::Json(body): axum::Json<serde_json::Value>| {
+                        let idem_key = headers
+                            .get("idempotency-key")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let mut captured = body.clone();
+                        captured["_received_idempotency_key"] =
+                            serde_json::json!(idem_key.clone());
+                        create_bodies
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(captured);
+                        let monitors = monitor_rows.clone();
+                        let create_keys = create_keys.clone();
+                        let create_counter = create_counter.clone();
+                        async move {
+                            // Enforce the contract the live provider enforces
+                            // (probed 2026-12-04): the schedule is `{type,
+                            // value}` and the domain filter is
+                            // `search.include_domains`.
+                            let mut unsupported: Vec<&str> = Vec::new();
+                            if body["schedule"]["type"] != serde_json::json!("interval") {
+                                unsupported.push("schedule.type");
                             }
-                        }
-                        // A domain-filtered watch goes out as a search
-                        // monitor and cannot work without the domain filter
-                        // the live provider requires, so the mock refuses it.
-                        if body["type"] == serde_json::json!("search")
-                            && !body["search"]["include_domains"].is_array()
-                        {
-                            unsupported.push("search.include_domains (required for topic watches)");
-                        }
-                        if !unsupported.is_empty() {
-                            return (
-                                axum::http::StatusCode::BAD_REQUEST,
-                                axum::Json(serde_json::json!({
-                                    "message": format!(
-                                        "monitor_option_not_supported: {} not a supported field",
-                                        unsupported.join("; ")
-                                    )
-                                })),
-                            );
-                        }
-                        (
-                            axum::http::StatusCode::CREATED,
-                            axum::Json(serde_json::json!({
+                            if body["schedule"]["value"].is_null() {
+                                unsupported.push("schedule.value");
+                            }
+                            if body["schedule"].get("interval").is_some() {
+                                unsupported.push("schedule.interval");
+                            }
+                            if body["search"].get("domains").is_some() {
+                                unsupported.push("search.domains");
+                            }
+                            if let Some(list) = body["search"].get("include_domains") {
+                                if !list.is_array() {
+                                    unsupported.push("search.include_domains");
+                                }
+                            }
+                            // A domain-filtered watch goes out as a search
+                            // monitor and cannot work without the domain filter
+                            // the live provider requires, so the mock refuses it.
+                            if body["type"] == serde_json::json!("search")
+                                && !body["search"]["include_domains"].is_array()
+                            {
+                                unsupported.push("search.include_domains (required for topic watches)");
+                            }
+                            if idem_key.is_empty()
+                                || body["metadata"]["research_gateway_create"]
+                                    != serde_json::json!(idem_key)
+                            {
+                                unsupported.push("Idempotency-Key + metadata.research_gateway_create");
+                            }
+                            if !unsupported.is_empty() {
+                                return (
+                                    axum::http::StatusCode::BAD_REQUEST,
+                                    axum::Json(serde_json::json!({
+                                        "message": format!(
+                                            "monitor_option_not_supported: {} not a supported field",
+                                            unsupported.join("; ")
+                                        )
+                                    })),
+                                );
+                            }
+
+                            if let Some(existing_id) = create_keys
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&idem_key)
+                                .cloned()
+                            {
+                                let existing = monitors
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .iter()
+                                    .find(|m| m["id"] == serde_json::json!(existing_id))
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        serde_json::json!({
+                                            "id": existing_id,
+                                            "type": body["type"],
+                                            "status": "active",
+                                            "metadata": body["metadata"],
+                                        })
+                                    });
+                                return (
+                                    axum::http::StatusCode::OK,
+                                    axum::Json(existing),
+                                );
+                            }
+
+                            let n = create_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                            let monitor = serde_json::json!({
                                 "id": format!("mon_mock_{}", n),
                                 "name": body["name"],
                                 "type": body["type"],
-                                "status": "active"
-                            })),
-                        )
-                    }
-                }),
+                                "status": "active",
+                                "metadata": body["metadata"],
+                            });
+                            let monitor_id = monitor["id"].as_str().unwrap().to_string();
+                            monitors
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(monitor.clone());
+                            create_keys
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(idem_key, monitor_id);
+                            (axum::http::StatusCode::CREATED, axum::Json(monitor))
+                        }
+                    },
+                )
+                .get(
+                    move |axum::extract::Query(params): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| {
+                        let monitors = monitors.clone();
+                        async move {
+                            let wanted = params.get("metadata[research_gateway_create]");
+                            let data = monitors
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .iter()
+                                .filter(|m| {
+                                    wanted.is_none_or(|key| {
+                                        m["metadata"]["research_gateway_create"]
+                                            == serde_json::json!(key)
+                                    })
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            axum::Json(serde_json::json!({"data": data, "has_more": false}))
+                        }
+                    },
+                ),
             )
             .route(
                 "/v1/monitors/{id}",
@@ -5340,6 +5460,148 @@ mod tests {
 
     /// A watch the local store refuses (cap reached) must not leave the
     /// upstream monitor behind: the create call deletes it before returning.
+    /// The provider can reject the whole fetch call with a target error
+    /// instead of returning a per-URL row. That target refusal belongs on the
+    /// affected profile, not as a gateway-wide upstream failure.
+    #[tokio::test]
+    async fn extract_turns_a_whole_call_target_rejection_into_a_failed_profile() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/extract", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "profile": "company",
+                "urls": ["https://blocked.example/pricing"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["profiles"][0]["error"]["code"],
+            serde_json::json!("target_blocked")
+        );
+        assert_eq!(body["profiles"][0]["status"], serde_json::json!("failed"));
+    }
+
+    /// Two redirecting inputs that serve the same markdown must still receive
+    /// independent evidence because the final fetched URL differs.
+    #[tokio::test]
+    async fn evidence_identity_includes_the_final_url_after_redirects() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/extract", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "profile": "company",
+                "urls": ["https://redir-a.example/", "https://redir-b.example/"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let extracted: serde_json::Value = resp.json().await.unwrap();
+        let a = extracted["profiles"][0]["profile_id"].as_str().unwrap();
+        let b = extracted["profiles"][1]["profile_id"].as_str().unwrap();
+
+        let resp = client
+            .get(format!(
+                "{}/v1/research/profiles/compare?ids={},{}",
+                base, a, b
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let matrix: serde_json::Value = resp.json().await.unwrap();
+        let first_row = matrix["rows"].as_array().unwrap().first().unwrap();
+        let first_evidence = first_row["cells"][0]["evidence_id"].as_str().unwrap();
+        let second_evidence = first_row["cells"][1]["evidence_id"].as_str().unwrap();
+        assert_ne!(first_evidence, second_evidence);
+    }
+
+    /// A pending create row is how the gateway recovers when the original
+    /// provider create outcome was uncertain. A later watch request sweeps it:
+    /// the pending request is fulfilled and its pending marker is removed.
+    #[tokio::test]
+    async fn a_later_watch_create_resolves_an_uncertain_pending_create() {
+        let (provider, creates) = spawn_mock_compare_provider_capturing_creates().await;
+        let (base, key, state) = spawn_test_app_with_provider(provider).await;
+        let pending_key = "rgw-test-pending-create";
+        let pending_body = serde_json::json!({
+            "type": "page",
+            "name": "old.example pricing",
+            "page": {
+                "url": "https://old.example/pricing",
+                "watch_for": "text",
+                "sensitivity": "meaningful"
+            },
+            "schedule": {"type": "interval", "value": "6h"},
+            "metadata": {"research_gateway_create": pending_key}
+        });
+        let pending_spec = serde_json::json!({
+            "kind": "page",
+            "target": "https://old.example/pricing",
+            "interval": "6h",
+            "name": "old.example pricing",
+            "watch_for": "text",
+            "sensitivity": "meaningful",
+            "min_importance": 3
+        });
+        state
+            .store
+            .watch_pending_put(
+                "tester",
+                pending_key,
+                &pending_body.to_string(),
+                &pending_spec.to_string(),
+            )
+            .expect("pending create row");
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://new.example/pricing"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let resp = client
+            .get(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let listed: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            listed["count"],
+            serde_json::json!(2),
+            "the recovered pending watch and the new watch must both be stored"
+        );
+        assert_eq!(
+            creates.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            2,
+            "one create belongs to the recovered pending watch and one to the new watch"
+        );
+        assert!(
+            state.store.watch_pending_list("tester").is_empty(),
+            "successfully recovered creates must drop their pending markers"
+        );
+    }
+
     #[tokio::test]
     async fn watch_create_cleans_up_the_monitor_when_the_store_refuses() {
         let (provider, deletes, _creates) = spawn_mock_compare_provider_counting_deletes().await;
@@ -5520,6 +5782,33 @@ mod tests {
             sent[0]["search"]["include_domains"],
             serde_json::json!(["rival.example"]),
             "the topic domain filter must be serialized as search.include_domains"
+        );
+        assert_eq!(
+            sent[0]["_received_idempotency_key"], sent[0]["metadata"]["research_gateway_create"],
+            "the provider idempotency key must also be discoverable in monitor metadata"
+        );
+
+        // Repeating the exact same create returns the existing watch without
+        // spending another upstream monitor-create call.
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "topic",
+                "query": "ai agent platform",
+                "domains": ["rival.example"],
+                "min_importance": 4
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let repeat: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(repeat["watch"]["watch_id"], serde_json::json!(watch_id));
+        assert_eq!(
+            creates.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            1,
+            "an identical watch create must be idempotent"
         );
 
         let resp = client
