@@ -1831,6 +1831,41 @@ async fn persist_watch_for_monitor(
     monitor: &MonitorWire,
     idempotency_key: &str,
 ) -> Result<WatchRow, CoreError> {
+    // Validate the target again at the commit point. Recovery may have
+    // retained the pending operation after a stale negative metadata lookup;
+    // without this check a late successful provider response could commit an
+    // active watch whose target has since been classified as private.
+    if deps.enforce_public_targets && spec.kind == "page" {
+        match classify_public_target(&spec.target).await {
+            Ok(()) => {}
+            Err(PublicTargetRejection::Unresolvable) => {
+                // DNS is inconclusive: keep the pending row so a later pass can
+                // adopt or clean up the monitor once classification succeeds.
+                return Err(CoreError::BadInput("url host does not resolve".to_string()));
+            }
+            Err(policy_error) => {
+                match deps
+                    .store
+                    .watch_pending_orphan(deps.agent, idempotency_key, &monitor.id)
+                {
+                    Ok(true) => cleanup_unstored_monitor(deps, &monitor.id).await,
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(event = "watch_pending_orphan_failed", error = %err, "watch")
+                    }
+                }
+                return Err(match policy_error {
+                    PublicTargetRejection::Invalid => {
+                        CoreError::BadInput("url must be an absolute http(s) URL".to_string())
+                    }
+                    PublicTargetRejection::Private => {
+                        CoreError::BadInput("url points to a private or local address".to_string())
+                    }
+                    PublicTargetRejection::Unresolvable => unreachable!(),
+                });
+            }
+        }
+    }
     let status = monitor
         .status
         .clone()
