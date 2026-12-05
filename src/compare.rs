@@ -1918,6 +1918,15 @@ async fn resolve_pending_watch_create(
             drop_pending_create(deps, &pending.idempotency_key);
             return Ok(None);
         };
+        if spec.is_none() {
+            tracing::warn!(event = "watch_pending_spec_corrupt", "watch");
+            // With no monitor upstream there is nothing to clean up, but the
+            // unverifiable body must not be replayed without its target
+            // snapshot. If a monitor is found upstream instead, the later
+            // corrupt-spec branch still deletes it before retiring the row.
+            drop_pending_create(deps, &pending.idempotency_key);
+            return Ok(None);
+        }
         if let Some(spec) = spec.as_ref() {
             if deps.enforce_public_targets && spec.kind == "page" {
                 match classify_public_target(&spec.target).await {
@@ -2117,12 +2126,14 @@ pub async fn watch_delete(deps: &Deps<'_>, id: &str) -> Result<(), CoreError> {
     match deps.search.monitor_delete(&row.monitor_id).await {
         MonitorCall::Ok(()) | MonitorCall::Rejected { status: 404, .. } => {}
         other => {
-            let definite_refusal = matches!(other, MonitorCall::Rejected { .. });
+            let definite_refusal =
+                matches!(&other, MonitorCall::Rejected { status, .. } if *status < 500);
             let result = monitor_result(other, "watch delete");
-            // A transport/timeout outcome can mean the provider deleted the
-            // monitor but the response was lost. Keep `deleting` then; the
-            // retry is idempotent through upstream 404. Restore only after
-            // a definitive provider refusal proves the monitor still exists.
+            // A transport/timeout or 5xx outcome can mean the provider
+            // deleted the monitor but the response was lost. Keep `deleting`
+            // then; the retry is idempotent through upstream 404. Restore
+            // only after a definitive provider refusal proves the monitor
+            // still exists.
             if definite_refusal {
                 if let Err(e) = deps.store.watch_status_set(deps.agent, id, &prior_status) {
                     tracing::warn!(event = "watch_status_restore_failed", error = %e, "watch");
@@ -2214,24 +2225,7 @@ async fn page_changes(
                         &watch.id,
                         &item_id,
                     ) {
-                        Ok(id) => {
-                            // The mapping is what makes a later poll idempotent:
-                            // if it is not stored, stop before the cursor moves
-                            // and let the retry serve this change again.
-                            match deps
-                                .store
-                                .watch_item_put(deps.agent, &watch.id, &item_id, &id)
-                            {
-                                Ok(citation) => citation,
-                                Err(e) => {
-                                    tracing::warn!(event = "watch_item_save_failed", error = %e, "watch");
-                                    return Err(CoreError::upstream(format!(
-                                    "could not record change {} for this watch; retry this page with the same cursor: {}",
-                                    item_id, e
-                                )));
-                                }
-                            }
-                        }
+                        Ok(citation) => citation,
                         Err(e) => {
                             // Stop before the cursor moves past this change: a
                             // retry of the same page must serve it again instead
@@ -2329,24 +2323,7 @@ async fn topic_changes(
                         &watch.id,
                         &item_id,
                     ) {
-                        Ok(id) => {
-                            // The mapping is what makes a later poll idempotent:
-                            // if it is not stored, stop before the cursor moves
-                            // and let the retry serve this change again.
-                            match deps
-                                .store
-                                .watch_item_put(deps.agent, &watch.id, &item_id, &id)
-                            {
-                                Ok(citation) => citation,
-                                Err(e) => {
-                                    tracing::warn!(event = "watch_item_save_failed", error = %e, "watch");
-                                    return Err(CoreError::upstream(format!(
-                                    "could not record change {} for this watch; retry this page with the same cursor: {}",
-                                    item_id, e
-                                )));
-                                }
-                            }
-                        }
+                        Ok(citation) => citation,
                         Err(e) => {
                             // Stop before the cursor moves past this change: a
                             // retry of the same page must serve it again instead

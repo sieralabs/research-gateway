@@ -1154,6 +1154,7 @@ impl Store {
             None,
             None,
         )
+        .map(|id| id.expect("non-watch evidence writes always produce an id"))
     }
 
     /// Manual-save variant: the requested share level and entity commit in
@@ -1196,6 +1197,7 @@ impl Store {
             entity,
             None,
         )
+        .map(|id| id.expect("non-watch evidence writes always produce an id"))
     }
 
     /// Cache-hit variant (P1 cache fetched_at fix): the content came
@@ -1239,6 +1241,7 @@ impl Store {
             None,
             None,
         )
+        .map(|id| id.expect("non-watch evidence writes always produce an id"))
     }
 
     /// Shared body of evidence_put / evidence_put_preserving_fetch_time.
@@ -1264,7 +1267,7 @@ impl Store {
         visibility: Option<&str>,
         entity: Option<&str>,
         watch_link: Option<(&str, &str)>,
-    ) -> Result<String, String> {
+    ) -> Result<Option<String>, String> {
         let content_hash = Self::sha256_hex(hashed_content.as_bytes());
         let id = Self::evidence_id(workspace, &content_hash);
         let mut conn = self
@@ -1274,6 +1277,40 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("cannot begin tx: {}", e))?;
+
+        if let Some((watch_id, item_key)) = watch_link {
+            let state: Option<(Option<String>, Option<i64>, i64)> = tx
+                .query_row(
+                    "SELECT wi.evidence_id, wi.purged, wi.watch_id IS NOT NULL
+                     FROM watches w
+                     LEFT JOIN watch_items wi
+                       ON wi.watch_id = w.id AND wi.item_key = ?2
+                     WHERE w.id = ?1 AND w.workspace = ?3",
+                    params![watch_id, item_key, workspace],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| format!("watch item transaction check failed: {}", e))?;
+            let Some((citation, purged, item_present)) = state else {
+                return Ok(None);
+            };
+            if item_present != 0 {
+                if purged.unwrap_or(0) != 0 {
+                    return Ok(None);
+                }
+                let Some(citation) = citation else {
+                    return Ok(None);
+                };
+                let evidence_exists: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM evidence WHERE id = ?1 AND workspace = ?2",
+                        params![citation, workspace],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| format!("watch item evidence check failed: {}", e))?;
+                return Ok((evidence_exists > 0).then_some(citation));
+            }
+        }
 
         // Alias resolution happens inside this IMMEDIATE transaction, so a
         // concurrent entity_merge cannot commit between "resolve the name"
@@ -1339,15 +1376,14 @@ impl Store {
                 if let Some((watch_id, item_key)) = watch_link {
                     tx.execute(
                         "INSERT INTO watch_items (watch_id, item_key, evidence_id, purged, saved_at)
-                         VALUES (?1, ?2, ?3, 0, ?4)
-                         ON CONFLICT(watch_id, item_key) DO UPDATE SET evidence_id = excluded.evidence_id, purged = 0, saved_at = excluded.saved_at",
+                         VALUES (?1, ?2, ?3, 0, ?4)",
                         params![watch_id, item_key, existing_id, now],
                     )
                     .map_err(|e| format!("watch item link failed: {}", e))?;
                 }
                 tx.commit()
                     .map_err(|e| format!("evidence commit failed: {}", e))?;
-                Ok(existing_id)
+                Ok(Some(existing_id))
             }
             None => {
                 tx.execute(
@@ -1379,22 +1415,22 @@ impl Store {
                 if let Some((watch_id, item_key)) = watch_link {
                     tx.execute(
                         "INSERT INTO watch_items (watch_id, item_key, evidence_id, purged, saved_at)
-                         VALUES (?1, ?2, ?3, 0, ?4)
-                         ON CONFLICT(watch_id, item_key) DO UPDATE SET evidence_id = excluded.evidence_id, purged = 0, saved_at = excluded.saved_at",
+                         VALUES (?1, ?2, ?3, 0, ?4)",
                         params![watch_id, item_key, id, now],
                     )
                     .map_err(|e| format!("watch item link failed: {}", e))?;
                 }
                 tx.commit()
                     .map_err(|e| format!("evidence commit failed: {}", e))?;
-                Ok(id)
+                Ok(Some(id))
             }
         }
     }
 
     /// Save a watch capture and its saved-item citation in one transaction.
-    /// The redundant outer upsert may still run for compatibility, but a
-    /// crash after this commit can never leave capture without its link.
+    /// The transaction rechecks that the watch still exists and that the item
+    /// has neither a live citation nor a purge marker; `None` means no row
+    /// was written because the change is already represented or the watch is gone.
     #[allow(clippy::too_many_arguments)]
     pub fn evidence_put_watch_item(
         &self,
@@ -1407,7 +1443,7 @@ impl Store {
         markdown: &str,
         watch_id: &str,
         item_key: &str,
-    ) -> Result<String, String> {
+    ) -> Result<Option<String>, String> {
         self.evidence_put_inner(
             workspace,
             hashed_content,
@@ -5998,6 +6034,7 @@ impl Store {
     /// Link one change to its capture and return the citation that really
     /// exists afterwards: `Some(id)` when linked, `None` when the watch or
     /// the capture disappeared while the poll was running.
+    #[cfg(test)]
     pub fn watch_item_put(
         &self,
         workspace: &str,
@@ -7301,6 +7338,85 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&stored.fields_json).unwrap();
         assert!(parsed[0]["evidence_id"].is_null());
         assert_eq!(parsed[0]["value"]["evidence_id"], serde_json::json!(ev));
+    }
+
+    /// The atomic watch-evidence write refuses rows for a deleted watch and
+    /// never recreates a capture once the item carries a purge marker.
+    #[test]
+    fn evidence_put_watch_item_rechecks_watch_and_purge_state() {
+        let store = Store::open(":memory:").unwrap();
+        let watch = store
+            .watch_put(
+                "tester",
+                "page",
+                "https://rival.example/changes",
+                "logical-watch-evidence",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon-watch-evidence",
+                "active",
+            )
+            .unwrap();
+
+        let first = store
+            .evidence_put_watch_item(
+                "tester",
+                "first capture",
+                "https://rival.example/changes",
+                None,
+                None,
+                "watch",
+                "first capture",
+                &watch.id,
+                "v1",
+            )
+            .unwrap()
+            .expect("first capture is stored");
+        assert_eq!(
+            store.watch_item_get(&watch.id, "v1"),
+            Some(Some(first.clone()))
+        );
+
+        store.evidence_delete("tester", &first).unwrap();
+        let recreated = store
+            .evidence_put_watch_item(
+                "tester",
+                "replacement capture",
+                "https://rival.example/changes",
+                None,
+                None,
+                "watch",
+                "replacement capture",
+                &watch.id,
+                "v1",
+            )
+            .unwrap();
+        assert_eq!(recreated, None, "a purge marker must not be resurrected");
+        let replacement_hash = Store::sha256_hex("replacement capture".as_bytes());
+        let replacement_id = Store::evidence_id("tester", &replacement_hash);
+        assert!(store.evidence_get(&replacement_id).is_none());
+
+        store.watch_delete("tester", &watch.id).unwrap();
+        let orphan = store
+            .evidence_put_watch_item(
+                "tester",
+                "orphan capture",
+                "https://rival.example/changes",
+                None,
+                None,
+                "watch",
+                "orphan capture",
+                &watch.id,
+                "v2",
+            )
+            .unwrap();
+        assert_eq!(orphan, None, "a deleted watch accepts no new evidence");
+        let orphan_hash = Store::sha256_hex("orphan capture".as_bytes());
+        let orphan_id = Store::evidence_id("tester", &orphan_hash);
+        assert!(store.evidence_get(&orphan_id).is_none());
     }
 
     /// Round 6: the watch mapping reports what really exists — no row for a

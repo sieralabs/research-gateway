@@ -5337,6 +5337,12 @@ Both redirect destinations serve these words.",
                             return axum::http::StatusCode::NOT_FOUND;
                         }
                         deletes.fetch_add(1, Ordering::SeqCst);
+                        if rows.iter().any(|m| {
+                            m["id"] == serde_json::json!(id)
+                                && m["name"].as_str().unwrap_or_default().contains("delete-error")
+                        }) {
+                            return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+                        }
                         axum::http::StatusCode::NO_CONTENT
                     }
                 })
@@ -5718,6 +5724,94 @@ Both redirect destinations serve these words.",
             .iter()
             .any(|p| p.idempotency_key == pending_key));
         assert!(state.store.watch_orphan_list("tester").is_empty());
+    }
+
+    /// A 5xx delete response is not proof that the provider refused the
+    /// delete: the local row must stay `deleting` so a retry can confirm 404.
+    #[tokio::test]
+    async fn ambiguous_provider_delete_error_keeps_watch_deleting() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://delete-error.example/pricing",
+                "name": "delete-error watch"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let created: serde_json::Value = resp.json().await.unwrap();
+        let id = created["watch"]["watch_id"].as_str().unwrap();
+
+        let resp = client
+            .delete(format!("{}/v1/research/watch/{}", base, id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+
+        let resp = client
+            .get(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let listed: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            listed["watches"][0]["status"],
+            serde_json::json!("deleting")
+        );
+    }
+
+    /// A pending create whose target snapshot is corrupt must not be
+    /// replayed: without the snapshot the gateway cannot validate the target.
+    #[tokio::test]
+    async fn corrupt_pending_snapshot_is_not_replayed() {
+        let (provider, creates) = spawn_mock_compare_provider_capturing_creates().await;
+        let (base, key, state) = spawn_test_app_with_provider(provider).await;
+        let pending_key = "rgw-test-corrupt-spec";
+        let pending_body = serde_json::json!({
+            "type": "page",
+            "name": "corrupt pending",
+            "page": {"url": "https://corrupt.example/", "sensitivity": "meaningful"},
+            "schedule": {"type": "interval", "value": "6h"},
+            "metadata": {"research_gateway_create": pending_key}
+        });
+        state
+            .store
+            .watch_pending_get_or_put(
+                "tester",
+                "logical-corrupt-spec",
+                pending_key,
+                &pending_body.to_string(),
+                "not-json",
+            )
+            .expect("pending create row");
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://unrelated.example/pricing"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            creates.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            1,
+            "only the unrelated create may reach the provider"
+        );
+        assert!(state.store.watch_pending_list("tester").is_empty());
     }
 
     /// A watch the local store refuses (cap reached) must not leave the
