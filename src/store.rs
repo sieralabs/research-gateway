@@ -604,8 +604,8 @@ impl Store {
             [],
         );
         // Move duplicate rows created by early versions onto legacy keys.
-        // Keeping them visible preserves each monitor's distinct history and
-        // never hides provider capacity; owners can retire them explicitly.
+        // Keeping them visible preserves each monitor's distinct history;
+        // queued pauses stop duplicate polling without deleting that history.
         let duplicate_rows: Vec<(String, String, String, String)> = {
             let mut stmt = conn
                 .prepare(
@@ -5725,12 +5725,17 @@ impl Store {
         if removed > 0 {
             tx.execute("DELETE FROM watch_items WHERE watch_id = ?1", params![id])
                 .map_err(|e| format!("watch items delete failed: {}", e))?;
+            tx.execute(
+                "DELETE FROM watch_pause_pending WHERE watch_id = ?1",
+                params![id],
+            )
+            .map_err(|e| format!("watch pause pending delete failed: {}", e))?;
             if let Some(logical_key) = logical_key.filter(|key| !key.contains("-legacy-")) {
                 let legacy_prefix = format!("{}-legacy-%", logical_key);
                 let survivor: Option<String> = tx
                     .query_row(
                         "SELECT id FROM watches
-                         WHERE workspace = ?1 AND logical_key LIKE ?2 AND status <> 'deleting'
+                         WHERE workspace = ?1 AND logical_key LIKE ?2 AND status = 'active'
                          ORDER BY created_at, id LIMIT 1",
                         params![workspace, legacy_prefix],
                         |r| r.get(0),
@@ -5743,6 +5748,11 @@ impl Store {
                         params![survivor_id, logical_key],
                     )
                     .map_err(|e| format!("watch legacy survivor promotion failed: {}", e))?;
+                    tx.execute(
+                        "DELETE FROM watch_pause_pending WHERE watch_id = ?1",
+                        params![survivor_id],
+                    )
+                    .map_err(|e| format!("watch legacy pause cancellation failed: {}", e))?;
                 }
             }
         }
@@ -6743,6 +6753,7 @@ mod tests {
         assert!(store.watch_delete("tester", "watch-old").unwrap());
         let dup = store.watch_get("tester", "watch-dup").unwrap();
         assert_eq!(dup.logical_key, "dup-key");
+        assert!(store.watch_pause_pending_list().is_empty());
         assert!(store
             .watch_put(
                 "tester",
