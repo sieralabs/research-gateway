@@ -3049,12 +3049,14 @@ mod tests {
             "test-key".to_string(),
         );
         let firecrawl = crate::upstream::FirecrawlClient::new(Vec::new());
+        let direct = crate::upstream::DirectFetchClient::new();
         let limits = crate::auth::UpstreamLimits::new();
         let metrics = crate::metrics::Metrics::new();
         let singleflight = crate::core::FetchFlight::new();
         let deps = Deps {
             search: &search,
             firecrawl: &firecrawl,
+            direct: &direct,
             store: &store,
             limits: &limits,
             metrics: &metrics,

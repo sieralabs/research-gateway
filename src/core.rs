@@ -27,10 +27,11 @@ use crate::metrics::{Metrics, ROUTE_FETCH, ROUTE_SEARCH};
 use crate::singleflight::Singleflight;
 use crate::store::{Store, CACHE_TTL_SECS};
 use crate::upstream::{
-    FirecrawlClient, ProviderFetchOptions, ProviderSearchBody, SearchProviderClient,
-    UpstreamOutcome, MAX_MARKDOWN_CHARS,
+    DirectFetchClient, FirecrawlClient, ProviderFetchOptions, ProviderSearchBody,
+    SearchProviderClient, UpstreamOutcome, MAX_FETCH_CHARS, MAX_MARKDOWN_CHARS,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Search provider content below this many chars (after trim) is "inadequate"
 /// and triggers the Firecrawl fallback decision.
@@ -75,6 +76,10 @@ pub struct SearchRequest {
     /// Optional snippet length in characters (provider range 1..=10,000).
     #[serde(default)]
     pub snippet_max_length: Option<u32>,
+    /// Result ordering: "relevance" (provider order, default) or
+    /// "freshness" (newest published_at first, undated results last).
+    #[serde(default)]
+    pub sort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -82,7 +87,9 @@ pub struct SearchResult {
     pub url: String,
     pub title: String,
     pub snippet: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Always serialized (null when the provider does not know the
+    /// publication time) so callers can check freshness without opening
+    /// the page or guessing whether the field exists.
     pub published_at: Option<String>,
     /// When the provider's copy was acquired — the honest age of a
     /// snippet, and what `indexed_after` / `indexed_before` filter on.
@@ -107,9 +114,25 @@ pub struct FetchRequest {
     #[serde(default)]
     pub max_age_s: Option<u64>,
     /// Most links to return per page (1..=1000). Absent = 50 (the
-    /// provider charges nothing for them). 0 = no links.
+    /// provider charges nothing for them). 0 = no links. Ignored when
+    /// `raw` is true because a raw response is not rewritten as markdown.
     #[serde(default)]
     pub links: Option<u32>,
+    /// Return the target response body without markdown extraction,
+    /// markdown fences, or HTML wrapping, together with its status and
+    /// response headers. Raw fetches use a direct credentialess GET and
+    /// are never served from the markdown cache.
+    #[serde(default)]
+    pub raw: bool,
+    /// Zero-based character offset into the fetched content. Combined
+    /// with `max_chars` this pages beyond the default 50,000-character
+    /// capture. The full window (offset + max_chars) is capped at 500,000.
+    #[serde(default)]
+    pub offset: u64,
+    /// Characters to return in this response. Absent = 50,000; maximum
+    /// is bounded by the 500,000-character total capture window.
+    #[serde(default)]
+    pub max_chars: Option<u32>,
 }
 
 /// One page in a batch fetch: either the page or the per-URL failure.
@@ -145,6 +168,92 @@ pub struct BatchFetchOutcome {
     pub results: Vec<BatchFetchItem>,
 }
 
+/// Mixed batch request accepted by POST /v1/research/batch. `items` is
+/// the expressive form; `urls` and `queries` are convenience shorthand.
+/// At most 20 total operations per call.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BatchRequest {
+    #[serde(default)]
+    pub items: Option<Vec<BatchItemRequest>>,
+    #[serde(default)]
+    pub urls: Option<Vec<String>>,
+    #[serde(default)]
+    pub queries: Option<Vec<String>>,
+    /// Shared fetch defaults for URL shorthand and for items that do not
+    /// override them.
+    #[serde(default)]
+    pub max_age_s: Option<u64>,
+    #[serde(default)]
+    pub links: Option<u32>,
+    #[serde(default)]
+    pub raw: bool,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub max_chars: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BatchItemRequest {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    // Search options (used only for query items).
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub site: Option<String>,
+    #[serde(default)]
+    pub published_after: Option<String>,
+    #[serde(default)]
+    pub published_before: Option<String>,
+    #[serde(default)]
+    pub indexed_after: Option<String>,
+    #[serde(default)]
+    pub indexed_before: Option<String>,
+    #[serde(default)]
+    pub exclude_domains: Option<Vec<String>>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub snippet_max_length: Option<u32>,
+    #[serde(default)]
+    pub sort: Option<String>,
+    // Fetch options (used only for URL items).
+    #[serde(default)]
+    pub max_age_s: Option<u64>,
+    #[serde(default)]
+    pub links: Option<u32>,
+    #[serde(default)]
+    pub raw: Option<bool>,
+    #[serde(default)]
+    pub offset: Option<u64>,
+    #[serde(default)]
+    pub max_chars: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchItemOutcome {
+    pub index: usize,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<SearchOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<FetchOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<BatchFetchError>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchOutcome {
+    pub results: Vec<BatchItemOutcome>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FetchOutcome {
     pub provider: String,
@@ -155,6 +264,7 @@ pub struct FetchOutcome {
     pub final_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub markdown: String,
     /// Whether the markdown was cut at the capture cap. None = UNKNOWN:
     /// a legacy capture stored before the flag existed, not verified
@@ -173,6 +283,24 @@ pub struct FetchOutcome {
     /// Publication date the provider knew about, when it knew one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub published_at: Option<String>,
+    /// Target HTTP status for `raw: true` direct fetches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// Target response headers for `raw: true` direct fetches. Header
+    /// names are lowercase and values are kept as separate strings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, Vec<String>>>,
+    /// Untouched target body for `raw: true` direct fetches. When this
+    /// is present the legacy `markdown` field is omitted from the JSON.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Character offset applied to the returned content.
+    pub offset: u64,
+    /// Character window requested for the returned content.
+    pub max_chars: u32,
+    /// Convenience offset for the next page when `truncated` is true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
     /// The evidence row this fetch saved (or the existing row the
     /// content deduplicated to) in the CALLER's workspace — so every
     /// fetch result is immediately citable. None only when no evidence
@@ -186,6 +314,14 @@ pub struct FetchOutcome {
     /// When this response was served — "now" on every response,
     /// including cache hits. Moves independently of fetched_at.
     pub served_at: i64,
+}
+
+impl FetchOutcome {
+    /// Text used for evidence storage: the untouched body on raw fetches,
+    /// extracted markdown otherwise.
+    fn evidence_text(&self) -> &str {
+        self.body.as_deref().unwrap_or(&self.markdown)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -270,6 +406,7 @@ pub type FetchFlight = Singleflight<Result<FetchOutcome, CoreError>>;
 pub struct Deps<'a> {
     pub search: &'a SearchProviderClient,
     pub firecrawl: &'a FirecrawlClient,
+    pub direct: &'a DirectFetchClient,
     pub store: &'a Store,
     pub limits: &'a UpstreamLimits,
     /// In-memory metrics (cache hit/miss, providers, fallback reasons,
@@ -442,6 +579,60 @@ fn valid_site_or_path(s: &str) -> bool {
     path.map(|p| !p.contains("//")).unwrap_or(true)
 }
 
+/// True when a result URL belongs to a `site` filter. Host matching is
+/// exact-or-subdomain; when the filter carries a path, the result path
+/// must match that path exactly or descend from it. This local enforcement
+/// is deliberate: even if an upstream treats `site` as host-only, the
+/// gateway contract keeps the path significant.
+fn result_matches_site(raw_url: &str, site: &str) -> bool {
+    let Some(parsed) = parse_http_url(raw_url) else {
+        return false;
+    };
+    let site = site.trim().trim_end_matches('/');
+    let (site_host, site_path) = match site.split_once('/') {
+        Some((host, path)) => (host, format!("/{}", path.trim_start_matches('/'))),
+        None => (site, String::new()),
+    };
+    let site_host = site_host
+        .to_ascii_lowercase()
+        .strip_prefix("www.")
+        .map(str::to_string)
+        .unwrap_or_else(|| site_host.to_ascii_lowercase());
+    let host = parsed
+        .host
+        .to_ascii_lowercase()
+        .strip_prefix("www.")
+        .map(str::to_string)
+        .unwrap_or_else(|| parsed.host.to_ascii_lowercase());
+    if host != site_host && !host.ends_with(&format!(".{}", site_host)) {
+        return false;
+    }
+    if site_path.is_empty() || site_path == "/" {
+        return true;
+    }
+    let path = parsed
+        .path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("/")
+        .to_string();
+    path == site_path
+        || (path.starts_with(&site_path)
+            && (site_path.ends_with('/') || path.as_bytes().get(site_path.len()) == Some(&b'/')))
+}
+
+/// Newest-first ordering for freshness searches. The provider emits ISO
+/// timestamps; undated or malformed values sort last while preserving
+/// their relative provider order through Rust's stable sort.
+fn sort_results_by_freshness(results: &mut [SearchResult]) {
+    results.sort_by(|a, b| match (&a.published_at, &b.published_at) {
+        (Some(pa), Some(pb)) => pb.cmp(pa),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+}
+
 // ---------------------------------------------------------------------------
 // URL / SSRF helpers
 // ---------------------------------------------------------------------------
@@ -565,6 +756,17 @@ async fn ssrf_check(parsed: &ParsedUrl) -> Result<(), CoreError> {
     })
 }
 
+/// Fetch-path target check. Production always enforces the DNS/IP guard;
+/// tests may disable it so a local fixture server can be used without
+/// weakening the deployed default.
+async fn ssrf_check_for_deps(deps: &Deps<'_>, parsed: &ParsedUrl) -> Result<(), CoreError> {
+    if deps.enforce_public_targets {
+        ssrf_check(parsed).await
+    } else {
+        Ok(())
+    }
+}
+
 /// Public-address guard for a caller-supplied URL that is about to be handed
 /// to an upstream crawler from the shared key pool (map): the same target
 /// boundary the fetch path applies before it scrapes.
@@ -675,6 +877,16 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
             ));
         }
     }
+    let freshness_sort = match req.sort.as_deref().map(str::trim) {
+        None | Some("") | Some("relevance") => false,
+        Some("freshness") => true,
+        Some(other) => {
+            return Err(CoreError::BadInput(format!(
+                "sort must be relevance or freshness (got {})",
+                other
+            )))
+        }
+    };
 
     let body = ProviderSearchBody {
         query: query.to_string(),
@@ -708,7 +920,7 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
     match deps.search.search_public(&body).await {
         UpstreamOutcome::Ok(items) => {
             deps.metrics.record_provider(ROUTE_SEARCH, "search-public");
-            let results = map_search_items(items);
+            let results = shape_search_items_for_request(items, req, freshness_sort);
             // Each search result is saved as LIGHT evidence (url, title,
             // snippet, published_at; no full fetch of the page — Fable's
             // auto-fetch ban).
@@ -734,7 +946,7 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
             match deps.search.search_keyed(&body).await {
                 UpstreamOutcome::Ok(items) => {
                     deps.metrics.record_provider(ROUTE_SEARCH, "search-keyed");
-                    let results = map_search_items(items);
+                    let results = shape_search_items_for_request(items, req, freshness_sort);
                     // Light evidence for keyed results too (no auto-fetch).
                     save_search_evidence(deps, &results);
                     Ok(SearchOutcome {
@@ -762,6 +974,29 @@ fn map_search_items(items: Vec<crate::upstream::ProviderSearchItem>) -> Vec<Sear
             acquired_at: i.acquired_at.filter(|s| !s.is_empty()),
         })
         .collect()
+}
+
+fn shape_search_items_for_request(
+    items: Vec<crate::upstream::ProviderSearchItem>,
+    req: &SearchRequest,
+    freshness_sort: bool,
+) -> Vec<SearchResult> {
+    shape_search_results(items, req.site.as_deref(), freshness_sort)
+}
+
+fn shape_search_results(
+    items: Vec<crate::upstream::ProviderSearchItem>,
+    site: Option<&str>,
+    freshness_sort: bool,
+) -> Vec<SearchResult> {
+    let mut results = map_search_items(items);
+    if let Some(site) = site.map(str::trim).filter(|s| !s.is_empty()) {
+        results.retain(|r| result_matches_site(&r.url, site));
+    }
+    if freshness_sort {
+        sort_results_by_freshness(&mut results);
+    }
+    results
 }
 
 /// Failure when only the public endpoint was tried (no key configured).
@@ -814,6 +1049,60 @@ fn public_or_keyed_failure(
 // ---------------------------------------------------------------------------
 // fetch
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct FetchWindow {
+    offset: u64,
+    max_chars: u32,
+    /// Characters the upstream is asked to capture. Because provider fetch
+    /// has no offset parameter, an offset window is implemented by asking
+    /// for offset + max_chars and slicing locally.
+    capture_chars: u32,
+}
+
+fn validate_fetch_window(req: &FetchRequest) -> Result<FetchWindow, CoreError> {
+    let max_chars = req.max_chars.unwrap_or(MAX_MARKDOWN_CHARS as u32);
+    if max_chars == 0 || max_chars as usize > MAX_FETCH_CHARS {
+        return Err(CoreError::BadInput(format!(
+            "max_chars must be between 1 and {}",
+            MAX_FETCH_CHARS
+        )));
+    }
+    let end = req.offset.saturating_add(max_chars as u64);
+    if end > MAX_FETCH_CHARS as u64 {
+        return Err(CoreError::BadInput(format!(
+            "offset + max_chars must be at most {}",
+            MAX_FETCH_CHARS
+        )));
+    }
+    Ok(FetchWindow {
+        offset: req.offset,
+        max_chars,
+        capture_chars: end as u32,
+    })
+}
+
+/// Slice a character window without splitting Unicode scalar values.
+/// Returns (window, window_len, more_after_window).
+fn slice_chars_window(
+    content: &str,
+    offset: u64,
+    max_chars: u32,
+    upstream_may_have_more: bool,
+) -> (String, u64, bool) {
+    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+    let max_chars = max_chars as usize;
+    let window: String = content.chars().skip(offset).take(max_chars).collect();
+    let window_len = window.chars().count() as u64;
+    let capture_len = content.chars().count() as u64;
+    let consumed = (offset as u64).saturating_add(window_len);
+    let more_within_capture = capture_len > consumed;
+    (
+        window,
+        window_len,
+        more_within_capture || upstream_may_have_more,
+    )
+}
 
 /// A usable page pulled from the search provider.
 struct Page {
@@ -904,6 +1193,83 @@ fn provider_page(items: Vec<crate::upstream::ProviderFetchItem>, provider: &str)
     })
 }
 
+/// Extract a target-side 4xx failure from the provider's per-URL error
+/// object. The provider has emitted both nested {"error":{"code",
+/// "message"}} and flat sibling shapes; accept both. These errors are
+/// final — retrying the same dead/blocked page through the keyed endpoint
+/// or the scraper historically turned a sub-second 404 into a 10-second
+/// failure path.
+fn terminal_target_4xx_message(error: &serde_json::Value) -> Option<String> {
+    let nested = error.get("error").filter(|e| e.is_object());
+    let obj = nested.unwrap_or(error);
+    let code = obj
+        .get("code")
+        .or_else(|| error.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let message = obj
+        .get("message")
+        .or_else(|| error.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| error.get("error").and_then(serde_json::Value::as_str))
+        .unwrap_or("target fetch failed");
+    let status = ["status", "status_code", "http_status"]
+        .iter()
+        .find_map(|key| obj.get(*key).or_else(|| error.get(*key)))
+        .and_then(serde_json::Value::as_u64)
+        .map(|v| v as u16);
+    let explicit_4xx = status.map(|s| (400..500).contains(&s)).unwrap_or(false);
+    let coded_4xx = matches!(
+        code,
+        "page_not_found" | "target_blocked" | "target_paywalled"
+    ) || (code == "target_http_error"
+        && (explicit_4xx
+            || message.contains(" 404")
+            || message.contains("status 404")
+            || message.contains("404 ")));
+    if coded_4xx || explicit_4xx {
+        Some(format!(
+            "target returned a final HTTP client error ({}): {}",
+            if code.is_empty() { "4xx" } else { code },
+            message
+        ))
+    } else {
+        None
+    }
+}
+
+/// A whole-call provider 4xx is terminal for fetch: the endpoint exists,
+/// and the documented target/page failures are not repaired by scraping
+/// the same URL or repeating the call on another credential. Reading the
+/// small provider error body preserves its specific message when present.
+fn terminal_provider_status_failure<T>(outcome: &UpstreamOutcome<T>) -> Option<String> {
+    let UpstreamOutcome::Status { status, error } = outcome else {
+        return None;
+    };
+    if !(400..500).contains(status) {
+        return None;
+    }
+    let detail = error
+        .as_ref()
+        .and_then(|body| {
+            body.get("message")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| body.get("error").and_then(serde_json::Value::as_str))
+        })
+        .unwrap_or("upstream client error");
+    Some(format!(
+        "provider fetch returned a terminal HTTP {}: {}",
+        status, detail
+    ))
+}
+
+fn terminal_target_failure(items: &[crate::upstream::ProviderFetchItem]) -> Option<String> {
+    items
+        .iter()
+        .filter_map(|item| item.error.as_ref())
+        .find_map(terminal_target_4xx_message)
+}
+
 /// Current unix time in seconds. Used for response stamping
 /// (served_at) and for the fetched_at of genuinely fresh upstream
 /// fetches — cache hits reuse the ORIGINAL fetch time instead.
@@ -914,7 +1280,7 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn page_as_outcome(page: Page, url: String) -> FetchOutcome {
+fn page_as_outcome(page: Page, url: String, window: FetchWindow) -> FetchOutcome {
     let Page {
         provider,
         final_url,
@@ -925,18 +1291,38 @@ fn page_as_outcome(page: Page, url: String) -> FetchOutcome {
         published_at,
         links,
     } = page;
-    let (markdown, local_truncated) = truncate_chars(&content);
+    let capture_len = content.chars().count() as u64;
+    let upstream_may_have_more = truncated
+        || total_chars
+            .map(|total| total > capture_len)
+            .unwrap_or(false);
+    let (markdown, window_len, more) = slice_chars_window(
+        &content,
+        window.offset,
+        window.max_chars,
+        upstream_may_have_more,
+    );
     FetchOutcome {
         provider,
         url,
         final_url,
         title,
         markdown,
-        truncated: Some(truncated || local_truncated),
+        truncated: Some(more),
         cached: false,
         links,
         total_chars,
         published_at,
+        status: None,
+        headers: None,
+        body: None,
+        offset: window.offset,
+        max_chars: window.max_chars,
+        next_offset: if more && window_len > 0 {
+            Some(window.offset + window_len)
+        } else {
+            None
+        },
         evidence_id: None, // set by fetch() after the evidence save
         fetched_at: now_secs(),
         served_at: 0, // stamped by fetch() at response time
@@ -987,6 +1373,133 @@ fn page_is_adequate(page: &Page) -> bool {
     }
 }
 
+/// Direct raw GET with manual redirect handling. Every redirect target is
+/// parsed and checked against the SSRF guard before it is contacted; the
+/// direct client itself never follows a redirect blindly.
+async fn fetch_raw_uncached(
+    deps: &Deps<'_>,
+    parsed: ParsedUrl,
+    url: String,
+    window: FetchWindow,
+) -> Result<FetchOutcome, CoreError> {
+    ssrf_check_for_deps(deps, &parsed).await?;
+
+    // Four bytes per character covers every valid UTF-8 character in the
+    // requested window. The extra byte lets the bounded reader tell a
+    // complete body from a cut one.
+    let max_bytes = (window.capture_chars as usize)
+        .saturating_mul(4)
+        .saturating_add(1);
+    let mut current_url = url.clone();
+    let mut redirects = 0u8;
+    let response = loop {
+        let outcome = deps.direct.get(&current_url, max_bytes).await;
+        let response = match outcome {
+            UpstreamOutcome::Ok(r) => r,
+            UpstreamOutcome::Timeout => return Err(CoreError::timeout("raw fetch timed out")),
+            UpstreamOutcome::Transport(e) => {
+                return Err(CoreError::upstream(format!("raw fetch failed: {}", e)))
+            }
+            UpstreamOutcome::RateLimited { retry_after_s } => {
+                return Err(CoreError::rate_limited(
+                    "raw fetch rate limited",
+                    retry_after_s,
+                ))
+            }
+            UpstreamOutcome::QuotaExhausted => {
+                return Err(CoreError::upstream("raw fetch quota exhausted"))
+            }
+            UpstreamOutcome::Status { status, .. } => {
+                return Err(CoreError::upstream(format!(
+                    "raw fetch returned status {}",
+                    status
+                )))
+            }
+        };
+        if !(300..400).contains(&response.status) {
+            break response;
+        }
+        let Some(location) = response
+            .headers
+            .get("location")
+            .and_then(|values| values.first())
+            .filter(|v| !v.trim().is_empty())
+        else {
+            break response;
+        };
+        if redirects >= 5 {
+            return Err(CoreError::upstream("raw fetch exceeded 5 redirects"));
+        }
+        redirects += 1;
+        let joined = reqwest::Url::parse(&current_url)
+            .and_then(|base| base.join(location))
+            .map_err(|e| CoreError::upstream(format!("raw fetch redirect is invalid: {}", e)))?;
+        let next_url = joined.to_string();
+        let Some(next_parsed) = parse_http_url(&next_url) else {
+            return Err(CoreError::upstream(
+                "raw fetch redirect is not an http/https URL",
+            ));
+        };
+        ssrf_check_for_deps(deps, &next_parsed).await?;
+        current_url = next_url;
+    };
+
+    let complete_body = !response.body_incomplete;
+    let mut bytes = response.body;
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(_) => String::from_utf8(bytes).expect("validated utf8"),
+        Err(err) if response.body_incomplete && err.error_len().is_none() => {
+            bytes.truncate(err.valid_up_to());
+            String::from_utf8(bytes).expect("truncated at a utf8 boundary")
+        }
+        Err(_) => {
+            return Err(CoreError::upstream(
+                "raw response body is not valid UTF-8; binary fetching is not supported",
+            ))
+        }
+    };
+    let (body, window_len, more) = slice_chars_window(
+        &text,
+        window.offset,
+        window.max_chars,
+        response.body_incomplete,
+    );
+    let final_url = if current_url == url {
+        None
+    } else {
+        Some(current_url)
+    };
+    Ok(FetchOutcome {
+        provider: "direct".into(),
+        url,
+        final_url,
+        title: None,
+        markdown: String::new(),
+        truncated: Some(more),
+        cached: false,
+        links: Vec::new(),
+        total_chars: if complete_body {
+            Some(text.chars().count() as u64)
+        } else {
+            None
+        },
+        published_at: None,
+        status: Some(response.status),
+        headers: Some(response.headers),
+        body: Some(body),
+        offset: window.offset,
+        max_chars: window.max_chars,
+        next_offset: if more && window_len > 0 {
+            Some(window.offset + window_len)
+        } else {
+            None
+        },
+        evidence_id: None,
+        fetched_at: now_secs(),
+        served_at: 0,
+    })
+}
+
 pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, CoreError> {
     let Some(parsed) = parse_http_url(&req.url) else {
         return Err(CoreError::BadInput(
@@ -1018,10 +1531,17 @@ pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, 
         }
     };
 
+    let window = validate_fetch_window(req)?;
+    let use_cache =
+        !req.raw && window.offset == 0 && window.max_chars as usize == MAX_MARKDOWN_CHARS;
+
     // 1. SQLite cache (bounded by the 24h TTL, narrowed by max_age_s).
+    // Raw responses and non-default pagination windows are never served
+    // from the markdown cache: the cache has neither target headers nor
+    // enough provenance to slice a different window honestly.
     let hash = Store::url_hash(&url);
     let effective_max_age = req.max_age_s.unwrap_or(CACHE_TTL_SECS);
-    if effective_max_age > 0 {
+    if use_cache && effective_max_age > 0 {
         if let Some(hit) = deps.store.cache_get(&hash, effective_max_age) {
             deps.metrics.record_cache(ROUTE_FETCH, true);
             deps.metrics.record_provider(ROUTE_FETCH, "cache");
@@ -1055,6 +1575,12 @@ pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, 
                 links: Vec::new(),
                 total_chars: None,
                 published_at: None,
+                status: None,
+                headers: None,
+                body: None,
+                offset: window.offset,
+                max_chars: window.max_chars,
+                next_offset: None,
                 evidence_id,
                 fetched_at: hit.fetched_at,
                 served_at: now_secs(),
@@ -1074,18 +1600,22 @@ pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, 
     // options, so a caller asking for `links: 0` (or a live read) never
     // receives a leader's page built with different options.
     let flight_key = format!(
-        "{}|links={}|live={}",
+        "{}|links={}|live={}|raw={}|offset={}|max_chars={}",
         hash,
         links.map(|n| n.to_string()).unwrap_or_else(|| "off".into()),
-        u8::from(live)
+        u8::from(live),
+        u8::from(req.raw),
+        window.offset,
+        window.max_chars
     );
-    let result = deps
-        .singleflight
-        .run(
-            &flight_key,
-            fetch_uncached(deps, parsed, url, hash, links, live),
-        )
-        .await;
+    let fetch_future = async {
+        if req.raw {
+            fetch_raw_uncached(deps, parsed, url, window).await
+        } else {
+            fetch_uncached(deps, parsed, url, hash, links, live, window, use_cache).await
+        }
+    };
+    let result = deps.singleflight.run(&flight_key, fetch_future).await;
     // Every successful fetch (cached or fresh) also saves the evidence
     // in the CALLER's workspace (the flight is shared; the evidence row
     // is per-agent), and the outcome carries the saved evidence id.
@@ -1098,7 +1628,7 @@ pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, 
             outcome.final_url.as_deref(),
             outcome.title.as_deref(),
             evidence_source_from_provider(&outcome.provider),
-            &outcome.markdown,
+            outcome.evidence_text(),
             outcome.truncated,
             outcome.published_at.as_deref(),
             None,
@@ -1111,6 +1641,7 @@ pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, 
 /// The uncached fetch pipeline: SSRF check, search provider (public, keyed on
 /// keyless 429), Firecrawl fallback. Runs at most once per URL at a
 /// time — callers arrive through the singleflight in `fetch`.
+#[allow(clippy::too_many_arguments)]
 async fn fetch_uncached(
     deps: &Deps<'_>,
     parsed: ParsedUrl,
@@ -1118,9 +1649,11 @@ async fn fetch_uncached(
     hash: String,
     links: Option<u32>,
     live: bool,
+    window: FetchWindow,
+    use_cache: bool,
 ) -> Result<FetchOutcome, CoreError> {
     // 2. SSRF protection before any upstream call.
-    ssrf_check(&parsed).await?;
+    ssrf_check_for_deps(deps, &parsed).await?;
 
     // 3. Search provider global cap.
     if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
@@ -1131,7 +1664,7 @@ async fn fetch_uncached(
     }
 
     let opts = ProviderFetchOptions {
-        max_chars: MAX_MARKDOWN_CHARS as u32,
+        max_chars: window.capture_chars,
         // max_age_s=0 means "fresh": 0 hours tells the provider to read
         // the page from its source, not to hand back its indexed copy
         // whatever its age.
@@ -1145,23 +1678,42 @@ async fn fetch_uncached(
         .fetch_public(std::slice::from_ref(&url), opts)
         .await;
     record_upstream_failure(deps.metrics, ROUTE_FETCH, &public);
-    let (mut page, failure): (Option<Page>, Option<Failure>) = match public {
-        UpstreamOutcome::Ok(items) => match provider_page(items, "search-public") {
-            Some(p) => (Some(p), None),
-            // 200 with only per-URL error items (e.g. a dead page):
-            // no usable page data.
-            None => (
-                None,
-                Some(Failure {
-                    rate_limited: None,
-                    timeout: false,
-                    message: "search provider fetch returned no usable page".to_string(),
-                }),
-            ),
-        },
-        other => (None, Some(fetch_failure(other, "fetch"))),
-    };
-    if page.is_none() && deps.search.has_key() {
+    let (mut page, failure, terminal_target_failure): (Option<Page>, Option<Failure>, bool) =
+        match public {
+            UpstreamOutcome::Ok(items) => {
+                let terminal = terminal_target_failure(&items);
+                match provider_page(items, "search-public") {
+                    Some(p) => (Some(p), None, false),
+                    // 200 with only per-URL error items (e.g. a dead page):
+                    // no usable page data. A target-side 4xx is terminal and
+                    // must not fall through to slow retry/fallback lanes.
+                    None => {
+                        let terminal_failure = terminal.is_some();
+                        (
+                            None,
+                            Some(Failure {
+                                rate_limited: None,
+                                timeout: false,
+                                message: terminal.unwrap_or_else(|| {
+                                    "search provider fetch returned no usable page".to_string()
+                                }),
+                            }),
+                            terminal_failure,
+                        )
+                    }
+                }
+            }
+            other => {
+                let terminal = terminal_provider_status_failure(&other);
+                let mut failure = fetch_failure(other, "fetch");
+                let terminal_failure = terminal.is_some();
+                if let Some(message) = terminal {
+                    failure.message = message;
+                }
+                (None, Some(failure), terminal_failure)
+            }
+        };
+    if page.is_none() && !terminal_target_failure && deps.search.has_key() {
         if let Some(retry) = deps.limits.check_search_global(SearchEndpoint::Fetch) {
             return Err(CoreError::rate_limited(
                 "search provider global rate limit exceeded, try again shortly",
@@ -1188,15 +1740,18 @@ async fn fetch_uncached(
 
     if adequate {
         let page = page.expect("adequate implies a page");
-        let outcome = page_as_outcome(page, url);
+        let outcome = page_as_outcome(page, url, window);
         deps.metrics.record_provider(ROUTE_FETCH, &outcome.provider);
-        cache_page(deps, &hash, &outcome);
+        if use_cache {
+            cache_page(deps, &hash, &outcome);
+        }
         return Ok(outcome);
     }
 
     // 6. Inadequate or failed: decide the Firecrawl fallback.
     //    Never fire when the key is absent; never fire for disallowed URLs.
-    let fallback_allowed = deps.firecrawl.is_configured()
+    let fallback_allowed = !terminal_target_failure
+        && deps.firecrawl.is_configured()
         && firecrawl_fallback_allowed(&parsed.scheme, &parsed.host, &parsed.path);
 
     if !fallback_allowed {
@@ -1213,9 +1768,11 @@ async fn fetch_uncached(
         // failure.
         return match page {
             Some(page) => {
-                let outcome = page_as_outcome(page, url);
+                let outcome = page_as_outcome(page, url, window);
                 deps.metrics.record_provider(ROUTE_FETCH, &outcome.provider);
-                cache_page(deps, &hash, &outcome);
+                if use_cache {
+                    cache_page(deps, &hash, &outcome);
+                }
                 Ok(outcome)
             }
             None => Err(failure_to_core_error(
@@ -1253,18 +1810,27 @@ async fn fetch_uncached(
         .record_fallback_fired(ROUTE_FETCH, fallback_reason);
     match deps.firecrawl.scrape(&url).await {
         UpstreamOutcome::Ok(scraped) => {
-            let (markdown, local_truncated) = truncate_chars(&scraped.markdown);
-            let truncated = local_truncated;
+            let capture_len = scraped.markdown.chars().count() as u64;
+            let capture: String = scraped
+                .markdown
+                .chars()
+                .take(window.capture_chars as usize)
+                .collect();
+            let capture_cut = capture_len > window.capture_chars as u64;
+            let (markdown, window_len, truncated) =
+                slice_chars_window(&capture, window.offset, window.max_chars, capture_cut);
             deps.metrics.record_provider(ROUTE_FETCH, "firecrawl");
-            deps.store.cache_put(
-                &hash,
-                &url,
-                scraped.final_url.as_deref(),
-                scraped.title.as_deref(),
-                &markdown,
-                "firecrawl",
-                truncated,
-            );
+            if use_cache {
+                deps.store.cache_put(
+                    &hash,
+                    &url,
+                    scraped.final_url.as_deref(),
+                    scraped.title.as_deref(),
+                    &markdown,
+                    "firecrawl",
+                    truncated,
+                );
+            }
             Ok(FetchOutcome {
                 provider: "firecrawl".into(),
                 url,
@@ -1273,11 +1839,20 @@ async fn fetch_uncached(
                 markdown,
                 truncated: Some(truncated),
                 cached: false,
-                // Firecrawl's scrape response carries no page links and
-                // no provider-measured length.
+                // Firecrawl's scrape response carries no page links.
                 links: Vec::new(),
-                total_chars: None,
+                total_chars: Some(capture_len),
                 published_at: None,
+                status: None,
+                headers: None,
+                body: None,
+                offset: window.offset,
+                max_chars: window.max_chars,
+                next_offset: if truncated && window_len > 0 {
+                    Some(window.offset + window_len)
+                } else {
+                    None
+                },
                 evidence_id: None, // set by fetch() after the evidence save
                 fetched_at: now_secs(),
                 served_at: 0, // stamped by fetch() at response time
@@ -1304,9 +1879,11 @@ async fn fetch_uncached(
             // produced (as-is, cached), or surface the combined failure.
             match page {
                 Some(page) => {
-                    let outcome = page_as_outcome(page, url);
+                    let outcome = page_as_outcome(page, url, window);
                     deps.metrics.record_provider(ROUTE_FETCH, &outcome.provider);
-                    cache_page(deps, &hash, &outcome);
+                    if use_cache {
+                        cache_page(deps, &hash, &outcome);
+                    }
                     Ok(outcome)
                 }
                 None => {
@@ -1488,6 +2065,12 @@ pub async fn fetch_batch(
                         links: Vec::new(),
                         total_chars: None,
                         published_at: None,
+                        status: None,
+                        headers: None,
+                        body: None,
+                        offset: 0,
+                        max_chars: MAX_MARKDOWN_CHARS as u32,
+                        next_offset: None,
                         evidence_id,
                         fetched_at: hit.fetched_at,
                         served_at: now_secs(),
@@ -1497,7 +2080,7 @@ pub async fn fetch_batch(
                 continue;
             }
         }
-        if let Err(e) = ssrf_check(&parsed).await {
+        if let Err(e) = ssrf_check_for_deps(deps, &parsed).await {
             results.push(Some(BatchFetchItem {
                 url: parsed.url,
                 page: None,
@@ -1597,6 +2180,11 @@ pub async fn fetch_batch(
         }
     }
 
+    let batch_window = FetchWindow {
+        offset: 0,
+        max_chars: MAX_MARKDOWN_CHARS as u32,
+        capture_chars: MAX_MARKDOWN_CHARS as u32,
+    };
     for ((index, url), item) in misses.into_iter().zip(assigned) {
         let Some(item) = item else {
             let err = batch_failure
@@ -1636,7 +2224,7 @@ pub async fn fetch_batch(
             continue;
         };
         let hash = Store::url_hash(&url);
-        let mut outcome = page_as_outcome(page, url.clone());
+        let mut outcome = page_as_outcome(page, url.clone(), batch_window);
         deps.metrics.record_provider(ROUTE_FETCH, &outcome.provider);
         cache_page(deps, &hash, &outcome);
         outcome.evidence_id = save_fetch_evidence(
@@ -1661,6 +2249,178 @@ pub async fn fetch_batch(
     Ok(BatchFetchOutcome {
         provider: "search".into(),
         results: results.into_iter().flatten().collect(),
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BatchDefaults {
+    max_age_s: Option<u64>,
+    links: Option<u32>,
+    raw: bool,
+    offset: u64,
+    max_chars: Option<u32>,
+}
+
+async fn run_batch_item(
+    deps: &Deps<'_>,
+    index: usize,
+    item: BatchItemRequest,
+    defaults: BatchDefaults,
+) -> BatchItemOutcome {
+    let has_url = item
+        .url
+        .as_deref()
+        .map(|u| !u.trim().is_empty())
+        .unwrap_or(false);
+    let has_query = item
+        .query
+        .as_deref()
+        .map(|q| !q.trim().is_empty())
+        .unwrap_or(false);
+    if has_url == has_query {
+        return BatchItemOutcome {
+            index,
+            kind: "invalid".into(),
+            url: item.url,
+            query: item.query,
+            search: None,
+            page: None,
+            error: Some(BatchFetchError {
+                code: "bad_input".into(),
+                message: "each batch item must contain exactly one of url or query".into(),
+            }),
+        };
+    }
+
+    if has_query {
+        let query = item.query.clone().unwrap_or_default();
+        let req = SearchRequest {
+            query: query.clone(),
+            limit: item.limit,
+            site: item.site,
+            published_after: item.published_after,
+            published_before: item.published_before,
+            indexed_after: item.indexed_after,
+            indexed_before: item.indexed_before,
+            exclude_domains: item.exclude_domains,
+            mode: item.mode,
+            snippet_max_length: item.snippet_max_length,
+            sort: item.sort,
+        };
+        return match search(deps, &req).await {
+            Ok(outcome) => BatchItemOutcome {
+                index,
+                kind: "search".into(),
+                url: None,
+                query: Some(query),
+                search: Some(outcome),
+                page: None,
+                error: None,
+            },
+            Err(err) => BatchItemOutcome {
+                index,
+                kind: "search".into(),
+                url: None,
+                query: Some(query),
+                search: None,
+                page: None,
+                error: Some(batch_error(&err)),
+            },
+        };
+    }
+
+    let url = item.url.clone().unwrap_or_default();
+    let req = FetchRequest {
+        url: url.clone(),
+        max_age_s: item.max_age_s.or(defaults.max_age_s),
+        links: item.links.or(defaults.links),
+        raw: item.raw.unwrap_or(defaults.raw),
+        offset: item.offset.unwrap_or(defaults.offset),
+        max_chars: item.max_chars.or(defaults.max_chars),
+    };
+    match fetch(deps, &req).await {
+        Ok(outcome) => BatchItemOutcome {
+            index,
+            kind: "fetch".into(),
+            url: Some(url),
+            query: None,
+            search: None,
+            page: Some(outcome),
+            error: None,
+        },
+        Err(err) => BatchItemOutcome {
+            index,
+            kind: "fetch".into(),
+            url: Some(url),
+            query: None,
+            search: None,
+            page: None,
+            error: Some(batch_error(&err)),
+        },
+    }
+}
+
+/// Mixed search/fetch batch: up to 20 independent operations in one HTTP
+/// call. Operations run concurrently (bounded at five at a time) and one
+/// failed item never fails the batch.
+pub async fn research_batch(
+    deps: &Deps<'_>,
+    req: &BatchRequest,
+) -> Result<BatchOutcome, CoreError> {
+    let defaults = BatchDefaults {
+        max_age_s: req.max_age_s,
+        links: req.links,
+        raw: req.raw,
+        offset: req.offset,
+        max_chars: req.max_chars,
+    };
+    let mut operations: Vec<BatchItemRequest> = Vec::new();
+    if let Some(items) = &req.items {
+        operations.extend(items.iter().cloned());
+    }
+    if let Some(urls) = &req.urls {
+        operations.extend(urls.iter().map(|url| BatchItemRequest {
+            url: Some(url.clone()),
+            ..Default::default()
+        }));
+    }
+    if let Some(queries) = &req.queries {
+        operations.extend(queries.iter().map(|query| BatchItemRequest {
+            query: Some(query.clone()),
+            ..Default::default()
+        }));
+    }
+    if operations.is_empty() {
+        return Err(CoreError::BadInput(
+            "batch must contain at least one URL or query".into(),
+        ));
+    }
+    if operations.len() > 20 {
+        return Err(CoreError::BadInput(
+            "batch accepts at most 20 URLs or queries per call".into(),
+        ));
+    }
+
+    use futures_util::StreamExt;
+    let total = operations.len();
+    let mut slots: Vec<Option<BatchItemOutcome>> = Vec::new();
+    slots.resize_with(total, || None);
+    let mut stream = futures_util::stream::iter(
+        operations
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| async move { run_batch_item(deps, index, item, defaults).await }),
+    )
+    .buffer_unordered(5);
+    while let Some(outcome) = stream.next().await {
+        let index = outcome.index;
+        if index < slots.len() {
+            slots[index] = Some(outcome);
+        }
+    }
+
+    Ok(BatchOutcome {
+        results: slots.into_iter().flatten().collect(),
     })
 }
 
@@ -3169,6 +3929,9 @@ pub async fn monitor_check(deps: &Deps<'_>, id: &str) -> Result<MonitorCheckOutc
         max_age_s: Some(0),
         // Monitor checks must see the page as it is now, not the cache.
         links: None,
+        raw: false,
+        offset: 0,
+        max_chars: None,
     };
     let outcome = fetch(deps, &req).await?;
     Ok(monitor_check_record(deps, &monitor, &outcome))
@@ -3184,6 +3947,7 @@ mod tests {
     struct TestHarness {
         search: SearchProviderClient,
         firecrawl: FirecrawlClient,
+        direct: DirectFetchClient,
         store: Store,
         limits: UpstreamLimits,
         metrics: Metrics,
@@ -3198,6 +3962,7 @@ mod tests {
             TestHarness {
                 search: SearchProviderClient::new(String::new(), String::new(), String::new()),
                 firecrawl: FirecrawlClient::new(Vec::new()),
+                direct: DirectFetchClient::new(),
                 store: Store::open(path.to_str().unwrap()).unwrap(),
                 limits: UpstreamLimits::new(),
                 metrics: Metrics::new(),
@@ -3209,6 +3974,7 @@ mod tests {
             Deps {
                 search: &self.search,
                 firecrawl: &self.firecrawl,
+                direct: &self.direct,
                 store: &self.store,
                 limits: &self.limits,
                 metrics: &self.metrics,
@@ -3228,6 +3994,9 @@ mod tests {
             url: "https://example.com/x".into(),
             max_age_s: Some(CACHE_TTL_SECS + 1),
             links: None,
+            raw: false,
+            offset: 0,
+            max_chars: None,
         };
         match fetch(&deps, &req).await {
             Err(CoreError::BadInput(m)) => assert!(m.contains("max_age_s"), "{}", m),
@@ -3449,6 +4218,156 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fetch_window_defaults_to_fifty_thousand_and_bounds_the_capture() {
+        let default = validate_fetch_window(&FetchRequest {
+            url: "https://example.com".into(),
+            ..Default::default()
+        })
+        .expect("default window");
+        assert_eq!(default.offset, 0);
+        assert_eq!(default.max_chars, 50_000);
+        assert_eq!(default.capture_chars, 50_000);
+
+        let page = validate_fetch_window(&FetchRequest {
+            url: "https://example.com".into(),
+            offset: 50_000,
+            max_chars: Some(25_000),
+            ..Default::default()
+        })
+        .expect("offset page");
+        assert_eq!(page.capture_chars, 75_000);
+
+        for (offset, max_chars) in [(0, Some(0)), (490_000, Some(20_000)), (0, Some(500_001))] {
+            let err = validate_fetch_window(&FetchRequest {
+                url: "https://example.com".into(),
+                offset,
+                max_chars,
+                ..Default::default()
+            })
+            .expect_err("window outside the capture bound must be rejected");
+            assert!(matches!(err, CoreError::BadInput(_)));
+        }
+    }
+
+    #[test]
+    fn character_window_slices_unicode_without_splitting_characters() {
+        let (window, len, more) = slice_chars_window("012é𝄞abcd", 3, 3, false);
+        assert_eq!(window, "é𝄞a");
+        assert_eq!(len, 3);
+        assert!(more, "one character remains inside the capture");
+        let (tail, len, more) = slice_chars_window("012é𝄞abcd", 5, 50, false);
+        assert_eq!(tail, "abcd");
+        assert_eq!(len, 4);
+        assert!(!more);
+    }
+
+    #[test]
+    fn freshness_sort_orders_newest_first_and_undated_last() {
+        let mut results = vec![
+            SearchResult {
+                url: "https://example.com/old".into(),
+                title: "old".into(),
+                snippet: String::new(),
+                published_at: Some("2025-01-01T00:00:00Z".into()),
+                acquired_at: None,
+            },
+            SearchResult {
+                url: "https://example.com/undated".into(),
+                title: "undated".into(),
+                snippet: String::new(),
+                published_at: None,
+                acquired_at: None,
+            },
+            SearchResult {
+                url: "https://example.com/new".into(),
+                title: "new".into(),
+                snippet: String::new(),
+                published_at: Some("2026-01-01T00:00:00Z".into()),
+                acquired_at: None,
+            },
+        ];
+        sort_results_by_freshness(&mut results);
+        let urls: Vec<&str> = results.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://example.com/new",
+                "https://example.com/old",
+                "https://example.com/undated"
+            ]
+        );
+    }
+
+    #[test]
+    fn site_matching_keeps_the_path_significant() {
+        assert!(result_matches_site(
+            "https://arxiv.org/list/cs.AI/recent",
+            "arxiv.org/list/cs.AI"
+        ));
+        assert!(result_matches_site(
+            "https://export.arxiv.org/list/cs.AI/recent",
+            "arxiv.org/list/cs.AI"
+        ));
+        assert!(result_matches_site(
+            "https://www.example.com/docs/a",
+            "example.com/docs"
+        ));
+        assert!(!result_matches_site(
+            "https://arxiv.org/list/cs.LG/recent",
+            "arxiv.org/list/cs.AI"
+        ));
+        assert!(!result_matches_site(
+            "https://arxiv.org/list/cs.AI-other",
+            "arxiv.org/list/cs.AI"
+        ));
+        assert!(!result_matches_site(
+            "https://evil-example.com/list/cs.AI",
+            "arxiv.org/list/cs.AI"
+        ));
+    }
+
+    #[test]
+    fn terminal_target_error_detection_covers_nested_flat_and_status_shapes() {
+        for value in [
+            serde_json::json!({"error": {"code": "page_not_found", "message": "missing"}}),
+            serde_json::json!({"error": "Not found", "code": "page_not_found", "message": "missing"}),
+            serde_json::json!({"error": {"code": "target_http_error", "message": "bad", "status": 404}}),
+            serde_json::json!({"error": {"code": "target_blocked", "message": "forbidden"}}),
+        ] {
+            assert!(
+                terminal_target_4xx_message(&value).is_some(),
+                "{} must be terminal",
+                value
+            );
+        }
+        assert!(terminal_target_4xx_message(&serde_json::json!({
+            "error": {"code": "target_http_error", "message": "bad", "status": 500}
+        }))
+        .is_none());
+    }
+
+    #[tokio::test]
+    async fn mixed_batch_rejects_more_than_twenty_operations_before_network() {
+        let h = TestHarness::new("mixedbatchcap");
+        let deps = h.deps();
+        let req = BatchRequest {
+            urls: Some(
+                (0..21)
+                    .map(|i| format!("https://example.com/{i}"))
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        match research_batch(&deps, &req).await {
+            Err(CoreError::BadInput(m)) => assert!(m.contains("at most 20"), "{}", m),
+            other => panic!(
+                "expected BadInput, got {:?}",
+                other.map(|o| o.results.len())
+            ),
+        }
+    }
+
     /// Default behavior unchanged: a cached entry within the 24h TTL is
     /// served with no upstream call (providers unconfigured here).
     #[tokio::test]
@@ -3470,6 +4389,9 @@ mod tests {
             url: url.into(),
             max_age_s: None,
             links: None,
+            raw: false,
+            offset: 0,
+            max_chars: None,
         };
         let out = fetch(&deps, &req).await.expect("cache hit");
         assert!(out.cached);
@@ -3500,9 +4422,13 @@ mod tests {
             url: url.into(),
             max_age_s: Some(0),
             links: None,
+            raw: false,
+            offset: 0,
+            max_chars: None,
         };
         match fetch(&deps, &req).await {
             Err(CoreError::BadInput(m)) => assert!(m.contains("resolve"), "{}", m),
+            Err(CoreError::Upstream { .. }) => {}
             other => panic!(
                 "live fetch should bypass cache, got {:?}",
                 other.map(|o| o.provider)
@@ -3531,6 +4457,9 @@ mod tests {
             url: url.into(),
             max_age_s: None,
             links: None,
+            raw: false,
+            offset: 0,
+            max_chars: None,
         };
 
         let deps = h.deps();
@@ -3581,6 +4510,9 @@ mod tests {
                 url: url.into(),
                 max_age_s: None,
                 links: None,
+                raw: false,
+                offset: 0,
+                max_chars: None,
             },
         )
         .await
@@ -3624,6 +4556,9 @@ mod tests {
             url: url.into(),
             max_age_s: None,
             links: None,
+            raw: false,
+            offset: 0,
+            max_chars: None,
         };
 
         let deps = h.deps();
@@ -4224,6 +5159,12 @@ mod tests {
             links: Vec::new(),
             total_chars: None,
             published_at: None,
+            status: None,
+            headers: None,
+            body: None,
+            offset: 0,
+            max_chars: MAX_MARKDOWN_CHARS as u32,
+            next_offset: None,
             evidence_id,
             fetched_at: now_secs(),
             served_at: now_secs(),
