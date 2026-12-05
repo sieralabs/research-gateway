@@ -409,6 +409,29 @@ pub fn v1_router(state: Arc<AuthState>) -> Router<Arc<crate::AppState>> {
             "/v1/research/monitor/{id}/check",
             axum::routing::post(crate::handle_monitor_check),
         )
+        // Compare/track lane (Agent 2): competitor profiles from typed
+        // extraction + rival watches on the provider's monitors. Same auth
+        // middleware, same request_id / error shape.
+        .route(
+            "/v1/research/extract",
+            axum::routing::post(crate::handle_extract),
+        )
+        .route(
+            "/v1/research/profiles/compare",
+            axum::routing::get(crate::handle_profiles_compare),
+        )
+        .route(
+            "/v1/research/watch",
+            axum::routing::get(crate::handle_watch_list).post(crate::handle_watch_create),
+        )
+        .route(
+            "/v1/research/watch/{id}",
+            axum::routing::delete(crate::handle_watch_delete),
+        )
+        .route(
+            "/v1/research/watch/{id}/changes",
+            axum::routing::get(crate::handle_watch_changes),
+        )
         // Triase bug bounty (Fable phase 2) — same auth middleware, same
         // request_id / error shape, separate from search/fetch.
         .route(

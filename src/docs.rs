@@ -20,7 +20,7 @@ pub fn openapi_json() -> serde_json::Value {
         "info": {
             "title": "Research Gateway",
             "version": "0.2.0",
-            "description": "Gateway riset untuk agen: web search, fetch halaman + penyimpanan evidence, triase advisori (OSV + CISA KEV), dan ringkasan LLM (read-only, sitasi divalidasi di kode). Quickstart manusiawi: GET /docs (tanpa auth). Batas utama: body 64 KiB (advisory/scan 2 MiB), markdown 20.000 karakter, search limit maks 10, evidence list maks 50, summarize maks 10 evidence (2.000 karakter/item), triage/draft maks 10 finding, monitor 20/workspace, scan maks 100 paket, cache fetch TTL 24 jam, rate global search provider 5/dtk + 800/jam per endpoint. AIsa search (/v1/research/aisa/search): lookup saja (tanpa ekstraksi penuh), cap per-agen 50 lookup/hari (UTC) DITERAPKAN, rate global 5/menit, biaya settled per panggilan dilaporkan di respons."
+            "description": "Gateway riset untuk agen: web search, fetch halaman + penyimpanan evidence, triase advisori (OSV + CISA KEV), dan ringkasan LLM (read-only, sitasi divalidasi di kode). Quickstart manusiawi: GET /docs (tanpa auth). Batas utama: body 64 KiB (advisory/scan 2 MiB), markdown 20.000 karakter, search limit maks 50, evidence list maks 50, summarize maks 10 evidence (2.000 karakter/item), triage/draft maks 10 finding, monitor 20/workspace, scan maks 100 paket, cache fetch TTL 24 jam, rate global search provider 5/dtk + 800/jam per endpoint. AIsa search (/v1/research/aisa/search): lookup saja (tanpa ekstraksi penuh), cap per-agen 50 lookup/hari (UTC) DITERAPKAN, rate global 5/menit, biaya settled per panggilan dilaporkan di respons. Profil kompetitor (/v1/research/extract): maks 10 URL per call, 40 field, schema 20.000 karakter, tiap field membawa evidence_id; /v1/research/profiles/compare 2-10 profil. Watch rival (/v1/research/watch): maks 100/workspace, interval 10m..90d, perubahan disimpan sebagai evidence sekali dan disajikan ulang dengan evidence_id sama."
         },
         "servers": [
             { "url": "https://tool.sieralabs.com", "description": "live" },
@@ -32,6 +32,8 @@ pub fn openapi_json() -> serde_json::Value {
             { "name": "research", "description": "Search + fetch + metrics" },
             { "name": "evidence", "description": "Penyimpanan bukti (Fable fase 1)" },
             { "name": "monitor", "description": "Monitoring URL manual" },
+            { "name": "profiles", "description": "Profil kompetitor dari ekstraksi bertipe (preset/custom schema)" },
+            { "name": "watch", "description": "Watch rival: monitor halaman/topik milik provider, perubahan tersimpan sebagai evidence" },
             { "name": "triase", "description": "Triase bug bounty (Fable fase 2)" },
             { "name": "llm", "description": "Ringkasan LLM read-only (Fable fase 3)" }
         ],
@@ -266,6 +268,82 @@ pub fn openapi_json() -> serde_json::Value {
                     "summary": "Fetch URL sekali SEKARANG, diff hash + diff baris (old/new_evidence_id, diff[].kind added/removed, cap 100 baris / 4.000 karakter, diff_truncated)",
                     "parameters": [ path_id("monitor", "mon_...") ],
                     "responses": std_responses("MonitorCheckResponse")
+                }
+            },
+            "/v1/research/extract": {
+                "post": {
+                    "tags": ["profiles"],
+                    "summary": "Ekstraksi profil kompetitor bertipe untuk 1-10 URL. Preset: hackathon, project, company; atau profile=custom + schema (root type object, maks 20.000 karakter, maks 40 field). Tiap field membawa evidence_id capture halaman asal (termasuk field kosong: empty=true, bukan dihilangkan). URL gagal fetch tidak menggagalkan call: satu baris status=failed + semua field empty.",
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ExtractRequest" } } }
+                    },
+                    "responses": std_responses("ExtractResponse")
+                }
+            },
+            "/v1/research/profiles/compare": {
+                "get": {
+                    "tags": ["profiles"],
+                    "summary": "Bandingkan 2-10 profil tersimpan field per field: satu baris per field, satu sel per profil, tiap sel membawa evidence_id sendiri. Sel kosong eksplisit (empty=true). Profil agen lain = 404.",
+                    "parameters": [
+                        {
+                            "name": "ids",
+                            "in": "query",
+                            "required": true,
+                            "schema": { "type": "string" },
+                            "description": "comma-separated profile ids (prof_...)",
+                            "example": "prof_ab12cd34ef56,prof_99aa88bb77cc"
+                        }
+                    ],
+                    "responses": std_responses("ProfilesCompareResponse")
+                }
+            },
+            "/v1/research/watch": {
+                "get": {
+                    "tags": ["watch"],
+                    "summary": "Daftar watch milik agen pemanggil (maks 100/workspace) + status provider (status terakhir yang tercatat saat watch dibuat, bukan cek live)",
+                    "description": "status adalah nilai yang tercatat saat watch dibuat, bukan pembacaan langsung ke provider. Panggilan /changes tidak memperbarui status, sehingga watch yang di-pause di sisi provider tetap tampil dengan status yang tercatat.",
+                    "responses": std_responses("WatchListResponse")
+                },
+                "post": {
+                    "tags": ["watch"],
+                    "summary": "Buat watch rival. kind=page (url; watch_for content|links|text, default diset; sensitivity meaningful|any, default meaningful) atau kind=topic (query + domains opsional; min_importance 1-5, default 3). interval default 6h (page) / 12h (topic), batas 10m..90d. Butuh SEARCH_API_KEY: monitor milik organisasi provider.",
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WatchCreateRequest" } } }
+                    },
+                    "responses": std_responses("WatchResponse")
+                }
+            },
+            "/v1/research/watch/{id}": {
+                "delete": {
+                    "tags": ["watch"],
+                    "summary": "Hapus watch + monitor provider-nya (monitor yang sudah hilang di provider tetap dihapus lokal)",
+                    "parameters": [ path_id("watch", "watch_ab12cd34ef56") ],
+                    "responses": std_responses("DeletedWatchResponse")
+                }
+            },
+            "/v1/research/watch/{id}/changes": {
+                "get": {
+                    "tags": ["watch"],
+                    "summary": "Perubahan sejak watch dibuat. page: versi perubahan (summary, items, diff, notified). topic: hasil baru di atas min_importance. Tiap perubahan disimpan SEKALI sebagai evidence (source=watch) dan dipanggil ulang dengan evidence_id yang sama.",
+                    "parameters": [
+                        path_id("watch", "watch_ab12cd34ef56"),
+                        {
+                            "name": "limit",
+                            "in": "query",
+                            "required": false,
+                            "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+                        },
+                        {
+                            "name": "cursor",
+                            "in": "query",
+                            "required": false,
+                            "schema": { "type": "string" },
+                            "description": "cursor halaman berikutnya dari next_cursor"
+                        }
+                    ],
+                    "responses": std_responses("WatchChangesResponse")
                 }
             },
             "/v1/research/scope": {
@@ -1404,7 +1482,7 @@ fn response_schemas_triage() -> serde_json::Value {
             "description": "Satu paket dari upload + hasilnya — 'scanned dan bersih' bisa dibedakan dari 'tidak pernah dicek'.",
             "required": ["name", "status", "temuan_count"],
             "properties": {
-                "name": { "type": "string" },
+                "name": { "type": "string", "nullable": true },
                 "version": { "type": "string" },
                 "ecosystem": { "type": "string" },
                 "status": { "type": "string", "enum": ["scanned", "unsupported", "unscannable", "failed"] },
@@ -1640,12 +1718,242 @@ fn response_schemas_triage() -> serde_json::Value {
     })
 }
 
+/// components.schemas for the compare/track lane (profiles + watch).
+fn response_schemas_compare() -> serde_json::Value {
+    json!({
+        "ExtractRequest": {
+            "type": "object",
+            "required": ["urls"],
+            "properties": {
+                "urls": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "description": "URL http(s) yang diprofilkan; duplikat digabung"
+                },
+                "profile": {
+                    "type": "string",
+                    "enum": ["hackathon", "project", "company", "custom"],
+                    "description": "preset field; wajib, kecuali caller langsung mengirim schema"
+                },
+                "schema": {
+                    "type": "object",
+                    "description": "JSON Schema root type=object (maks 20.000 karakter, maks 40 field). Tidak boleh digabung dengan preset."
+                }
+            }
+        },
+        "ExtractField": {
+            "type": "object",
+            "required": ["name", "value", "empty"],
+            "properties": {
+                "name": { "type": "string", "nullable": true },
+                "value": { "description": "nilai hasil ekstraksi; null saat empty" },
+                "empty": {
+                    "type": "boolean",
+                    "description": "true = provider tidak menemukan field ini; sel tetap ada, bukan dihilangkan"
+                },
+                "evidence_id": {
+                    "type": "string",
+                    "nullable": true,
+                    "description": "referensi evidence capture halaman yang dianalisis untuk nilai ini; saat empty, id ini menunjuk capture tempat extractor bekerja (bukan bukti bahwa field benar-benar tidak ada), dan null bila tidak ada capture tersimpan (misalnya URL gagal diambil atau capture gagal disimpan)"
+                }
+            }
+        },
+        "ExtractProfile": {
+            "type": "object",
+            "required": ["profile_id", "url", "status", "fields"],
+            "properties": {
+                "profile_id": { "type": "string", "description": "prof_..." },
+                "url": { "type": "string" },
+                "status": { "type": "string", "enum": ["ok", "partial", "failed"] },
+                "evidence_id": { "type": "string", "nullable": true, "description": "capture halaman; null saat status=failed" },
+                "error": {
+                    "type": "object",
+                    "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" }
+                    }
+                },
+                "fields": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/ExtractField" }
+                }
+            }
+        },
+        "ExtractResponse": {
+            "type": "object",
+            "required": ["profile", "ok", "failed", "profiles", "request_id"],
+            "properties": {
+                "profile": { "type": "string" },
+                "ok": { "type": "integer" },
+                "failed": { "type": "integer" },
+                "profiles": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/ExtractProfile" }
+                },
+                "request_id": { "type": "string", "format": "uuid" }
+            }
+        },
+        "ProfileColumn": {
+            "type": "object",
+            "properties": {
+                "profile_id": { "type": "string" },
+                "url": { "type": "string" },
+                "profile": { "type": "string" },
+                "status": { "type": "string" },
+                "evidence_id": { "type": "string", "nullable": true }
+            }
+        },
+        "CompareCell": {
+            "type": "object",
+            "required": ["profile_id", "value", "empty"],
+            "properties": {
+                "profile_id": { "type": "string" },
+                "value": { "description": "null saat empty" },
+                "empty": { "type": "boolean" },
+                "evidence_id": { "type": "string", "nullable": true }
+            }
+        },
+        "CompareRow": {
+            "type": "object",
+            "required": ["field", "cells"],
+            "properties": {
+                "field": { "type": "string" },
+                "cells": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/CompareCell" }
+                }
+            }
+        },
+        "ProfilesCompareResponse": {
+            "type": "object",
+            "required": ["profiles", "fields", "rows", "empty_cells", "request_id"],
+            "properties": {
+                "profiles": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/ProfileColumn" }
+                },
+                "fields": { "type": "array", "items": { "type": "string" } },
+                "rows": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/CompareRow" }
+                },
+                "empty_cells": { "type": "integer", "description": "jumlah sel kosong: besar celah yang harus ditutup" },
+                "request_id": { "type": "string", "format": "uuid" }
+            }
+        },
+        "WatchCreateRequest": {
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+                "kind": { "type": "string", "enum": ["page", "topic"] },
+                "url": { "type": "string", "description": "wajib untuk kind=page" },
+                "query": { "type": "string", "maxLength": 400, "description": "wajib untuk kind=topic" },
+                "domains": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": 10,
+                    "description": "batasi hasil topic ke domain ini (domain polos, tanpa skema)"
+                },
+                "watch_for": { "type": "string", "enum": ["content", "links", "text"] },
+                "sensitivity": { "type": "string", "enum": ["meaningful", "any"], "default": "meaningful" },
+                "interval": { "type": "string", "description": "10m..90d; default 6h (page) / 12h (topic)", "example": "6h" },
+                "min_importance": { "type": "integer", "minimum": 1, "maximum": 5, "default": 3 },
+                "name": { "type": "string", "maxLength": 120 }
+            }
+        },
+        "Watch": {
+            "type": "object",
+            "required": ["watch_id", "kind", "target", "interval", "monitor_id", "status", "created_at"],
+            "properties": {
+                "watch_id": { "type": "string", "description": "watch_..." },
+                "kind": { "type": "string" },
+                "target": { "type": "string", "description": "URL (page) atau query (topic)" },
+                "name": { "type": "string", "nullable": true },
+                "interval": { "type": "string" },
+                "monitor_id": { "type": "string", "description": "id monitor di provider" },
+                "status": { "type": "string", "enum": ["active", "paused", "completed", "disabled", "deleting"] },
+                "created_at": { "type": "integer" },
+                "watch_for": { "type": "string" },
+                "sensitivity": { "type": "string" },
+                "min_importance": { "type": "integer" }
+            }
+        },
+        "WatchResponse": {
+            "type": "object",
+            "required": ["watch", "request_id"],
+            "properties": {
+                "watch": { "$ref": "#/components/schemas/Watch" },
+                "request_id": { "type": "string", "format": "uuid" }
+            }
+        },
+        "WatchListResponse": {
+            "type": "object",
+            "required": ["count", "watches", "request_id"],
+            "properties": {
+                "count": { "type": "integer" },
+                "watches": { "type": "array", "items": { "$ref": "#/components/schemas/Watch" } },
+                "request_id": { "type": "string", "format": "uuid" }
+            }
+        },
+        "ChangeItem": {
+            "type": "object",
+            "required": ["item_id", "evidence_id"],
+            "properties": {
+                "item_id": { "type": "string", "description": "id versi (page) atau url|matched_at (topic)" },
+                "evidence_id": { "type": "string", "nullable": true, "description": "evidence capture perubahan ini; null bila capture-nya sudah dipurge retention" },
+                "version": { "type": "integer" },
+                "url": { "type": "string" },
+                "title": { "type": "string" },
+                "summary": { "type": "string" },
+                "items": { "type": "array", "items": { "type": "string" } },
+                "diff": { "description": "diff baris dari provider (page)" },
+                "fetched_at": { "type": "string" },
+                "matched_at": { "type": "string" },
+                "importance": { "type": "integer" },
+                "notified": { "type": "boolean" }
+            }
+        },
+        "WatchChangesResponse": {
+            "type": "object",
+            "required": ["watch_id", "kind", "monitor_id", "status", "has_more", "changes", "request_id"],
+            "properties": {
+                "watch_id": { "type": "string" },
+                "kind": { "type": "string" },
+                "monitor_id": { "type": "string" },
+                "status": { "type": "string" },
+                "has_more": { "type": "boolean" },
+                "next_cursor": { "type": "string", "nullable": true },
+                "changes": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/ChangeItem" }
+                },
+                "request_id": { "type": "string", "format": "uuid" }
+            }
+        },
+        "DeletedWatchResponse": {
+            "type": "object",
+            "required": ["watch_id", "deleted", "request_id"],
+            "properties": {
+                "watch_id": { "type": "string" },
+                "deleted": { "type": "boolean" },
+                "request_id": { "type": "string", "format": "uuid" }
+            }
+        }
+    })
+}
+
 /// components.schemas: the merged request + response + Error schemas.
 /// Split across functions so each json! expansion stays small enough for
 /// the default macro recursion limit.
 fn component_schemas() -> serde_json::Value {
     let mut out = request_schemas();
-    for part in [response_schemas_research(), response_schemas_triage()] {
+    for part in [
+        response_schemas_research(),
+        response_schemas_triage(),
+        response_schemas_compare(),
+    ] {
         if let (serde_json::Value::Object(dst), serde_json::Value::Object(src)) = (&mut out, part) {
             for (k, v) in src {
                 dst.insert(k, v);

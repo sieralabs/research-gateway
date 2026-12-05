@@ -260,6 +260,10 @@ pub struct Monitor {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    // Serializes watch evidence save+link with evidence deletion. SQLite
+    // transactions cannot span the two public calls, so this in-process
+    // mutex closes the overlap that would otherwise resurrect a purged row.
+    watch_evidence: Mutex<()>,
 }
 
 fn now_secs() -> u64 {
@@ -303,12 +307,19 @@ impl ReconcileMember {
 }
 
 impl Store {
+    pub(crate) fn watch_evidence_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.watch_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn open(path: &str) -> Result<Store, String> {
         if let Some(parent) = std::path::Path::new(path).parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create db dir {}: {}", parent.display(), e))?;
         }
-        let conn = Connection::open(path).map_err(|e| format!("cannot open db {}: {}", path, e))?;
+        let mut conn =
+            Connection::open(path).map_err(|e| format!("cannot open db {}: {}", path, e))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 5000;
@@ -517,9 +528,153 @@ impl Store {
                  resolved_note     TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_auth_reviews_ws
-                 ON authorization_reviews(workspace, status);",
+                 ON authorization_reviews(workspace, status);
+             CREATE TABLE IF NOT EXISTS profiles (
+                 id           TEXT PRIMARY KEY,
+                 workspace    TEXT NOT NULL,
+                 url          TEXT NOT NULL,
+                 profile_kind TEXT NOT NULL,
+                 schema_json  TEXT NOT NULL,
+                 fields_json  TEXT NOT NULL,
+                 evidence_id  TEXT,
+                 status       TEXT NOT NULL,
+                 created_at   INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_profiles_ws_created
+                 ON profiles(workspace, created_at);
+             CREATE TABLE IF NOT EXISTS watches (
+                 id             TEXT PRIMARY KEY,
+                 workspace      TEXT NOT NULL,
+                 kind           TEXT NOT NULL,
+                 target         TEXT NOT NULL,
+                 logical_key    TEXT NOT NULL DEFAULT '',
+                 name           TEXT,
+                 watch_for      TEXT,
+                 sensitivity    TEXT,
+                 interval       TEXT NOT NULL,
+                 min_importance INTEGER NOT NULL,
+                 monitor_id     TEXT NOT NULL,
+                 status         TEXT NOT NULL,
+                 created_at     INTEGER NOT NULL
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_watches_monitor
+                 ON watches(monitor_id);
+             CREATE INDEX IF NOT EXISTS idx_watches_ws_created
+                 ON watches(workspace, created_at);
+             CREATE TABLE IF NOT EXISTS watch_items (
+                 watch_id    TEXT NOT NULL,
+                 item_key    TEXT NOT NULL,
+                 evidence_id TEXT,
+                 purged      INTEGER NOT NULL DEFAULT 0,
+                 saved_at    INTEGER NOT NULL,
+                 PRIMARY KEY (watch_id, item_key)
+             );
+             CREATE TABLE IF NOT EXISTS watch_orphans (
+                 monitor_id TEXT PRIMARY KEY,
+                 workspace  TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS watch_pause_pending (
+                 monitor_id TEXT PRIMARY KEY,
+                 workspace  TEXT NOT NULL,
+                 watch_id   TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS watch_pending_creates (
+                 idempotency_key TEXT PRIMARY KEY,
+                 workspace       TEXT NOT NULL,
+                 logical_key     TEXT NOT NULL DEFAULT '',
+                 body_json       TEXT NOT NULL,
+                 spec_json       TEXT NOT NULL,
+                 created_at      INTEGER NOT NULL
+             );",
         )
         .map_err(|e| format!("cannot create schema: {}", e))?;
+        // Logical identity columns are additive: rows written by early
+        // versions simply do not match a duplicate-create shortcut.
+        let _ = conn.execute(
+            "ALTER TABLE watches ADD COLUMN logical_key TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE watch_pending_creates ADD COLUMN logical_key TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_watch_pending_logical ON watch_pending_creates(workspace, logical_key)",
+            [],
+        );
+        // Move duplicate rows created by early versions onto legacy keys.
+        // Keeping them visible preserves each monitor's distinct history;
+        // queued pauses stop duplicate polling without deleting that history.
+        // The scan, rekeying, pause queue, and unique index are one SQLite
+        // transaction: an interrupted startup either migrates completely or
+        // still looks unmigrated on the next open.
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| format!("watch duplicate migration tx failed: {}", e))?;
+            let duplicate_rows: Vec<(String, String, String, String)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, workspace, logical_key, monitor_id FROM watches
+                         WHERE logical_key <> ''
+                         ORDER BY workspace, logical_key, created_at, id",
+                    )
+                    .map_err(|e| format!("watch duplicate scan failed: {}", e))?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })
+                    .map_err(|e| format!("watch duplicate scan failed: {}", e))?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("watch duplicate scan failed: {}", e))?
+            };
+            let mut kept = std::collections::HashMap::new();
+            for (watch_id, workspace, logical_key, monitor_id) in duplicate_rows {
+                if kept
+                    .insert((workspace.clone(), logical_key.clone()), ())
+                    .is_none()
+                {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE watches SET logical_key = ?2 WHERE id = ?1",
+                    params![watch_id, format!("{}-legacy-{}", logical_key, watch_id)],
+                )
+                .map_err(|e| format!("watch duplicate legacy migration failed: {}", e))?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO watch_pause_pending (monitor_id, workspace, watch_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![monitor_id, workspace, watch_id, now_secs() as i64],
+                )
+                .map_err(|e| format!("watch duplicate pause migration failed: {}", e))?;
+            }
+            // Recover databases left behind by the non-transactional migration:
+            // a rekeyed legacy row without its pause job is still duplicate
+            // polling. Original logical keys are hexadecimal, so `-legacy-`
+            // can only come from this migration. Paused/disabled rows do not
+            // need another provider call.
+            tx.execute(
+                "INSERT OR IGNORE INTO watch_pause_pending (monitor_id, workspace, watch_id, created_at)
+                 SELECT monitor_id, workspace, id, ?1 FROM watches
+                 WHERE instr(logical_key, '-legacy-') > 0
+                   AND status NOT IN ('paused', 'disabled')",
+                params![now_secs() as i64],
+            )
+            .map_err(|e| format!("watch legacy pause recovery failed: {}", e))?;
+            tx.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_watches_logical ON watches(workspace, logical_key) WHERE logical_key <> ''",
+                [],
+            )
+            .map_err(|e| format!("watch logical unique index failed: {}", e))?;
+            tx.commit()
+                .map_err(|e| format!("watch duplicate migration commit failed: {}", e))?;
+        }
         // Migration for DBs created before the advisories.aliases column
         // (Fable QA bug 3): add it idempotently — a duplicate-column
         // error just means it already exists. Existing rows are kept
@@ -586,8 +741,16 @@ impl Store {
              )",
             [],
         );
+        // watch_items.purged: 1 marks a change whose capture retention
+        // removed, so a later /changes poll reports it without a citation
+        // instead of recreating the evidence as an untagged row.
+        let _ = conn.execute(
+            "ALTER TABLE watch_items ADD COLUMN purged INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         let store = Store {
             conn: Mutex::new(conn),
+            watch_evidence: Mutex::new(()),
         };
         // P1 dedup: one startup pass merging LEGACY duplicate findings
         // (rows created before the canonical-id grouping — one per raw
@@ -989,7 +1152,9 @@ impl Store {
             None,
             None,
             None,
+            None,
         )
+        .map(|id| id.expect("non-watch evidence writes always produce an id"))
     }
 
     /// Manual-save variant: the requested share level and entity commit in
@@ -1030,7 +1195,9 @@ impl Store {
             None,
             visibility,
             entity,
+            None,
         )
+        .map(|id| id.expect("non-watch evidence writes always produce an id"))
     }
 
     /// Cache-hit variant (P1 cache fetched_at fix): the content came
@@ -1072,7 +1239,9 @@ impl Store {
             Some(origin_fetched_at),
             None,
             None,
+            None,
         )
+        .map(|id| id.expect("non-watch evidence writes always produce an id"))
     }
 
     /// Shared body of evidence_put / evidence_put_preserving_fetch_time.
@@ -1097,7 +1266,8 @@ impl Store {
         origin_fetched_at: Option<i64>,
         visibility: Option<&str>,
         entity: Option<&str>,
-    ) -> Result<String, String> {
+        watch_link: Option<(&str, &str)>,
+    ) -> Result<Option<String>, String> {
         let content_hash = Self::sha256_hex(hashed_content.as_bytes());
         let id = Self::evidence_id(workspace, &content_hash);
         let mut conn = self
@@ -1107,6 +1277,40 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("cannot begin tx: {}", e))?;
+
+        if let Some((watch_id, item_key)) = watch_link {
+            let state: Option<(Option<String>, Option<i64>, i64)> = tx
+                .query_row(
+                    "SELECT wi.evidence_id, wi.purged, wi.watch_id IS NOT NULL
+                     FROM watches w
+                     LEFT JOIN watch_items wi
+                       ON wi.watch_id = w.id AND wi.item_key = ?2
+                     WHERE w.id = ?1 AND w.workspace = ?3",
+                    params![watch_id, item_key, workspace],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| format!("watch item transaction check failed: {}", e))?;
+            let Some((citation, purged, item_present)) = state else {
+                return Ok(None);
+            };
+            if item_present != 0 {
+                if purged.unwrap_or(0) != 0 {
+                    return Ok(None);
+                }
+                let Some(citation) = citation else {
+                    return Ok(None);
+                };
+                let evidence_exists: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM evidence WHERE id = ?1 AND workspace = ?2",
+                        params![citation, workspace],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| format!("watch item evidence check failed: {}", e))?;
+                return Ok((evidence_exists > 0).then_some(citation));
+            }
+        }
 
         // Alias resolution happens inside this IMMEDIATE transaction, so a
         // concurrent entity_merge cannot commit between "resolve the name"
@@ -1169,9 +1373,17 @@ impl Store {
                     ],
                 )
                 .map_err(|e| format!("evidence update failed: {}", e))?;
+                if let Some((watch_id, item_key)) = watch_link {
+                    tx.execute(
+                        "INSERT INTO watch_items (watch_id, item_key, evidence_id, purged, saved_at)
+                         VALUES (?1, ?2, ?3, 0, ?4)",
+                        params![watch_id, item_key, existing_id, now],
+                    )
+                    .map_err(|e| format!("watch item link failed: {}", e))?;
+                }
                 tx.commit()
                     .map_err(|e| format!("evidence commit failed: {}", e))?;
-                Ok(existing_id)
+                Ok(Some(existing_id))
             }
             None => {
                 tx.execute(
@@ -1200,11 +1412,54 @@ impl Store {
                     ],
                 )
                 .map_err(|e| format!("evidence insert failed: {}", e))?;
+                if let Some((watch_id, item_key)) = watch_link {
+                    tx.execute(
+                        "INSERT INTO watch_items (watch_id, item_key, evidence_id, purged, saved_at)
+                         VALUES (?1, ?2, ?3, 0, ?4)",
+                        params![watch_id, item_key, id, now],
+                    )
+                    .map_err(|e| format!("watch item link failed: {}", e))?;
+                }
                 tx.commit()
                     .map_err(|e| format!("evidence commit failed: {}", e))?;
-                Ok(id)
+                Ok(Some(id))
             }
         }
+    }
+
+    /// Save a watch capture and its saved-item citation in one transaction.
+    /// The transaction rechecks that the watch still exists and that the item
+    /// has neither a live citation nor a purge marker; `None` means no row
+    /// was written because the change is already represented or the watch is gone.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evidence_put_watch_item(
+        &self,
+        workspace: &str,
+        hashed_content: &str,
+        url: &str,
+        title: Option<&str>,
+        snippet: Option<&str>,
+        source: &str,
+        markdown: &str,
+        watch_id: &str,
+        item_key: &str,
+    ) -> Result<Option<String>, String> {
+        self.evidence_put_inner(
+            workspace,
+            hashed_content,
+            url,
+            None,
+            title,
+            snippet,
+            None,
+            source,
+            markdown,
+            None,
+            None,
+            None,
+            None,
+            Some((watch_id, item_key)),
+        )
     }
 
     /// Full evidence record by id (markdown included), or None.
@@ -1425,13 +1680,17 @@ impl Store {
     /// the SAME workspace still cites it via its evidence_ids JSON
     /// array. The reference check and the delete run in ONE transaction
     /// so they cannot race; the evidence_ad trigger removes the FTS
-    /// row. Monitors and program scopes do not store evidence ids
-    /// (only URLs), so only findings are checked.
+    /// row. Findings and watch changes both cite captures: findings
+    /// through their JSON array (a cite blocks the delete) and
+    /// watch_items through the evidence_id column (dropped in the same
+    /// transaction, so no change keeps pointing at a deleted capture).
+    /// Monitors and program scopes store only URLs.
     pub fn evidence_delete(
         &self,
         workspace: &str,
         id: &str,
     ) -> Result<EvidenceDeleteOutcome, String> {
+        let _watch_evidence = self.watch_evidence_lock();
         let mut conn = self
             .conn
             .lock()
@@ -1474,6 +1733,20 @@ impl Store {
         if refs > 0 {
             return Ok(EvidenceDeleteOutcome::ReferencedByFindings(refs));
         }
+        // Profiles cite the capture they were built from. Blocking the
+        // delete would leave a remedy the API cannot carry out, so the
+        // citations are cleared in the same transaction instead; a column
+        // without a capture is already a documented state.
+        clear_evidence_citation_in_tx(&tx, workspace, id, "profile citation update")?;
+        tx.execute(
+            // Purge marker, not a delete: a later /changes poll must report
+            // the change with no citation rather than recreate the capture.
+            "UPDATE watch_items
+                SET evidence_id = NULL, purged = 1
+              WHERE evidence_id = ?1",
+            params![id],
+        )
+        .map_err(|e| format!("watch item purge marker failed: {}", e))?;
         tx.execute(
             "DELETE FROM evidence WHERE id = ?1 AND workspace = ?2",
             params![id, workspace],
@@ -1818,6 +2091,7 @@ impl Store {
         workspace: &str,
         agent: &str,
     ) -> Result<Vec<RetentionPurge>, String> {
+        let _watch_evidence = self.watch_evidence_lock();
         let mut conn = self
             .conn
             .lock()
@@ -1898,6 +2172,22 @@ impl Store {
                     params![ev_id, workspace],
                 )
                 .map_err(|e| format!("retention evidence delete failed: {}", e))?;
+                // Watch changes and stored profiles cite the capture too:
+                // drop the change links and null the profile citations in
+                // the same transaction, so nothing points at a purged row.
+                tx.execute(
+                    "UPDATE watch_items
+                        SET evidence_id = NULL, purged = 1
+                      WHERE evidence_id = ?1",
+                    params![ev_id],
+                )
+                .map_err(|e| format!("retention watch item purge marker failed: {}", e))?;
+                clear_evidence_citation_in_tx(
+                    &tx,
+                    workspace,
+                    ev_id,
+                    "retention profile citation update",
+                )?;
                 // Derivative in the cache layer: the same URL's cached
                 // fetch is a copy of the purged evidence content.
                 let deleted = tx
@@ -4945,6 +5235,902 @@ impl Store {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Competitor profiles + rival watches (compare/track lane)
+// ---------------------------------------------------------------------------
+
+/// Per-agent cap on watches. Matches the provider's per-organization
+/// monitor room while leaving headroom for the other lanes.
+pub const WATCH_CAP_PER_WORKSPACE: usize = 100;
+
+/// One stored competitor profile: the extracted fields of one URL, all
+/// citing the evidence capture of that URL.
+#[derive(Debug, Clone)]
+pub struct ProfileRow {
+    pub id: String,
+    pub url: String,
+    pub profile_kind: String,
+    pub fields_json: String,
+    pub evidence_id: Option<String>,
+    pub status: String,
+}
+
+/// One local watch, mapped 1:1 to a provider monitor id.
+#[derive(Debug, Clone)]
+pub struct WatchRow {
+    pub id: String,
+    pub kind: String,
+    pub target: String,
+    pub logical_key: String,
+    pub name: Option<String>,
+    pub watch_for: Option<String>,
+    pub sensitivity: Option<String>,
+    pub interval: String,
+    pub min_importance: i64,
+    pub monitor_id: String,
+    pub status: String,
+    pub created_at: i64,
+}
+
+/// A provider monitor create whose outcome is not known to be final.
+/// The row is written before the provider call so a timeout or crash can
+/// be reconciled instead of retried blindly.
+pub enum WatchCreateReservation {
+    ExistingWatch(WatchRow),
+    DeletingWatch,
+    Pending(WatchPendingCreate, bool),
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchPausePending {
+    pub monitor_id: String,
+    pub workspace: String,
+    pub watch_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchPendingCreate {
+    pub idempotency_key: String,
+    pub logical_key: String,
+    pub body_json: String,
+    pub spec_json: String,
+}
+
+fn watch_pending_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchPendingCreate> {
+    Ok(WatchPendingCreate {
+        idempotency_key: row.get("idempotency_key")?,
+        logical_key: row.get("logical_key")?,
+        body_json: row.get("body_json")?,
+        spec_json: row.get("spec_json")?,
+    })
+}
+
+fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProfileRow> {
+    Ok(ProfileRow {
+        id: row.get("id")?,
+        url: row.get("url")?,
+        profile_kind: row.get("profile_kind")?,
+        fields_json: row.get("fields_json")?,
+        evidence_id: row.get("evidence_id")?,
+        status: row.get("status")?,
+    })
+}
+
+fn watch_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchRow> {
+    Ok(WatchRow {
+        id: row.get("id")?,
+        kind: row.get("kind")?,
+        target: row.get("target")?,
+        logical_key: row.get("logical_key")?,
+        name: row.get("name")?,
+        watch_for: row.get("watch_for")?,
+        sensitivity: row.get("sensitivity")?,
+        interval: row.get("interval")?,
+        min_importance: row.get("min_importance")?,
+        monitor_id: row.get("monitor_id")?,
+        status: row.get("status")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+/// Clear every per-field evidence citation in a serialized profile, for
+/// the case where the capture behind it no longer exists.
+fn clear_evidence_citation_in_tx(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    evidence_id: &str,
+    error_label: &str,
+) -> Result<(), String> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, fields_json FROM profiles WHERE workspace = ?1 AND evidence_id = ?2",
+            )
+            .map_err(|e| format!("{} prepare failed: {}", error_label, e))?;
+        let rows = stmt
+            .query_map(params![workspace, evidence_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("{} query failed: {}", error_label, e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{} row failed: {}", error_label, e))?
+    };
+    for (profile_id, fields_json) in rows {
+        let mut value = serde_json::from_str::<serde_json::Value>(&fields_json)
+            .unwrap_or_else(|_| serde_json::json!([]));
+        if let Some(fields) = value.as_array_mut() {
+            for field in fields.iter_mut() {
+                if let Some(obj) = field.as_object_mut() {
+                    if obj.get("evidence_id").and_then(|v| v.as_str()) == Some(evidence_id) {
+                        obj.insert("evidence_id".to_string(), serde_json::Value::Null);
+                    }
+                }
+            }
+        }
+        tx.execute(
+            "UPDATE profiles SET evidence_id = NULL, fields_json = ?2 WHERE id = ?1",
+            params![profile_id, value.to_string()],
+        )
+        .map_err(|e| format!("{} update failed: {}", error_label, e))?;
+    }
+    Ok(())
+}
+
+fn strip_evidence_ids(fields_json: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(fields_json) else {
+        return fields_json.to_string();
+    };
+    if let Some(list) = value.as_array_mut() {
+        for field in list.iter_mut() {
+            if let Some(obj) = field.as_object_mut() {
+                obj.insert("evidence_id".to_string(), serde_json::Value::Null);
+            }
+        }
+    }
+    value.to_string()
+}
+
+fn new_row_id(prefix: &str, workspace: &str, seed: &str) -> String {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}_{}",
+        prefix,
+        &Store::sha256_hex(format!("{}|{}|{}", workspace, seed, nonce).as_bytes())[..12]
+    )
+}
+
+impl Store {
+    /// Store one extracted competitor profile. Returns the stored row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn profile_put(
+        &self,
+        workspace: &str,
+        url: &str,
+        profile_kind: &str,
+        schema_json: &str,
+        fields_json: &str,
+        evidence_id: Option<&str>,
+        status: &str,
+    ) -> Result<ProfileRow, String> {
+        let id = new_row_id("prof", workspace, url);
+        let created_at = now_secs() as i64;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // The capture can be purged between saving it and storing the row;
+        // a citation to a row that no longer exists is worse than none, so
+        // the check and the insert share one transaction.
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("profile tx failed: {}", e))?;
+        let mut effective_status = status.to_string();
+        let evidence_id = match evidence_id {
+            Some(ev) => {
+                let exists: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM evidence WHERE id = ?1 AND workspace = ?2",
+                        params![ev, workspace],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| format!("profile evidence check failed: {}", e))?;
+                if exists > 0 {
+                    Some(ev.to_string())
+                } else {
+                    // The capture the status was decided from is gone, so an
+                    // `ok` row would be uncited: store and report it failed
+                    // instead, with a retryable error the caller can surface.
+                    effective_status = "failed".to_string();
+                    None
+                }
+            }
+            None => None,
+        };
+        let fields_json = match evidence_id.as_deref() {
+            Some(_) => fields_json.to_string(),
+            // No stored capture: the field citations in fields_json would
+            // dangle too, so they are cleared with the column.
+            None => strip_evidence_ids(fields_json),
+        };
+        tx.execute(
+            "INSERT INTO profiles
+                 (id, workspace, url, profile_kind, schema_json, fields_json,
+                  evidence_id, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                workspace,
+                url,
+                profile_kind,
+                schema_json,
+                fields_json,
+                evidence_id,
+                effective_status,
+                created_at
+            ],
+        )
+        .map_err(|e| format!("profile insert failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("profile commit failed: {}", e))?;
+        Ok(ProfileRow {
+            id,
+            url: url.to_string(),
+            profile_kind: profile_kind.to_string(),
+            fields_json,
+            evidence_id,
+            status: effective_status,
+        })
+    }
+
+    /// One profile, scoped to its workspace (another agent's profile is
+    /// indistinguishable from a missing one).
+    #[cfg(test)]
+    pub fn profile_get(&self, workspace: &str, id: &str) -> Option<ProfileRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT * FROM profiles WHERE id = ?1 AND workspace = ?2",
+            params![id, workspace],
+            profile_from_row,
+        )
+        .ok()
+    }
+
+    /// Register a watch. Fails when the per-workspace cap is reached.
+    /// Production creates use `watch_put_if_pending` so a stale provider
+    /// result cannot be written after its delete completed.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn watch_put(
+        &self,
+        workspace: &str,
+        kind: &str,
+        target: &str,
+        logical_key: &str,
+        name: Option<&str>,
+        watch_for: Option<&str>,
+        sensitivity: Option<&str>,
+        interval: &str,
+        min_importance: i64,
+        monitor_id: &str,
+        status: &str,
+    ) -> Result<WatchRow, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM watches WHERE workspace = ?1",
+                params![workspace],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("watch count failed: {}", e))?;
+        if count as usize >= WATCH_CAP_PER_WORKSPACE {
+            return Err(format!(
+                "watch cap reached (max {} per workspace)",
+                WATCH_CAP_PER_WORKSPACE
+            ));
+        }
+        let id = new_row_id("watch", workspace, target);
+        let created_at = now_secs() as i64;
+        conn.execute(
+            "INSERT INTO watches
+                 (id, workspace, kind, target, logical_key, name, watch_for, sensitivity,
+                  interval, min_importance, monitor_id, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                id,
+                workspace,
+                kind,
+                target,
+                logical_key,
+                name,
+                watch_for,
+                sensitivity,
+                interval,
+                min_importance,
+                monitor_id,
+                status,
+                created_at
+            ],
+        )
+        .map_err(|e| format!("watch insert failed: {}", e))?;
+        Ok(WatchRow {
+            id,
+            kind: kind.to_string(),
+            target: target.to_string(),
+            logical_key: logical_key.to_string(),
+            name: name.map(|s| s.to_string()),
+            watch_for: watch_for.map(|s| s.to_string()),
+            sensitivity: sensitivity.map(|s| s.to_string()),
+            interval: interval.to_string(),
+            min_importance,
+            monitor_id: monitor_id.to_string(),
+            status: status.to_string(),
+            created_at,
+        })
+    }
+
+    /// Register a watch only while its create operation is still pending,
+    /// and clear that operation in the same transaction. This closes the
+    /// race where a delete finishes while a retry is paused upstream and the
+    /// retry later writes a row for the monitor that was just deleted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn watch_put_if_pending(
+        &self,
+        workspace: &str,
+        kind: &str,
+        target: &str,
+        logical_key: &str,
+        name: Option<&str>,
+        watch_for: Option<&str>,
+        sensitivity: Option<&str>,
+        interval: &str,
+        min_importance: i64,
+        monitor_id: &str,
+        status: &str,
+        idempotency_key: &str,
+    ) -> Result<WatchRow, String> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("watch pending write tx failed: {}", e))?;
+        let pending_exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM watch_pending_creates WHERE workspace = ?1 AND logical_key = ?2 AND idempotency_key = ?3)",
+                params![workspace, logical_key, idempotency_key],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| format!("watch pending write lookup failed: {}", e))?
+            != 0;
+        if !pending_exists {
+            return Err("watch create operation is no longer pending".to_string());
+        }
+        let count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM watches WHERE workspace = ?1",
+                params![workspace],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("watch count failed: {}", e))?;
+        if count as usize >= WATCH_CAP_PER_WORKSPACE {
+            return Err(format!(
+                "watch cap reached (max {} per workspace)",
+                WATCH_CAP_PER_WORKSPACE
+            ));
+        }
+        let id = new_row_id("watch", workspace, target);
+        let created_at = now_secs() as i64;
+        tx.execute(
+            "INSERT INTO watches
+                 (id, workspace, kind, target, logical_key, name, watch_for, sensitivity,
+                  interval, min_importance, monitor_id, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                id,
+                workspace,
+                kind,
+                target,
+                logical_key,
+                name,
+                watch_for,
+                sensitivity,
+                interval,
+                min_importance,
+                monitor_id,
+                status,
+                created_at
+            ],
+        )
+        .map_err(|e| format!("watch insert failed: {}", e))?;
+        tx.execute(
+            "DELETE FROM watch_pending_creates WHERE workspace = ?1 AND logical_key = ?2 AND idempotency_key = ?3",
+            params![workspace, logical_key, idempotency_key],
+        )
+        .map_err(|e| format!("watch pending write cleanup failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("watch pending write commit failed: {}", e))?;
+        Ok(WatchRow {
+            id,
+            kind: kind.to_string(),
+            target: target.to_string(),
+            logical_key: logical_key.to_string(),
+            name: name.map(|s| s.to_string()),
+            watch_for: watch_for.map(|s| s.to_string()),
+            sensitivity: sensitivity.map(|s| s.to_string()),
+            interval: interval.to_string(),
+            min_importance,
+            monitor_id: monitor_id.to_string(),
+            status: status.to_string(),
+            created_at,
+        })
+    }
+
+    /// Mark a migration-paused watch unless a delete owns its transition.
+    /// Keeping the pause job queued for a deleting row lets a failed delete
+    /// be followed by the pause instead of restoring a stale active state.
+    pub fn watch_pause_mark_active(&self, workspace: &str, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn
+            .execute(
+                "UPDATE watches SET status = 'paused' WHERE workspace = ?1 AND id = ?2 AND status <> 'deleting'",
+                params![workspace, id],
+            )
+            .map_err(|e| format!("watch pause status failed: {}", e))?;
+        Ok(changed > 0)
+    }
+
+    /// Newest watches of one workspace.
+    pub fn watch_list(&self, workspace: &str) -> Vec<WatchRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = match conn.prepare(
+            "SELECT * FROM watches WHERE workspace = ?1
+             ORDER BY created_at DESC, id DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows: Vec<WatchRow> = match stmt.query_map(params![workspace], watch_from_row) {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        };
+        rows
+    }
+
+    pub fn watch_get(&self, workspace: &str, id: &str) -> Option<WatchRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT * FROM watches WHERE id = ?1 AND workspace = ?2",
+            params![id, workspace],
+            watch_from_row,
+        )
+        .ok()
+    }
+
+    /// Load requested profiles in one read transaction, preserving request
+    /// order. This keeps every compared column on one database snapshot even
+    /// when two extractions cite the same capture.
+    pub fn profiles_get_many(&self, workspace: &str, ids: &[String]) -> Vec<Option<ProfileRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(tx) = conn.unchecked_transaction() else {
+            return ids.iter().map(|_| None).collect();
+        };
+        ids.iter()
+            .map(|id| {
+                tx.query_row(
+                    "SELECT * FROM profiles WHERE id = ?1 AND workspace = ?2",
+                    params![id, workspace],
+                    profile_from_row,
+                )
+                .optional()
+                .ok()
+                .flatten()
+            })
+            .collect()
+    }
+
+    /// Convert a failed pending create into an orphan-cleanup job atomically.
+    /// Retries can no longer adopt the monitor while its provider delete is
+    /// still in flight.
+    pub fn watch_pending_orphan(
+        &self,
+        workspace: &str,
+        idempotency_key: &str,
+        monitor_id: &str,
+    ) -> Result<bool, String> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("watch pending orphan tx failed: {}", e))?;
+        let owned: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM watches WHERE workspace = ?1 AND monitor_id = ?2",
+                params![workspace, monitor_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("watch orphan owner lookup failed: {}", e))?;
+        let _pending_removed = tx
+            .execute(
+                "DELETE FROM watch_pending_creates WHERE workspace = ?1 AND idempotency_key = ?2",
+                params![workspace, idempotency_key],
+            )
+            .map_err(|e| format!("watch pending orphan cleanup failed: {}", e))?;
+        let claimed = owned == 0;
+        if claimed {
+            tx.execute(
+                "INSERT OR REPLACE INTO watch_orphans (monitor_id, workspace, created_at) VALUES (?1, ?2, ?3)",
+                params![monitor_id, workspace, now_secs() as i64],
+            )
+            .map_err(|e| format!("watch pending orphan insert failed: {}", e))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("watch pending orphan commit failed: {}", e))?;
+        Ok(claimed)
+    }
+
+    /// Write the provider-reported status back to a watch row, so the
+    /// stored row and the create response agree.
+    pub fn watch_status_set(&self, workspace: &str, id: &str, status: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE watches SET status = ?1 WHERE id = ?2 AND workspace = ?3",
+            params![status, id, workspace],
+        )
+        .map_err(|e| format!("watch status update failed: {}", e))?;
+        Ok(())
+    }
+
+    /// Atomically claim a watch for deletion and return the status it had
+    /// inside the same write transaction. This prevents a concurrent pause
+    /// completion from being captured as the pre-delete state after it
+    /// actually finished before the delete claim.
+    pub fn watch_mark_deleting(&self, workspace: &str, id: &str) -> Result<Option<String>, String> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("watch delete claim tx failed: {}", e))?;
+        let prior: Option<String> = tx
+            .query_row(
+                "SELECT status FROM watches WHERE workspace = ?1 AND id = ?2",
+                params![workspace, id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("watch delete claim lookup failed: {}", e))?;
+        if let Some(status) = prior.clone() {
+            tx.execute(
+                "UPDATE watches SET status = 'deleting' WHERE workspace = ?1 AND id = ?2",
+                params![workspace, id],
+            )
+            .map_err(|e| format!("watch delete claim failed: {}", e))?;
+            tx.commit()
+                .map_err(|e| format!("watch delete claim commit failed: {}", e))?;
+            Ok(Some(status))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Mark a missing legacy monitor disabled unless a delete owns the row.
+    pub fn watch_pause_mark_disabled(&self, workspace: &str, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn
+            .execute(
+                "UPDATE watches SET status = 'disabled' WHERE workspace = ?1 AND id = ?2 AND status <> 'deleting'",
+                params![workspace, id],
+            )
+            .map_err(|e| format!("watch pause disabled status failed: {}", e))?;
+        Ok(changed > 0)
+    }
+
+    /// Queue a provider monitor whose delete failed, so the next create
+    /// retries it instead of leaving an orphan nobody can list.
+    pub fn watch_orphan_put(&self, workspace: &str, monitor_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT OR REPLACE INTO watch_orphans (monitor_id, workspace, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![monitor_id, workspace, now_secs() as i64],
+        )
+        .map_err(|e| format!("watch orphan insert failed: {}", e))?;
+        Ok(())
+    }
+
+    /// Forget a monitor id once its provider delete succeeded.
+    pub fn watch_orphan_drop(&self, monitor_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM watch_orphans WHERE monitor_id = ?1",
+            params![monitor_id],
+        )
+        .map_err(|e| format!("watch orphan delete failed: {}", e))?;
+        Ok(())
+    }
+
+    pub fn watch_pause_pending_list(&self) -> Vec<WatchPausePending> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT monitor_id, workspace, watch_id FROM watch_pause_pending ORDER BY created_at",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(WatchPausePending {
+                monitor_id: r.get(0)?,
+                workspace: r.get(1)?,
+                watch_id: r.get(2)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    #[cfg(test)]
+    pub fn watch_pause_pending_put(
+        &self,
+        workspace: &str,
+        watch_id: &str,
+        monitor_id: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT OR REPLACE INTO watch_pause_pending (monitor_id, workspace, watch_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![monitor_id, workspace, watch_id, now_secs() as i64],
+        )
+        .map_err(|e| format!("watch pause pending insert failed: {}", e))?;
+        Ok(())
+    }
+
+    pub fn watch_pause_pending_drop(&self, monitor_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM watch_pause_pending WHERE monitor_id = ?1",
+            params![monitor_id],
+        )
+        .map_err(|e| format!("watch pause pending delete failed: {}", e))?;
+        Ok(())
+    }
+
+    /// Monitor ids still waiting for a provider delete.
+    pub fn watch_orphan_list(&self, workspace: &str) -> Vec<String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT monitor_id FROM watch_orphans WHERE workspace = ?1 ORDER BY created_at",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![workspace], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    /// Record a monitor create before it is sent upstream, return the
+    /// pending row already reserved for the same logical watch, or return
+    /// the completed watch. The database transaction spans the completed-row
+    /// check and reservation insert, so a retry that was paused while another
+    /// create finished cannot allocate a second provider operation key.
+    pub fn watch_pending_get_or_put(
+        &self,
+        workspace: &str,
+        logical_key: &str,
+        idempotency_key: &str,
+        body_json: &str,
+        spec_json: &str,
+    ) -> Result<WatchCreateReservation, String> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("watch pending tx failed: {}", e))?;
+        if let Some(existing_watch) = tx
+            .query_row(
+                "SELECT * FROM watches WHERE workspace = ?1 AND logical_key = ?2 LIMIT 1",
+                params![workspace, logical_key],
+                watch_from_row,
+            )
+            .optional()
+            .map_err(|e| format!("watch logical lookup failed: {}", e))?
+        {
+            tx.commit()
+                .map_err(|e| format!("watch pending commit failed: {}", e))?;
+            if existing_watch.status == "deleting" {
+                return Ok(WatchCreateReservation::DeletingWatch);
+            }
+            return Ok(WatchCreateReservation::ExistingWatch(existing_watch));
+        }
+        if let Some(existing) = tx
+            .query_row(
+                "SELECT * FROM watch_pending_creates WHERE workspace = ?1 AND logical_key = ?2",
+                params![workspace, logical_key],
+                watch_pending_from_row,
+            )
+            .optional()
+            .map_err(|e| format!("watch pending lookup failed: {}", e))?
+        {
+            tx.commit()
+                .map_err(|e| format!("watch pending commit failed: {}", e))?;
+            return Ok(WatchCreateReservation::Pending(existing, false));
+        }
+        tx.execute(
+            "INSERT INTO watch_pending_creates
+                 (idempotency_key, workspace, logical_key, body_json, spec_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                idempotency_key,
+                workspace,
+                logical_key,
+                body_json,
+                spec_json,
+                now_secs() as i64
+            ],
+        )
+        .map_err(|e| format!("watch pending insert failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("watch pending commit failed: {}", e))?;
+        Ok(WatchCreateReservation::Pending(
+            WatchPendingCreate {
+                idempotency_key: idempotency_key.to_string(),
+                logical_key: logical_key.to_string(),
+                body_json: body_json.to_string(),
+                spec_json: spec_json.to_string(),
+            },
+            true,
+        ))
+    }
+
+    pub fn watch_pending_list(&self, workspace: &str) -> Vec<WatchPendingCreate> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT * FROM watch_pending_creates WHERE workspace = ?1 ORDER BY created_at",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![workspace], watch_pending_from_row) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn watch_pending_drop_logical(
+        &self,
+        workspace: &str,
+        logical_key: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM watch_pending_creates WHERE workspace = ?1 AND logical_key = ?2",
+            params![workspace, logical_key],
+        )
+        .map_err(|e| format!("watch pending logical delete failed: {}", e))?;
+        Ok(())
+    }
+
+    pub fn watch_pending_drop(&self, key: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM watch_pending_creates WHERE idempotency_key = ?1",
+            params![key],
+        )
+        .map_err(|e| format!("watch pending delete failed: {}", e))?;
+        Ok(())
+    }
+
+    /// The local watch using one provider monitor id, scoped to a workspace.
+    pub fn watch_by_monitor(&self, workspace: &str, monitor_id: &str) -> Option<WatchRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT * FROM watches WHERE monitor_id = ?1 AND workspace = ?2",
+            params![monitor_id, workspace],
+            watch_from_row,
+        )
+        .ok()
+    }
+
+    pub fn watch_by_logical(&self, workspace: &str, logical_key: &str) -> Option<WatchRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT * FROM watches WHERE workspace = ?1 AND logical_key = ?2 LIMIT 1",
+            params![workspace, logical_key],
+            watch_from_row,
+        )
+        .ok()
+    }
+
+    /// Delete one watch and its saved-item index. Returns false when the
+    /// row did not exist in this workspace.
+    pub fn watch_delete(&self, workspace: &str, id: &str) -> Result<bool, String> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("watch delete transaction failed: {}", e))?;
+        let removed = tx
+            .execute(
+                "DELETE FROM watches WHERE id = ?1 AND workspace = ?2",
+                params![id, workspace],
+            )
+            .map_err(|e| format!("watch delete failed: {}", e))?;
+        if removed > 0 {
+            tx.execute("DELETE FROM watch_items WHERE watch_id = ?1", params![id])
+                .map_err(|e| format!("watch items delete failed: {}", e))?;
+            tx.execute(
+                "DELETE FROM watch_pause_pending WHERE watch_id = ?1",
+                params![id],
+            )
+            .map_err(|e| format!("watch pause pending delete failed: {}", e))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("watch delete commit failed: {}", e))?;
+        Ok(removed > 0)
+    }
+
+    /// Save state for one provider change: `Some(id)` = cited capture,
+    /// `Some(None)` = the capture was purged (report, never recreate),
+    /// `None` = this change was never saved.
+    pub fn watch_item_get(&self, watch_id: &str, item_key: &str) -> Option<Option<String>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT evidence_id FROM watch_items WHERE watch_id = ?1 AND item_key = ?2",
+            params![watch_id, item_key],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+    }
+
+    /// Link one change to its capture and return the citation that really
+    /// exists afterwards: `Some(id)` when linked, `None` when the watch or
+    /// the capture disappeared while the poll was running.
+    #[cfg(test)]
+    pub fn watch_item_put(
+        &self,
+        workspace: &str,
+        watch_id: &str,
+        item_key: &str,
+        evidence_id: &str,
+    ) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("watch item tx failed: {}", e))?;
+        // The watch and the capture can both go away between the provider
+        // call and this write, so both are checked in the same
+        // transaction: no row is stored for a deleted watch, and a change
+        // is stored with no citation rather than one to a gone row.
+        let watch_exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM watches WHERE id = ?1 AND workspace = ?2",
+                params![watch_id, workspace],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("watch item watch check failed: {}", e))?;
+        if watch_exists == 0 {
+            return Ok(None);
+        }
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM evidence WHERE id = ?1 AND workspace = ?2",
+                params![evidence_id, workspace],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("watch item evidence check failed: {}", e))?;
+        let citation = if exists > 0 {
+            Some(evidence_id.to_string())
+        } else {
+            None
+        };
+        tx.execute(
+            "INSERT INTO watch_items (watch_id, item_key, evidence_id, purged, saved_at)
+             VALUES (?1, ?2, ?3, 0, ?4)
+             ON CONFLICT(watch_id, item_key) DO UPDATE SET
+                 evidence_id = excluded.evidence_id,
+                 purged = 0,
+                 saved_at = excluded.saved_at",
+            params![watch_id, item_key, citation, now_secs() as i64],
+        )
+        .map_err(|e| format!("watch item insert failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("watch item commit failed: {}", e))?;
+        Ok(citation)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5756,6 +6942,632 @@ mod tests {
             store.evidence_get_scoped("tester", &ev).is_none(),
             "purged on the retry"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Round 6: a profile whose capture was purged between extraction and
+    /// insert must be stored as `failed` with no citation (and no dangling
+    /// field citations), not as an `ok` row pointing at a missing row.
+    #[test]
+    fn profile_put_downgrades_a_purged_capture() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-profile-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        let ev = store
+            .evidence_put(
+                "tester",
+                "profile body",
+                "https://rival.example/p",
+                None,
+                Some("rival"),
+                None,
+                None,
+                "extract",
+                "profile body",
+                Some(false),
+            )
+            .unwrap();
+        let fields = serde_json::json!([{ "key": "pricing", "value": "free", "evidence_id": ev }])
+            .to_string();
+
+        // The live capture is kept as the citation.
+        let kept = store
+            .profile_put(
+                "tester",
+                "https://rival.example/p",
+                "company",
+                "{}",
+                &fields,
+                Some(&ev),
+                "ok",
+            )
+            .unwrap();
+        assert_eq!(kept.status, "ok");
+        assert_eq!(kept.evidence_id.as_deref(), Some(ev.as_str()));
+
+        store.evidence_delete("tester", &ev).unwrap();
+
+        let gone = store
+            .profile_put(
+                "tester",
+                "https://rival.example/q",
+                "company",
+                "{}",
+                &fields,
+                Some(&ev),
+                "ok",
+            )
+            .unwrap();
+        assert_eq!(gone.status, "failed", "a purged capture cannot be cited");
+        assert!(gone.evidence_id.is_none());
+        assert!(
+            !gone.fields_json.contains(&ev),
+            "field citations are cleared with the column: {}",
+            gone.fields_json
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Upgrading a database that already has duplicate logical watches keeps
+    /// every row visible, queues the losing monitors for pausing, and leaves
+    /// the unique index enforceable. Deleting the original does not promote a
+    /// paused history row, so an identical create can start a fresh monitor.
+    #[test]
+    fn open_migrates_duplicate_logical_watches() {
+        let path =
+            std::env::temp_dir().join(format!("rgw-store-watch-dup-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(path.to_str().unwrap()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE watches (
+                    id TEXT PRIMARY KEY, workspace TEXT NOT NULL, kind TEXT NOT NULL,
+                    target TEXT NOT NULL, logical_key TEXT NOT NULL DEFAULT '',
+                    name TEXT, watch_for TEXT, sensitivity TEXT, interval TEXT NOT NULL,
+                    min_importance INTEGER NOT NULL, monitor_id TEXT NOT NULL,
+                    status TEXT NOT NULL, created_at INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            for (id, monitor, created) in [("watch-old", "mon-old", 1), ("watch-dup", "mon-dup", 2)]
+            {
+                conn.execute(
+                    "INSERT INTO watches VALUES (?1,'tester','page','https://x.example','dup-key',NULL,NULL,NULL,'6h',3,?2,'active',?3)",
+                    params![id, monitor, created],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let rows = store.watch_list("tester");
+        assert_eq!(rows.len(), 2);
+        let old = rows.iter().find(|r| r.id == "watch-old").unwrap();
+        let dup = rows.iter().find(|r| r.id == "watch-dup").unwrap();
+        assert_eq!(old.logical_key, "dup-key");
+        assert_eq!(dup.logical_key, "dup-key-legacy-watch-dup");
+        assert!(store.watch_orphan_list("tester").is_empty());
+        let pauses = store.watch_pause_pending_list();
+        assert_eq!(pauses.len(), 1);
+        assert_eq!(pauses[0].monitor_id, "mon-dup");
+        assert_eq!(pauses[0].watch_id, "watch-dup");
+        assert!(store
+            .watch_put(
+                "tester",
+                "page",
+                "https://x.example",
+                "dup-key",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon-conflict",
+                "active",
+            )
+            .is_err());
+        assert!(store.watch_delete("tester", "watch-old").unwrap());
+        let dup = store.watch_get("tester", "watch-dup").unwrap();
+        assert_eq!(dup.logical_key, "dup-key-legacy-watch-dup");
+        assert_eq!(store.watch_pause_pending_list().len(), 1);
+        assert!(store
+            .watch_put(
+                "tester",
+                "page",
+                "https://x.example",
+                "dup-key",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon-third",
+                "active",
+            )
+            .is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A database interrupted after rekeying but before queueing is repaired
+    /// on the next open: the legacy row is queued again unless it is already
+    /// paused or disabled upstream.
+    #[test]
+    fn open_recovers_legacy_rows_missing_pause_jobs() {
+        let path = std::env::temp_dir().join(format!(
+            "rgw-store-watch-legacy-recover-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(path.to_str().unwrap()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE watches (
+                    id TEXT PRIMARY KEY, workspace TEXT NOT NULL, kind TEXT NOT NULL,
+                    target TEXT NOT NULL, logical_key TEXT NOT NULL DEFAULT '',
+                    name TEXT, watch_for TEXT, sensitivity TEXT, interval TEXT NOT NULL,
+                    min_importance INTEGER NOT NULL, monitor_id TEXT NOT NULL,
+                    status TEXT NOT NULL, created_at INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            for (id, key, monitor, status) in [
+                ("watch-old", "dup-key", "mon-old", "active"),
+                ("watch-dup", "dup-key-legacy-watch-dup", "mon-dup", "active"),
+                (
+                    "watch-done",
+                    "dup-key-legacy-watch-done",
+                    "mon-done",
+                    "paused",
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO watches VALUES (?1,'tester','page','https://x.example',?2,NULL,NULL,NULL,'6h',3,?3,?4,1)",
+                    params![id, key, monitor, status],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let pauses = store.watch_pause_pending_list();
+        assert_eq!(pauses.len(), 1);
+        assert_eq!(pauses[0].monitor_id, "mon-dup");
+        assert_eq!(pauses[0].watch_id, "watch-dup");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// If the pause insert cannot be written, the migration transaction rolls
+    /// back the rekeying too. The next startup can therefore retry the whole
+    /// migration instead of seeing a unique key with no queued pause.
+    #[test]
+    fn failed_pause_migration_rolls_back_watch_rekeying() {
+        let path = std::env::temp_dir().join(format!(
+            "rgw-store-watch-dup-rollback-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(path.to_str().unwrap()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE watches (
+                    id TEXT PRIMARY KEY, workspace TEXT NOT NULL, kind TEXT NOT NULL,
+                    target TEXT NOT NULL, logical_key TEXT NOT NULL DEFAULT '',
+                    name TEXT, watch_for TEXT, sensitivity TEXT, interval TEXT NOT NULL,
+                    min_importance INTEGER NOT NULL, monitor_id TEXT NOT NULL,
+                    status TEXT NOT NULL, created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE watch_pause_pending (monitor_id TEXT PRIMARY KEY);",
+            )
+            .unwrap();
+            for (id, monitor, created) in [("watch-old", "mon-old", 1), ("watch-dup", "mon-dup", 2)]
+            {
+                conn.execute(
+                    "INSERT INTO watches VALUES (?1,'tester','page','https://x.example','dup-key',NULL,NULL,NULL,'6h',3,?2,'active',?3)",
+                    params![id, monitor, created],
+                )
+                .unwrap();
+            }
+        }
+        assert!(Store::open(path.to_str().unwrap()).is_err());
+        let conn = Connection::open(path.to_str().unwrap()).unwrap();
+        let keys: Vec<String> = conn
+            .prepare("SELECT logical_key FROM watches ORDER BY created_at")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(keys, vec!["dup-key".to_string(), "dup-key".to_string()]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn watch_put_if_pending_rejects_stale_operations() {
+        let store = Store::open(":memory:").unwrap();
+        let reserved = store
+            .watch_pending_get_or_put("tester", "logical", "op-1", "{}", "{}")
+            .unwrap();
+        assert!(matches!(reserved, WatchCreateReservation::Pending(_, true)));
+        let row = store
+            .watch_put_if_pending(
+                "tester",
+                "page",
+                "https://x.example",
+                "logical",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon-1",
+                "active",
+                "op-1",
+            )
+            .unwrap();
+        assert_eq!(row.monitor_id, "mon-1");
+        assert!(store.watch_pending_list("tester").is_empty());
+        let err = store
+            .watch_put_if_pending(
+                "tester",
+                "page",
+                "https://x.example",
+                "logical",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon-deleted",
+                "active",
+                "op-1",
+            )
+            .unwrap_err();
+        assert!(err.contains("no longer pending"));
+    }
+
+    #[test]
+    fn pending_orphan_is_claimed_only_for_unowned_pending_monitors() {
+        let store = Store::open(":memory:").unwrap();
+        assert!(matches!(
+            store
+                .watch_pending_get_or_put("tester", "logical", "op-claim", "{}", "{}")
+                .unwrap(),
+            WatchCreateReservation::Pending(_, true)
+        ));
+        assert!(store
+            .watch_pending_orphan("tester", "op-claim", "mon-orphan")
+            .unwrap());
+        assert_eq!(store.watch_orphan_list("tester"), vec!["mon-orphan"]);
+        let err = store
+            .watch_put_if_pending(
+                "tester",
+                "page",
+                "https://orphan.example",
+                "logical",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon-orphan",
+                "active",
+                "op-claim",
+            )
+            .unwrap_err();
+        assert!(err.contains("no longer pending"));
+
+        assert!(matches!(
+            store
+                .watch_pending_get_or_put("tester", "logical-owned", "op-owned", "{}", "{}")
+                .unwrap(),
+            WatchCreateReservation::Pending(_, true)
+        ));
+        store
+            .watch_put_if_pending(
+                "tester",
+                "page",
+                "https://x.example",
+                "logical-owned",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon-owned",
+                "active",
+                "op-owned",
+            )
+            .unwrap();
+        assert!(!store
+            .watch_pending_orphan("tester", "op-owned", "mon-owned")
+            .unwrap());
+        assert!(!store
+            .watch_orphan_list("tester")
+            .iter()
+            .any(|id| id == "mon-owned"));
+    }
+
+    #[test]
+    fn pause_mark_does_not_overwrite_deleting() {
+        let store = Store::open(":memory:").unwrap();
+        let row = store
+            .watch_put(
+                "tester",
+                "page",
+                "https://x.example",
+                "logical-pause",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon-pause",
+                "active",
+            )
+            .unwrap();
+        store
+            .watch_status_set("tester", &row.id, "deleting")
+            .unwrap();
+        assert!(!store.watch_pause_mark_active("tester", &row.id).unwrap());
+        assert_eq!(
+            store.watch_get("tester", &row.id).unwrap().status,
+            "deleting"
+        );
+        store.watch_status_set("tester", &row.id, "active").unwrap();
+        assert!(store.watch_pause_mark_active("tester", &row.id).unwrap());
+        assert_eq!(store.watch_get("tester", &row.id).unwrap().status, "paused");
+        assert_eq!(
+            store.watch_mark_deleting("tester", &row.id).unwrap(),
+            Some("paused".to_string())
+        );
+        assert!(!store.watch_pause_mark_disabled("tester", &row.id).unwrap());
+        assert_eq!(
+            store.watch_get("tester", &row.id).unwrap().status,
+            "deleting"
+        );
+    }
+
+    /// A retry that reaches reservation after the first create has already
+    /// A retry that reaches reservation after the first create has already
+    /// persisted and cleared its pending row must reuse the completed watch,
+    /// never reserve a second provider operation.
+    #[test]
+    fn watch_reservation_returns_completed_logical_watch() {
+        let store = Store::open(":memory:").unwrap();
+        let row = store
+            .watch_put(
+                "tester",
+                "page",
+                "https://rival.example/pricing",
+                "logical-race",
+                Some("pricing"),
+                None,
+                None,
+                "6h",
+                3,
+                "mon_race",
+                "active",
+            )
+            .unwrap();
+        let reservation = store
+            .watch_pending_get_or_put("tester", "logical-race", "op-new", "{}", "{}")
+            .unwrap();
+        match reservation {
+            WatchCreateReservation::ExistingWatch(existing) => assert_eq!(existing.id, row.id),
+            WatchCreateReservation::Pending(_, _) | WatchCreateReservation::DeletingWatch => {
+                panic!("duplicate operation reserved")
+            }
+        }
+    }
+
+    /// Deleting a capture clears only citation properties. A custom extracted
+    /// Deleting a capture clears only citation properties. A custom extracted
+    /// value that itself contains the same evidence-id text is data, not a
+    /// citation, and must survive byte-for-byte.
+    #[test]
+    fn evidence_delete_edits_profile_citations_structurally() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-profile-cite-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let ev = store
+            .evidence_put(
+                "tester",
+                "capture hash",
+                "https://rival.example/",
+                None,
+                None,
+                None,
+                None,
+                "extract",
+                "capture",
+                None,
+            )
+            .unwrap();
+        let fields = serde_json::json!([{
+            "name": "note",
+            "value": {"evidence_id": ev},
+            "empty": false,
+            "evidence_id": ev,
+        }])
+        .to_string();
+        let profile = store
+            .profile_put(
+                "tester",
+                "https://rival.example/",
+                "custom",
+                "{}",
+                &fields,
+                Some(&ev),
+                "ok",
+            )
+            .unwrap();
+        store.evidence_delete("tester", &ev).unwrap();
+        let stored = store.profile_get("tester", &profile.id).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&stored.fields_json).unwrap();
+        assert!(parsed[0]["evidence_id"].is_null());
+        assert_eq!(parsed[0]["value"]["evidence_id"], serde_json::json!(ev));
+    }
+
+    /// The atomic watch-evidence write refuses rows for a deleted watch and
+    /// never recreates a capture once the item carries a purge marker.
+    #[test]
+    fn evidence_put_watch_item_rechecks_watch_and_purge_state() {
+        let store = Store::open(":memory:").unwrap();
+        let watch = store
+            .watch_put(
+                "tester",
+                "page",
+                "https://rival.example/changes",
+                "logical-watch-evidence",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon-watch-evidence",
+                "active",
+            )
+            .unwrap();
+
+        let first = store
+            .evidence_put_watch_item(
+                "tester",
+                "first capture",
+                "https://rival.example/changes",
+                None,
+                None,
+                "watch",
+                "first capture",
+                &watch.id,
+                "v1",
+            )
+            .unwrap()
+            .expect("first capture is stored");
+        assert_eq!(
+            store.watch_item_get(&watch.id, "v1"),
+            Some(Some(first.clone()))
+        );
+
+        store.evidence_delete("tester", &first).unwrap();
+        let recreated = store
+            .evidence_put_watch_item(
+                "tester",
+                "replacement capture",
+                "https://rival.example/changes",
+                None,
+                None,
+                "watch",
+                "replacement capture",
+                &watch.id,
+                "v1",
+            )
+            .unwrap();
+        assert_eq!(recreated, None, "a purge marker must not be resurrected");
+        let replacement_hash = Store::sha256_hex("replacement capture".as_bytes());
+        let replacement_id = Store::evidence_id("tester", &replacement_hash);
+        assert!(store.evidence_get(&replacement_id).is_none());
+
+        store.watch_delete("tester", &watch.id).unwrap();
+        let orphan = store
+            .evidence_put_watch_item(
+                "tester",
+                "orphan capture",
+                "https://rival.example/changes",
+                None,
+                None,
+                "watch",
+                "orphan capture",
+                &watch.id,
+                "v2",
+            )
+            .unwrap();
+        assert_eq!(orphan, None, "a deleted watch accepts no new evidence");
+        assert!(
+            store.watch_item_get(&watch.id, "v2").is_none(),
+            "a write resumed after the delete must not recreate the watch-item row"
+        );
+        let orphan_hash = Store::sha256_hex("orphan capture".as_bytes());
+        let orphan_id = Store::evidence_id("tester", &orphan_hash);
+        assert!(store.evidence_get(&orphan_id).is_none());
+    }
+
+    /// Round 6: the watch mapping reports what really exists — no row for a
+    /// Round 6: the watch mapping reports what really exists — no row for a
+    /// watch deleted mid-poll, and a purge marker instead of a stale id.
+    #[test]
+    fn watch_item_put_reports_what_survives_the_poll() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("rgw-store-watch-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        let ev = store
+            .evidence_put(
+                "tester",
+                "change body",
+                "https://rival.example/changes",
+                None,
+                None,
+                Some("changes"),
+                None,
+                "watch",
+                "change body",
+                Some(false),
+            )
+            .unwrap();
+        let watch = store
+            .watch_put(
+                "tester",
+                "url",
+                "https://rival.example/changes",
+                "logical-test",
+                None,
+                None,
+                None,
+                "24h",
+                0,
+                "mon_test",
+                "active",
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .watch_item_put("tester", &watch.id, "v1", &ev)
+                .unwrap(),
+            Some(ev.clone())
+        );
+        assert_eq!(
+            store.watch_item_get(&watch.id, "v1"),
+            Some(Some(ev.clone()))
+        );
+
+        // Retention purges the capture: the change is remembered, uncited.
+        store.evidence_delete("tester", &ev).unwrap();
+        assert_eq!(
+            store.watch_item_get(&watch.id, "v1"),
+            Some(None),
+            "a purged change is reported, never recreated"
+        );
+
+        // A change arriving after the purge is stored without a citation.
+        assert_eq!(
+            store
+                .watch_item_put("tester", &watch.id, "v2", &ev)
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.watch_item_get(&watch.id, "v2"), Some(None));
+
+        // A watch deleted mid-poll takes no rows with it.
+        store.watch_delete("tester", &watch.id).unwrap();
+        assert_eq!(
+            store
+                .watch_item_put("tester", &watch.id, "v3", &ev)
+                .unwrap(),
+            None
+        );
+        assert!(store.watch_item_get(&watch.id, "v3").is_none());
         let _ = std::fs::remove_file(&path);
     }
 }

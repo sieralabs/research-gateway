@@ -35,6 +35,7 @@
 //! returned, never forwarded from the agent's Bearer token.
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Search provider endpoint paths, appended to the configured base URL
@@ -42,6 +43,7 @@ use std::time::Duration;
 pub const SEARCH_PUBLIC_SEARCH_PATH: &str = "/v1/search/public";
 pub const SEARCH_KEYED_SEARCH_PATH: &str = "/v1/search";
 pub const SEARCH_PUBLIC_FETCH_PATH: &str = "/v1/fetch/public";
+pub const MONITORS_PATH: &str = "/v1/monitors";
 pub const SEARCH_KEYED_FETCH_PATH: &str = "/v1/fetch";
 /// Value sent as the attribution header on public endpoints (the header
 /// NAME comes from SEARCH_API_TITLE_HEADER).
@@ -126,8 +128,13 @@ pub enum UpstreamOutcome<T> {
     RateLimited { retry_after_s: Option<u64> },
     /// HTTP 402 — upstream credit quota exhausted. NEVER retry after this.
     QuotaExhausted,
-    /// Any other non-2xx status.
-    Status { status: u16 },
+    /// Any other non-2xx status. The parsed error body is kept when the
+    /// provider sent JSON; several endpoints use the body to distinguish
+    /// a page failure from a request or credential failure.
+    Status {
+        status: u16,
+        error: Option<serde_json::Value>,
+    },
     /// Network / protocol error (connection refused, TLS, invalid body...).
     Transport(String),
     /// The request timed out.
@@ -143,7 +150,7 @@ impl<T> UpstreamOutcome<T> {
                 UpstreamOutcome::RateLimited { retry_after_s }
             }
             UpstreamOutcome::QuotaExhausted => UpstreamOutcome::QuotaExhausted,
-            UpstreamOutcome::Status { status } => UpstreamOutcome::Status { status },
+            UpstreamOutcome::Status { status, error } => UpstreamOutcome::Status { status, error },
             UpstreamOutcome::Transport(e) => UpstreamOutcome::Transport(e),
             UpstreamOutcome::Timeout => UpstreamOutcome::Timeout,
         }
@@ -157,14 +164,39 @@ fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
         .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
-/// Send one JSON POST and map HTTP/transport reality to an outcome.
-/// Shared by the search provider, Firecrawl and Meta LLM clients; the request
-/// body (which can contain prompt content) is never logged.
-pub(crate) async fn send_json<T: DeserializeOwned>(
+/// Read a small optional error JSON body without letting a stalled or
+/// oversized error response delay consumers that only need the status.
+async fn error_body_json(resp: reqwest::Response) -> Option<serde_json::Value> {
+    use futures_util::StreamExt;
+
+    let read = async move {
+        let mut stream = resp.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.ok()?;
+            let remaining = 16 * 1024usize + 1 - bytes.len();
+            if remaining == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            if bytes.len() > 16 * 1024 {
+                break;
+            }
+        }
+        serde_json::from_slice::<serde_json::Value>(&bytes[..bytes.len().min(16 * 1024)]).ok()
+    };
+    tokio::time::timeout(Duration::from_millis(750), read)
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn send_json_impl<T: DeserializeOwned>(
     http: &reqwest::Client,
     url: &str,
     headers: reqwest::header::HeaderMap,
     body: &impl Serialize,
+    read_error_body: bool,
 ) -> UpstreamOutcome<T> {
     let resp = match http.post(url).headers(headers).json(body).send().await {
         Ok(r) => r,
@@ -180,13 +212,41 @@ pub(crate) async fn send_json<T: DeserializeOwned>(
         return UpstreamOutcome::QuotaExhausted;
     }
     if !(200..300).contains(&status) {
-        return UpstreamOutcome::Status { status };
+        let error = if read_error_body {
+            error_body_json(resp).await
+        } else {
+            None
+        };
+        return UpstreamOutcome::Status { status, error };
     }
     match resp.json::<T>().await {
         Ok(parsed) => UpstreamOutcome::Ok(parsed),
         Err(e) if e.is_timeout() => UpstreamOutcome::Timeout,
         Err(e) => UpstreamOutcome::Transport(format!("invalid upstream body: {}", e)),
     }
+}
+
+/// Send one JSON POST and map HTTP/transport reality to an outcome.
+/// Shared by the search provider, Firecrawl and Meta LLM clients; the request
+/// body (which can contain prompt content) is never logged.
+pub(crate) async fn send_json<T: DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    body: &impl Serialize,
+) -> UpstreamOutcome<T> {
+    send_json_impl(http, url, headers, body, false).await
+}
+
+/// Extraction can turn provider target errors into per-URL rows, so only
+/// that lane pays the bounded cost of reading optional error details.
+async fn send_json_reading_errors<T: DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    body: &impl Serialize,
+) -> UpstreamOutcome<T> {
+    send_json_impl(http, url, headers, body, true).await
 }
 
 // ---------------------------------------------------------------------------
@@ -230,6 +290,14 @@ struct ProviderFetchContent {
     max_chars: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     links: Option<u32>,
+    /// Typed-extraction JSON schema. Absent on a plain fetch, so the wire
+    /// body there is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema: Option<serde_json::Value>,
+    /// Natural-language extraction instruction. Absent unless the caller
+    /// supplied one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
 }
 
 /// `max_age_hours` 0 reads the page live from its source; the field is
@@ -288,30 +356,130 @@ pub struct ProviderFetchLink {
     pub text: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub struct ProviderFetchItem {
     /// The URL this item's content was actually fetched from (final URL
     /// after redirects, when the search provider reports one).
-    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub content: String,
     /// Length of the page as the provider measured it before `max_chars`
     /// was applied; equal to `content` length means nothing was cut.
-    #[serde(default)]
     pub total_chars: Option<u64>,
-    #[serde(default)]
     pub published_at: Option<String>,
-    #[serde(default)]
     pub links: Vec<ProviderFetchLink>,
-    #[serde(default)]
     pub truncated: bool,
     /// Per-URL failure object ({"url":..., "error":{...}}) — the call itself
     /// still returns 200 when a single page fails.
-    #[serde(default)]
     pub error: Option<serde_json::Value>,
+    /// Typed extraction result when the request carried a schema. Planned
+    /// failure modes (input too long, no content, schema mismatch) arrive in
+    /// `answer_error`, not in `error`, because the page itself was fetched
+    /// fine.
+    pub structured: Option<serde_json::Value>,
+    pub answer_error: Option<ProviderAnswerError>,
+}
+
+#[derive(Deserialize)]
+struct ProviderFetchItemWire {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    total_chars: Option<u64>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    links: Vec<ProviderFetchLink>,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    structured: Option<serde_json::Value>,
+    #[serde(default)]
+    answer_error: Option<ProviderAnswerError>,
+}
+
+/// Keenable documents a flat failure row beside the older nested shape:
+/// `error` may be the short string while `code` and `message` are siblings.
+/// Fold those siblings into the value handed to the extraction layer so the
+/// specific failure survives deserialization.
+fn fold_fetch_error(
+    error: Option<serde_json::Value>,
+    code: Option<String>,
+    message: Option<String>,
+) -> Option<serde_json::Value> {
+    match error {
+        Some(serde_json::Value::Object(mut obj)) => {
+            if let Some(code) = code {
+                obj.entry("code".to_string()).or_insert_with(|| code.into());
+            }
+            if let Some(message) = message {
+                obj.entry("message".to_string())
+                    .or_insert_with(|| message.into());
+            }
+            Some(serde_json::Value::Object(obj))
+        }
+        Some(value) => {
+            if code.is_none() && message.is_none() {
+                Some(value)
+            } else {
+                Some(serde_json::json!({
+                    "error": value,
+                    "code": code,
+                    "message": message,
+                }))
+            }
+        }
+        None => {
+            if code.is_none() && message.is_none() {
+                None
+            } else {
+                Some(serde_json::json!({
+                    "code": code,
+                    "message": message,
+                }))
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderFetchItem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = ProviderFetchItemWire::deserialize(deserializer)?;
+        Ok(Self {
+            url: wire.url,
+            title: wire.title,
+            content: wire.content,
+            total_chars: wire.total_chars,
+            published_at: wire.published_at,
+            links: wire.links,
+            truncated: wire.truncated,
+            error: fold_fetch_error(wire.error, wire.code, wire.message),
+            structured: wire.structured,
+            answer_error: wire.answer_error,
+        })
+    }
+}
+
+/// The extraction failure object: {"code", "message"}.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ProviderAnswerError {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub message: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -319,7 +487,12 @@ pub struct ProviderFetchItem {
 // ---------------------------------------------------------------------------
 
 pub struct SearchProviderClient {
+    /// Public endpoints: ordinary redirects are followed.
     http: reqwest::Client,
+    /// Keyed endpoints: redirects are never followed, because the API key
+    /// rides in a header and reqwest only strips Authorization-style
+    /// headers on a cross-host hop (x-api-key would travel with it).
+    http_keyed: reqwest::Client,
     /// API root of the search provider (SEARCH_API_BASE_URL; operator
     /// set, no default in this repo). All endpoint URLs are derived
     /// from it. Not a secret.
@@ -333,13 +506,44 @@ pub struct SearchProviderClient {
 }
 
 impl SearchProviderClient {
+    fn cleartext_key_forbidden(base_url: &str) -> bool {
+        let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+            return false;
+        };
+        if url.scheme() != "http" {
+            return false;
+        }
+        let Some(host) = url.host_str() else {
+            return true;
+        };
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .map(|ip| ip.is_loopback())
+                .unwrap_or(false);
+        !loopback
+    }
+
     pub fn new(base_url: String, title_header: String, api_key: String) -> Self {
+        let base_url = base_url.trim().trim_end_matches('/').to_string();
+        let api_key = if Self::cleartext_key_forbidden(&base_url) {
+            tracing::warn!(event = "search_provider_insecure_key_transport", "upstream");
+            String::new()
+        } else {
+            api_key
+        };
         Self {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
                 .build()
                 .expect("reqwest client"),
-            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            http_keyed: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("reqwest keyed client"),
+            base_url,
             title_header: title_header.trim().to_string(),
             api_key,
         }
@@ -399,7 +603,7 @@ impl SearchProviderClient {
         body: &ProviderSearchBody,
     ) -> UpstreamOutcome<Vec<ProviderSearchItem>> {
         let out: UpstreamOutcome<ProviderSearchResponse> = send_json(
-            &self.http,
+            &self.http_keyed,
             &self.url(SEARCH_KEYED_SEARCH_PATH),
             self.keyed_headers(),
             body,
@@ -418,6 +622,8 @@ impl SearchProviderClient {
             content: ProviderFetchContent {
                 max_chars: opts.max_chars,
                 links: opts.links,
+                schema: None,
+                prompt: None,
             },
             retrieval: opts
                 .max_age_hours
@@ -443,13 +649,15 @@ impl SearchProviderClient {
             content: ProviderFetchContent {
                 max_chars: opts.max_chars,
                 links: opts.links,
+                schema: None,
+                prompt: None,
             },
             retrieval: opts
                 .max_age_hours
                 .map(|max_age_hours| ProviderFetchRetrieval { max_age_hours }),
         };
         let out: UpstreamOutcome<ProviderFetchResponse> = send_json(
-            &self.http,
+            &self.http_keyed,
             &self.url(SEARCH_KEYED_FETCH_PATH),
             self.keyed_headers(),
             &body,
@@ -457,6 +665,483 @@ impl SearchProviderClient {
         .await;
         out.map(|r| r.results)
     }
+
+    pub async fn extract_public(
+        &self,
+        urls: &[String],
+        schema: &serde_json::Value,
+        max_chars: u32,
+    ) -> UpstreamOutcome<Vec<ProviderFetchItem>> {
+        let body = ProviderFetchBody {
+            urls: urls.to_vec(),
+            content: ProviderFetchContent {
+                max_chars,
+                links: None,
+                schema: Some(schema.clone()),
+                prompt: None,
+            },
+            retrieval: None,
+        };
+        let out: UpstreamOutcome<ProviderFetchResponse> = send_json_reading_errors(
+            &self.http,
+            &self.url(SEARCH_PUBLIC_FETCH_PATH),
+            self.public_headers(),
+            &body,
+        )
+        .await;
+        out.map(|r| r.results)
+    }
+
+    /// Typed extraction on the keyed endpoint (same schema contract).
+    pub async fn extract_keyed(
+        &self,
+        urls: &[String],
+        schema: &serde_json::Value,
+        max_chars: u32,
+    ) -> UpstreamOutcome<Vec<ProviderFetchItem>> {
+        let body = ProviderFetchBody {
+            urls: urls.to_vec(),
+            content: ProviderFetchContent {
+                max_chars,
+                links: None,
+                schema: Some(schema.clone()),
+                prompt: None,
+            },
+            retrieval: None,
+        };
+        let out: UpstreamOutcome<ProviderFetchResponse> = send_json_reading_errors(
+            &self.http_keyed,
+            &self.url(SEARCH_KEYED_FETCH_PATH),
+            self.keyed_headers(),
+            &body,
+        )
+        .await;
+        out.map(|r| r.results)
+    }
+
+    /// Create a provider monitor (watch). Keyed only: monitors live in the
+    /// organization behind the key. The provider honors Idempotency-Key
+    /// for 24 hours, so an uncertain create can be retried safely.
+    pub async fn monitor_create(
+        &self,
+        body: &MonitorCreateBody,
+        idempotency_key: &str,
+    ) -> MonitorCall<MonitorWire> {
+        if !self.has_key() {
+            return MonitorCall::Unavailable {
+                message: WATCH_NEEDS_KEY.to_string(),
+            };
+        }
+        let mut req = self
+            .http_keyed
+            .post(self.monitor_url(""))
+            .headers(self.keyed_headers())
+            .json(body);
+        if !idempotency_key.trim().is_empty() {
+            req = req.header("Idempotency-Key", idempotency_key);
+        }
+        monitor_json(req).await
+    }
+
+    /// Find monitors carrying one exact metadata value. Used to recover a
+    /// monitor whose create response timed out, including after the
+    /// provider's 24-hour idempotency window has expired.
+    pub async fn monitor_list_by_metadata(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> MonitorCall<MonitorList> {
+        if !self.has_key() {
+            return MonitorCall::Unavailable {
+                message: WATCH_NEEDS_KEY.to_string(),
+            };
+        }
+        let filter = format!("metadata[{}]", key);
+        let req = self
+            .http_keyed
+            .get(self.monitor_url(""))
+            .headers(self.keyed_headers())
+            .query(&[(filter.as_str(), value), ("limit", "100")]);
+        monitor_json(req).await
+    }
+
+    /// Pause a monitor without deleting its accumulated provider history.
+    /// Keenable documents PATCH /v1/monitors/{id} with {"status":"paused"}.
+    pub async fn monitor_pause(&self, id: &str) -> MonitorCall<MonitorWire> {
+        if !self.has_key() {
+            return MonitorCall::Unavailable {
+                message: WATCH_NEEDS_KEY.to_string(),
+            };
+        }
+        let req = self
+            .http_keyed
+            .patch(self.monitor_url(&format!("/{}", encode_seg(id))))
+            .headers(self.keyed_headers())
+            .json(&serde_json::json!({"status": "paused"}));
+        monitor_json(req).await
+    }
+
+    pub async fn monitor_delete(&self, id: &str) -> MonitorCall<()> {
+        if !self.has_key() {
+            return MonitorCall::Unavailable {
+                message: WATCH_NEEDS_KEY.to_string(),
+            };
+        }
+        let req = self
+            .http_keyed
+            .delete(self.monitor_url(&format!("/{}", encode_seg(id))))
+            .headers(self.keyed_headers());
+        monitor_unit(req).await
+    }
+
+    /// Page watches: one entry per detected change version, newest first.
+    pub async fn monitor_versions(
+        &self,
+        id: &str,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> MonitorCall<MonitorVersionList> {
+        if !self.has_key() {
+            return MonitorCall::Unavailable {
+                message: WATCH_NEEDS_KEY.to_string(),
+            };
+        }
+        let mut url = format!(
+            "{}?limit={}",
+            self.monitor_url(&format!("/{}/versions", encode_seg(id))),
+            limit
+        );
+        if let Some(c) = cursor {
+            url.push_str("&cursor=");
+            url.push_str(&encode_seg(c));
+        }
+        let req = self.http_keyed.get(url).headers(self.keyed_headers());
+        monitor_json(req).await
+    }
+
+    /// Topic watches: one entry per new page the monitor found.
+    pub async fn monitor_results(
+        &self,
+        id: &str,
+        min_importance: Option<u8>,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> MonitorCall<MonitorResultList> {
+        if !self.has_key() {
+            return MonitorCall::Unavailable {
+                message: WATCH_NEEDS_KEY.to_string(),
+            };
+        }
+        let mut url = format!(
+            "{}?limit={}",
+            self.monitor_url(&format!("/{}/results", encode_seg(id))),
+            limit
+        );
+        if let Some(m) = min_importance {
+            url.push_str("&min_importance=");
+            url.push_str(&m.to_string());
+        }
+        if let Some(c) = cursor {
+            url.push_str("&cursor=");
+            url.push_str(&encode_seg(c));
+        }
+        let req = self.http_keyed.get(url).headers(self.keyed_headers());
+        monitor_json(req).await
+    }
+
+    fn monitor_url(&self, path: &str) -> String {
+        self.url(&format!("{}{}", MONITORS_PATH, path))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Provider monitors (rival tracking) — wire types and call plumbing
+// ---------------------------------------------------------------------------
+
+/// Monitors are organization-scoped: without an API key there is nothing
+/// to attach them to, and the gateway never creates them anonymously.
+pub const WATCH_NEEDS_KEY: &str =
+    "watches need the keyed search provider (SEARCH_API_KEY is empty)";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorPageTarget {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch_for: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorSearchTarget {
+    pub query: String,
+    /// The provider calls it `include_domains`; a bare `domains` field is
+    /// rejected as an unsupported option.
+    #[serde(rename = "include_domains", skip_serializing_if = "Option::is_none")]
+    pub domains: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorSchedule {
+    /// The provider takes `cron`, `interval` or `once`; the gateway only
+    /// ever asks for an interval.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// How often a run happens, e.g. `6h`. The unit lives inside the value
+    /// (`10m`..`90d`); a separate `interval` field is rejected upstream.
+    pub value: String,
+}
+
+impl MonitorSchedule {
+    pub fn interval(value: impl Into<String>) -> Self {
+        Self {
+            kind: "interval".to_string(),
+            value: value.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorCreateBody {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<MonitorPageTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<MonitorSearchTarget>,
+    pub schedule: MonitorSchedule,
+    /// Opaque recovery tag, echoed by the provider and queryable through
+    /// the monitor list endpoint when a create response is uncertain.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub metadata: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MonitorWire {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MonitorVersion {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub version: i64,
+    #[serde(default)]
+    pub fetched_at: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub items: Vec<String>,
+    #[serde(default)]
+    pub diff: Option<serde_json::Value>,
+    #[serde(default)]
+    pub notified: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MonitorResult {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub importance: Option<i64>,
+    #[serde(default)]
+    pub matched_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MonitorList {
+    #[serde(default)]
+    pub data: Vec<MonitorWire>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MonitorVersionList {
+    #[serde(default)]
+    pub data: Vec<MonitorVersion>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MonitorResultList {
+    #[serde(default)]
+    pub data: Vec<MonitorResult>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// One provider monitor call. Deliberately separate from UpstreamOutcome:
+/// the provider's rejection text says WHICH rule failed (interval too
+/// short, monitor room full, bad query), and flattening it into "400"
+/// would hide that from the agent.
+#[derive(Debug)]
+pub enum MonitorCall<T> {
+    Ok(T),
+    Rejected {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    RateLimited {
+        retry_after_s: Option<u64>,
+    },
+    Unavailable {
+        message: String,
+    },
+}
+
+fn provider_error_of(body: &str) -> (String, String) {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        let err = v.get("error");
+        let code = err
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_str())
+            .or_else(|| v.get("code").and_then(|c| c.as_str()))
+            .unwrap_or("upstream_rejected");
+        let message = err
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .or_else(|| v.get("message").and_then(|m| m.as_str()))
+            .or_else(|| v.get("detail").and_then(|d| d.as_str()))
+            .or_else(|| err.and_then(|e| e.as_str()))
+            .unwrap_or("provider rejected the request");
+        return (code.to_string(), message.to_string());
+    }
+    let trimmed: String = body.trim().chars().take(200).collect();
+    if trimmed.is_empty() {
+        (
+            "upstream_rejected".to_string(),
+            "provider rejected the request".to_string(),
+        )
+    } else {
+        ("upstream_rejected".to_string(), trimmed)
+    }
+}
+
+async fn monitor_json<T: serde::de::DeserializeOwned>(
+    req: reqwest::RequestBuilder,
+) -> MonitorCall<T> {
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) if e.is_timeout() => {
+            return MonitorCall::Unavailable {
+                message: "provider monitor call timed out".to_string(),
+            }
+        }
+        Err(e) => {
+            return MonitorCall::Unavailable {
+                message: format!("provider monitor call failed: {}", e),
+            }
+        }
+    };
+    let status = resp.status().as_u16();
+    if status == 429 {
+        return MonitorCall::RateLimited {
+            retry_after_s: retry_after_secs(&resp),
+        };
+    }
+    let body = resp.text().await.unwrap_or_default();
+    if status == 402 {
+        // Keep what the provider actually said about the quota instead of
+        // flattening every 402 into one fixed sentence.
+        let (provider_code, provider_message) = provider_error_of(&body);
+        let generic = provider_code == "upstream_rejected";
+        let code = if generic {
+            "provider_quota".to_string()
+        } else {
+            provider_code
+        };
+        // The provider's own sentence survives whenever it actually said
+        // something; the fixed quota line is only the no-message fallback.
+        let message = if provider_message != "provider rejected the request" {
+            provider_message
+        } else {
+            "provider credits are exhausted for this organization".to_string()
+        };
+        return MonitorCall::Rejected {
+            status,
+            code,
+            message,
+        };
+    }
+    if !(200..300).contains(&status) {
+        let (code, message) = provider_error_of(&body);
+        return MonitorCall::Rejected {
+            status,
+            code,
+            message,
+        };
+    }
+    match serde_json::from_str::<T>(&body) {
+        Ok(v) => MonitorCall::Ok(v),
+        Err(e) => MonitorCall::Unavailable {
+            message: format!("provider monitor body is not the documented JSON: {}", e),
+        },
+    }
+}
+
+async fn monitor_unit(req: reqwest::RequestBuilder) -> MonitorCall<()> {
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) if e.is_timeout() => {
+            return MonitorCall::Unavailable {
+                message: "provider monitor call timed out".to_string(),
+            }
+        }
+        Err(e) => {
+            return MonitorCall::Unavailable {
+                message: format!("provider monitor call failed: {}", e),
+            }
+        }
+    };
+    let status = resp.status().as_u16();
+    if status == 429 {
+        return MonitorCall::RateLimited {
+            retry_after_s: retry_after_secs(&resp),
+        };
+    }
+    let body = resp.text().await.unwrap_or_default();
+    if (200..300).contains(&status) {
+        return MonitorCall::Ok(());
+    }
+    let (code, message) = provider_error_of(&body);
+    MonitorCall::Rejected {
+        status,
+        code,
+        message,
+    }
+}
+
+/// Percent-encode one path segment / query value (RFC 3986 unreserved
+/// set kept verbatim). No dependency: ids and cursors are short ASCII.
+fn encode_seg(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -868,6 +1553,34 @@ mod tests {
         assert_eq!(c.key_status().1, vec![true, true]);
     }
 
+    #[test]
+    fn non_loopback_http_disables_keyed_provider_transport() {
+        let insecure = SearchProviderClient::new(
+            "http://provider.example".to_string(),
+            String::new(),
+            "secret".to_string(),
+        );
+        assert!(!insecure.has_key());
+        let loopback = SearchProviderClient::new(
+            "http://127.0.0.1:8080".to_string(),
+            String::new(),
+            "secret".to_string(),
+        );
+        assert!(loopback.has_key());
+        let tls = SearchProviderClient::new(
+            "https://provider.example".to_string(),
+            String::new(),
+            "secret".to_string(),
+        );
+        assert!(tls.has_key());
+        let ipv6_loopback = SearchProviderClient::new(
+            "http://[::1]:8080".to_string(),
+            String::new(),
+            "secret".to_string(),
+        );
+        assert!(ipv6_loopback.has_key());
+    }
+
     /// 429 rotates to the next key; when ALL keys are rate limited the
     /// FIRST observed Retry-After is returned (never ignored).
     #[tokio::test]
@@ -944,5 +1657,26 @@ mod tests {
         let scrape_secs = FIRECRAWL_SCRAPE_TIMEOUT_MS as u64 / 1_000;
         assert!(FIRECRAWL_CLIENT_TIMEOUT_SECS > scrape_secs);
         assert!(FIRECRAWL_CLIENT_TIMEOUT_SECS - scrape_secs >= 25);
+    }
+
+    #[test]
+    fn monitor_result_accepts_null_timestamp_and_keeps_id() {
+        let wire: MonitorResultList = serde_json::from_str(
+            r#"{"data":[{"id":"res_null","url":"https://x.example","matched_at":null},{"id":"res_time","url":"https://y.example","matched_at":"2026-12-04T01:00:00Z"}],"has_more":false}"#,
+        )
+        .unwrap();
+        assert_eq!(wire.data[0].id, "res_null");
+        assert!(wire.data[0].matched_at.is_none());
+        assert_eq!(
+            wire.data[1].matched_at.as_deref(),
+            Some("2026-12-04T01:00:00Z")
+        );
+    }
+
+    #[test]
+    fn provider_error_preserves_string_error_message() {
+        let (_code, message) =
+            provider_error_of(r#"{"error":"interval must be at least 10 minutes"}"#);
+        assert_eq!(message, "interval must be at least 10 minutes");
     }
 }

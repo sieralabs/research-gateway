@@ -281,6 +281,9 @@ pub struct Deps<'a> {
     /// Authenticated agent name — used for Firecrawl credit reservations.
     /// Only the NAME travels here; never a key.
     pub agent: &'a str,
+    /// Whether caller-supplied fetch targets must pass the public-address
+    /// guard before they are handed to an upstream crawler.
+    pub enforce_public_targets: bool,
 }
 
 /// Count upstream 429/402 in the metrics; other outcomes are ignored.
@@ -515,34 +518,70 @@ fn ip_is_private(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Resolve the host and reject when ANY resolved IP is private/loopback/
-/// link-local, or when resolution fails. Runs before any upstream call.
-async fn ssrf_check(parsed: &ParsedUrl) -> Result<(), CoreError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublicTargetRejection {
+    Invalid,
+    Private,
+    Unresolvable,
+}
+
+async fn ssrf_rejection(parsed: &ParsedUrl) -> Result<(), PublicTargetRejection> {
     let addrs = tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
         .await
-        .map_err(|_| CoreError::BadInput("url host does not resolve".to_string()))?;
+        .map_err(|_| PublicTargetRejection::Unresolvable)?;
     let mut any = false;
     for addr in addrs {
         any = true;
         if ip_is_private(addr.ip()) {
-            return Err(CoreError::BadInput(
-                "url points to a private or local address".to_string(),
-            ));
+            return Err(PublicTargetRejection::Private);
         }
     }
     if !any {
-        return Err(CoreError::BadInput("url host does not resolve".to_string()));
+        return Err(PublicTargetRejection::Unresolvable);
     }
     Ok(())
+}
+
+/// Classify target rejection without flattening temporary DNS failure into
+/// a confirmed target-policy violation.
+pub(crate) async fn classify_public_target(raw: &str) -> Result<(), PublicTargetRejection> {
+    let parsed = parse_http_url(raw).ok_or(PublicTargetRejection::Invalid)?;
+    ssrf_rejection(&parsed).await
+}
+
+/// Resolve the host and reject when ANY resolved IP is private/loopback/
+/// link-local, or when resolution fails. Runs before any upstream call.
+async fn ssrf_check(parsed: &ParsedUrl) -> Result<(), CoreError> {
+    ssrf_rejection(parsed).await.map_err(|kind| match kind {
+        PublicTargetRejection::Private => {
+            CoreError::BadInput("url points to a private or local address".to_string())
+        }
+        PublicTargetRejection::Unresolvable => {
+            CoreError::BadInput("url host does not resolve".to_string())
+        }
+        PublicTargetRejection::Invalid => {
+            CoreError::BadInput("url must be an absolute http(s) URL".to_string())
+        }
+    })
 }
 
 /// Public-address guard for a caller-supplied URL that is about to be handed
 /// to an upstream crawler from the shared key pool (map): the same target
 /// boundary the fetch path applies before it scrapes.
 pub(crate) async fn guard_public_target(raw: &str) -> Result<(), CoreError> {
-    let parsed = parse_http_url(raw)
-        .ok_or_else(|| CoreError::BadInput("url must be an absolute http(s) URL".to_string()))?;
-    ssrf_check(&parsed).await
+    classify_public_target(raw)
+        .await
+        .map_err(|kind| match kind {
+            PublicTargetRejection::Invalid => {
+                CoreError::BadInput("url must be an absolute http(s) URL".to_string())
+            }
+            PublicTargetRejection::Private => {
+                CoreError::BadInput("url points to a private or local address".to_string())
+            }
+            PublicTargetRejection::Unresolvable => {
+                CoreError::BadInput("url host does not resolve".to_string())
+            }
+        })
 }
 
 /// Firecrawl fallback allowlist: fallback ONLY for HTML pages. Skip for
@@ -734,7 +773,7 @@ fn public_failure(public: UpstreamOutcome<Vec<crate::upstream::ProviderSearchIte
         ),
         UpstreamOutcome::Timeout => CoreError::timeout("search provider timed out"),
         UpstreamOutcome::QuotaExhausted => CoreError::upstream("search provider quota exhausted"),
-        UpstreamOutcome::Status { status } => {
+        UpstreamOutcome::Status { status, .. } => {
             CoreError::upstream(format!("search provider returned status {}", status))
         }
         UpstreamOutcome::Transport(e) => {
@@ -763,7 +802,7 @@ fn public_or_keyed_failure(
         }
         UpstreamOutcome::QuotaExhausted => "search provider keyed quota exhausted".to_string(),
         UpstreamOutcome::Timeout => "search provider timed out".to_string(),
-        UpstreamOutcome::Status { status } => {
+        UpstreamOutcome::Status { status, .. } => {
             format!("search provider returned status {}", status)
         }
         UpstreamOutcome::Transport(e) => format!("search provider failed: {}", e),
@@ -818,7 +857,7 @@ fn fetch_failure<T>(outcome: UpstreamOutcome<T>, what: &str) -> Failure {
             timeout: false,
             message: format!("search provider {} quota exhausted", what),
         },
-        UpstreamOutcome::Status { status } => Failure {
+        UpstreamOutcome::Status { status, .. } => Failure {
             rate_limited: None,
             timeout: false,
             message: format!("search provider {} returned status {}", what, status),
@@ -3175,6 +3214,7 @@ mod tests {
                 metrics: &self.metrics,
                 singleflight: &self.flight,
                 agent: "tester",
+                enforce_public_targets: false,
             }
         }
     }

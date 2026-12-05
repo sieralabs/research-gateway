@@ -195,6 +195,11 @@ identical upstream requests regardless of which provider is behind them.
 | `/v1/research/monitor` | POST / GET | Bearer | Create or list monitors |
 | `/v1/research/monitor/{id}` | GET / DELETE | Bearer | Read or delete one monitor |
 | `/v1/research/monitor/{id}/check` | POST | Bearer | Run a monitor check |
+| `/v1/research/extract` | POST | Bearer | Typed competitor profiles (preset or custom schema, 1–10 URLs) |
+| `/v1/research/profiles/compare` | GET | Bearer | Line 2–10 stored profiles up field by field |
+| `/v1/research/watch` | POST / GET | Bearer | Create or list rival watches (provider monitors) |
+| `/v1/research/watch/{id}` | DELETE | Bearer | Delete a watch and its provider monitor |
+| `/v1/research/watch/{id}/changes` | GET | Bearer | Page change versions or new topic results, saved as evidence |
 | `/v1/research/scope` | POST / GET | Bearer | Create or list scopes |
 | `/v1/research/scope/{id}` | GET / DELETE | Bearer | Read or delete one scope |
 | `/v1/research/advisory/scan` | POST | Bearer | Scan packages against OSV + CISA KEV |
@@ -261,7 +266,8 @@ characters, which is the provider's documented limit.
 Every field value carries the `evidence_id` of the capture it came from.
 A field the extractor could not fill on a capture that was saved still
 comes back as `{"value": null, "empty": true}` **with** that capture's
-`evidence_id`: the capture is the proof the field is absent. A URL that
+`evidence_id`: it cites the saved capture the extractor worked from
+when it reported the field empty. A URL that
 fails to fetch has no capture at all, so it is one row with
 `status: "failed"`, an error code, every field empty and
 `"evidence_id": null`; the other URLs in the call still return.

@@ -22,6 +22,7 @@
 
 mod aisa;
 mod auth;
+mod compare;
 mod config;
 mod core;
 mod docs;
@@ -71,6 +72,9 @@ pub(crate) struct AppState {
     /// Wayback CDX endpoint for /v1/research/history (WAYBACK_CDX_URL).
     /// A public read-only archive endpoint: no key, nothing to leak.
     wayback_cdx_url: String,
+    /// Production handlers enforce the public-target boundary; tests that
+    /// use RFC-2606 placeholder hosts disable only that DNS-dependent guard.
+    enforce_public_targets: bool,
 }
 
 fn build_app(auth_state: Arc<auth::AuthState>, app_state: Arc<AppState>) -> Router {
@@ -148,6 +152,19 @@ async fn main() {
             .with_x_path(&cfg.aisa_x_path),
         ),
         wayback_cdx_url: cfg.wayback_cdx_url.clone(),
+        enforce_public_targets: true,
+    });
+
+    let maintenance_state = app_state.clone();
+    tokio::spawn(async move {
+        loop {
+            compare::sweep_legacy_watch_pauses(
+                maintenance_state.search.as_ref(),
+                maintenance_state.store.as_ref(),
+            )
+            .await;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
     });
 
     let app = build_app(auth_state, app_state);
@@ -330,6 +347,7 @@ pub(crate) async fn handle_search(State(state): State<Arc<AppState>>, req: Reque
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = core::search(&deps, &wire).await;
@@ -364,6 +382,7 @@ pub(crate) async fn handle_fetch(State(state): State<Arc<AppState>>, req: Reques
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = core::fetch(&deps, &wire).await;
@@ -405,6 +424,7 @@ pub(crate) async fn handle_fetch_batch(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = core::fetch_batch(&deps, &wire).await;
@@ -506,6 +526,7 @@ pub(crate) async fn handle_aisa_search(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = aisa::search(&state.aisa, &deps, &wire).await;
@@ -545,6 +566,7 @@ pub(crate) async fn handle_social_x(State(state): State<Arc<AppState>>, req: Req
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = social::x_search(&state.aisa, &deps, &wire).await;
@@ -604,6 +626,7 @@ pub(crate) async fn handle_history(State(state): State<Arc<AppState>>, req: Requ
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = history::history(&deps, &wire, &state.wayback_cdx_url).await;
@@ -634,6 +657,7 @@ pub(crate) async fn handle_map(State(state): State<Arc<AppState>>, req: Request)
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = history::map(&deps, &wire).await;
@@ -674,6 +698,7 @@ pub(crate) async fn handle_entity_get(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match intel::entity_rollup(&deps, &name, limit, scope.as_deref()) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -703,6 +728,7 @@ pub(crate) async fn handle_entity_merge(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match intel::entity_merge(&deps, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -896,6 +922,7 @@ pub(crate) async fn handle_evidence_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     // Shared intel (Item 6): q/host/url/entity/source/scope switch this
     // endpoint to the ranked search / version-lookup / scoped list. With
@@ -957,6 +984,7 @@ pub(crate) async fn handle_evidence_create(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     // Share and entity are validated and resolved before anything is
     // stored: a typo must never half-save a row, and both land in the same
@@ -1004,6 +1032,7 @@ pub(crate) async fn handle_evidence_intake_review(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::evidence_intake_review(&deps, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1030,6 +1059,7 @@ pub(crate) async fn handle_evidence_get(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::evidence_get(&deps, &id) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1061,6 +1091,7 @@ pub(crate) async fn handle_evidence_patch(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match intel::patch_with_intel(&deps, &id, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1087,6 +1118,7 @@ pub(crate) async fn handle_evidence_delete(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::evidence_delete(&deps, &id) {
         Ok(()) => ok_with_request_id(&ctx.request_id, &json!({ "deleted": id })),
@@ -1116,6 +1148,7 @@ pub(crate) async fn handle_evidence_search(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::evidence_search(&deps, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1144,6 +1177,7 @@ pub(crate) async fn handle_retention_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::retention_list(&deps, workspace.as_deref()) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1174,6 +1208,7 @@ pub(crate) async fn handle_retention_policy_set(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::retention_policy_set(&deps, &wire) {
         Ok(policy) => ok_with_request_id(&ctx.request_id, &json!({ "policy": policy })),
@@ -1204,6 +1239,7 @@ pub(crate) async fn handle_retention_close(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::retention_case_close(&deps, &wire) {
         Ok(policy) => ok_with_request_id(&ctx.request_id, &json!({ "policy": policy })),
@@ -1248,6 +1284,7 @@ pub(crate) async fn handle_audit_events(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::audit_events(
         &deps,
@@ -1283,6 +1320,7 @@ pub(crate) async fn handle_monitor_create(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::monitor_add(&deps, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1307,6 +1345,7 @@ pub(crate) async fn handle_monitor_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let monitors = core::monitor_list(&deps);
     ok_with_request_id(&ctx.request_id, &json!({ "monitors": monitors }))
@@ -1330,6 +1369,7 @@ pub(crate) async fn handle_monitor_delete(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match core::monitor_delete(&deps, &id) {
         Ok(()) => ok_with_request_id(&ctx.request_id, &json!({ "deleted": id })),
@@ -1356,6 +1396,7 @@ pub(crate) async fn handle_monitor_check(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = core::monitor_check(&deps, &id).await;
@@ -1391,6 +1432,18 @@ fn ok_with_request_id<T: serde::Serialize>(request_id: &str, outcome: &T) -> Res
     (StatusCode::OK, Json(body)).into_response()
 }
 
+/// Same shape as `ok_with_request_id`, but marked not cacheable: these
+/// responses are scoped to the caller's workspace and must never be
+/// stored by a shared cache or a browser.
+fn ok_uncached_with_request_id<T: serde::Serialize>(request_id: &str, outcome: &T) -> Response {
+    let mut resp = ok_with_request_id(request_id, outcome);
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
 // ---------------------------------------------------------------------------
 // Handlers — triase bug bounty (Fable phase 2)
 //
@@ -1420,6 +1473,7 @@ pub(crate) async fn handle_scope_create(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::scope_snapshot(&deps, &wire).await {
         Ok(scope) => ok_with_request_id(&ctx.request_id, &scope),
@@ -1445,6 +1499,7 @@ pub(crate) async fn handle_scope_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::scope_list(&deps, workspace.as_deref()) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1470,6 +1525,7 @@ pub(crate) async fn handle_scope_get(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::scope_get(&deps, &id) {
         Ok(scope) => ok_with_request_id(&ctx.request_id, &scope),
@@ -1495,6 +1551,7 @@ pub(crate) async fn handle_scope_delete(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::scope_delete(&deps, &id) {
         Ok(()) => ok_with_request_id(&ctx.request_id, &json!({ "deleted": id })),
@@ -1534,6 +1591,7 @@ pub(crate) async fn handle_policy_version_create(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::policy_version_capture(&deps, &wire).await {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1560,6 +1618,7 @@ pub(crate) async fn handle_policy_version_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::policy_version_list(&deps, workspace.as_deref()) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1586,6 +1645,7 @@ pub(crate) async fn handle_policy_version_get(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::policy_version_get(&deps, &id) {
         Ok(v) => ok_with_request_id(&ctx.request_id, &v),
@@ -1613,6 +1673,7 @@ pub(crate) async fn handle_authorization_review_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::authorization_review_list(&deps, workspace.as_deref(), status.as_deref()) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1639,6 +1700,7 @@ pub(crate) async fn handle_authorization_review_get(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::authorization_review_get(&deps, &id) {
         Ok(r) => ok_with_request_id(&ctx.request_id, &r),
@@ -1673,6 +1735,7 @@ pub(crate) async fn handle_authorization_review_resolve(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::authorization_review_resolve(&deps, &id, &wire) {
         Ok(r) => ok_with_request_id(&ctx.request_id, &r),
@@ -1708,6 +1771,7 @@ pub(crate) async fn handle_advisory_scan(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = triage::advisory_scan(&deps, &state.osv, &state.kev, &wire).await;
@@ -1743,6 +1807,7 @@ pub(crate) async fn handle_advisory_verify(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::advisory_verify(&deps, &wire) {
         Ok(view) => ok_with_request_id(&ctx.request_id, &view),
@@ -1770,6 +1835,7 @@ pub(crate) async fn handle_findings_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::findings_list(&deps, workspace.as_deref(), status.as_deref()) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1799,6 +1865,7 @@ pub(crate) async fn handle_report_draft(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::report_draft(&deps, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -1895,6 +1962,7 @@ pub(crate) async fn handle_summarize(State(state): State<Arc<AppState>>, req: Re
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = llm::summarize(&state.llm, &deps, &wire).await;
@@ -1932,6 +2000,7 @@ pub(crate) async fn handle_triage_draft(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     let started = std::time::Instant::now();
     let result = llm::triage_draft(&state.llm, &deps, &wire).await;
@@ -1978,6 +2047,7 @@ pub(crate) async fn handle_disclosure_create(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::disclosure_case_create(&deps, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -2006,6 +2076,7 @@ pub(crate) async fn handle_disclosure_list(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::disclosure_case_list(
         &deps,
@@ -2036,6 +2107,7 @@ pub(crate) async fn handle_disclosure_get(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::disclosure_case_get(&deps, &id) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -2068,6 +2140,7 @@ pub(crate) async fn handle_disclosure_patch(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::disclosure_case_patch(&deps, &id, &wire) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
@@ -2095,9 +2168,149 @@ pub(crate) async fn handle_disclosure_export(
         metrics: &state.metrics,
         singleflight: &state.singleflight,
         agent: &ctx.agent,
+        enforce_public_targets: state.enforce_public_targets,
     };
     match triage::disclosure_case_export(&deps, &id) {
         Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Err(e) => core_error_response(&ctx.request_id, e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compare/track lane (Agent 2): competitor profiles + rival watches
+// ---------------------------------------------------------------------------
+
+fn request_deps<'a>(state: &'a AppState, agent: &'a str) -> core::Deps<'a> {
+    core::Deps {
+        search: &state.search,
+        firecrawl: &state.firecrawl,
+        store: &state.store,
+        limits: &state.limits,
+        metrics: &state.metrics,
+        singleflight: &state.singleflight,
+        agent,
+        enforce_public_targets: state.enforce_public_targets,
+    }
+}
+
+/// POST /v1/research/extract — typed competitor-profile extraction for
+/// up to 10 URLs. One failed URL never fails the call: it comes back as
+/// a row with every field empty and an error code.
+pub(crate) async fn handle_extract(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let wire = match parse_json_body::<compare::ExtractRequest>(&ctx.request_id, req).await {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
+    let deps = request_deps(&state, &ctx.agent);
+    match compare::extract(&deps, &wire).await {
+        Ok(outcome) => ok_with_request_id(&ctx.request_id, &outcome),
+        Err(e) => core_error_response(&ctx.request_id, e),
+    }
+}
+
+/// GET /v1/research/profiles/compare?ids=prof_a,prof_b — one row per
+/// field, one cell per profile, every cell carrying its evidence id.
+pub(crate) async fn handle_profiles_compare(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let raw = match query_param_decoded(req.uri(), "ids") {
+        Some(v) => v,
+        None => return bad_query(&ctx.request_id, "ids must list two or more profile ids"),
+    };
+    let ids: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let deps = request_deps(&state, &ctx.agent);
+    match compare::compare(&deps, &compare::CompareRequest { ids }) {
+        Ok(outcome) => ok_uncached_with_request_id(&ctx.request_id, &outcome),
+        Err(e) => core_error_response(&ctx.request_id, e),
+    }
+}
+
+/// POST /v1/research/watch — create a page or topic watch.
+pub(crate) async fn handle_watch_create(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let wire = match parse_json_body::<compare::WatchCreateRequest>(&ctx.request_id, req).await {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
+    let deps = request_deps(&state, &ctx.agent);
+    match compare::watch_create(&deps, &wire).await {
+        Ok(view) => ok_with_request_id(&ctx.request_id, &json!({ "watch": view })),
+        Err(e) => core_error_response(&ctx.request_id, e),
+    }
+}
+
+/// GET /v1/research/watch — the caller's own watches only.
+pub(crate) async fn handle_watch_list(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let deps = request_deps(&state, &ctx.agent);
+    let outcome = compare::watch_list(&deps);
+    ok_uncached_with_request_id(&ctx.request_id, &outcome)
+}
+
+/// DELETE /v1/research/watch/{id} — removes the provider monitor too.
+pub(crate) async fn handle_watch_delete(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let deps = request_deps(&state, &ctx.agent);
+    match compare::watch_delete(&deps, &id).await {
+        Ok(()) => ok_with_request_id(&ctx.request_id, &json!({ "watch_id": id, "deleted": true })),
+        Err(e) => core_error_response(&ctx.request_id, e),
+    }
+}
+
+/// GET /v1/research/watch/{id}/changes — page versions or new topic
+/// results, each saved as evidence once.
+pub(crate) async fn handle_watch_changes(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    let ctx = match req.extensions().get::<auth::RequestCtx>() {
+        Some(c) => c.clone(),
+        None => return missing_ctx_response(),
+    };
+    let limit = match query_param_decoded(req.uri(), "limit") {
+        None => compare::DEFAULT_CHANGES_LIMIT,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) => n,
+            Err(_) => return bad_query(&ctx.request_id, "limit must be a positive integer"),
+        },
+    };
+    let cursor = query_param_decoded(req.uri(), "cursor");
+    let deps = request_deps(&state, &ctx.agent);
+    match compare::watch_changes(&deps, &id, limit, cursor.as_deref()).await {
+        Ok(outcome) => ok_uncached_with_request_id(&ctx.request_id, &outcome),
         Err(e) => core_error_response(&ctx.request_id, e),
     }
 }
@@ -2147,6 +2360,30 @@ mod tests {
     }
 
     fn test_app_inner(aisa: Arc<aisa::AisaClient>) -> (Router, Arc<AppState>, String) {
+        test_app_with_search(
+            aisa,
+            Arc::new(upstream::SearchProviderClient::new(
+                String::new(),
+                String::new(),
+                String::new(),
+            )),
+        )
+    }
+
+    /// Same app, with an injected search-provider client (mock base URL
+    /// and/or API key), for the compare/track lane.
+    fn test_app_with_search(
+        aisa: Arc<aisa::AisaClient>,
+        search: Arc<upstream::SearchProviderClient>,
+    ) -> (Router, Arc<AppState>, String) {
+        test_app_with_search_enforcement(aisa, search, false)
+    }
+
+    fn test_app_with_search_enforcement(
+        aisa: Arc<aisa::AisaClient>,
+        search: Arc<upstream::SearchProviderClient>,
+        enforce_public_targets: bool,
+    ) -> (Router, Arc<AppState>, String) {
         let unique = uuid::Uuid::new_v4();
         let metrics = Arc::new(metrics::Metrics::new());
         let keys_path = std::env::temp_dir().join(format!(
@@ -2166,11 +2403,7 @@ mod tests {
         let app_state = Arc::new(AppState {
             limits: Arc::new(auth::UpstreamLimits::new()),
             store: Arc::new(store::Store::open(db_path.to_str().unwrap()).unwrap()),
-            search: Arc::new(upstream::SearchProviderClient::new(
-                String::new(),
-                String::new(),
-                String::new(),
-            )),
+            search,
             firecrawl: Arc::new(upstream::FirecrawlClient::new(Vec::new())),
             metrics,
             singleflight: Arc::new(core::FetchFlight::new()),
@@ -2179,6 +2412,7 @@ mod tests {
             llm: Arc::new(llm::MetaMuseClient::new(String::new())),
             aisa,
             wayback_cdx_url: "https://web.archive.org/cdx/search/cdx".to_string(),
+            enforce_public_targets,
         });
         (build_app(auth_state, app_state.clone()), app_state, key)
     }
@@ -4731,5 +4965,1705 @@ mod tests {
             .unwrap()
             .iter()
             .any(|b| b.as_str().unwrap().contains("ditutup otomatis")));
+    }
+
+    // -----------------------------------------------------------------
+    // Compare/track lane: mock provider + end-to-end handler tests
+    // -----------------------------------------------------------------
+
+    /// Mock search provider for the compare/track lane: typed extraction
+    /// (/v1/fetch), monitor create/delete, versions and results.
+    async fn spawn_mock_compare_provider() -> String {
+        spawn_mock_compare_provider_counting_deletes().await.0
+    }
+
+    /// The mock plus its captured `/v1/monitors` create bodies.
+    async fn spawn_mock_compare_provider_capturing_creates(
+    ) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let (base, _, creates, _) = spawn_mock_compare_provider_counting_deletes().await;
+        (base, creates)
+    }
+
+    /// The same mock, plus a counter of `DELETE /v1/monitors/{id}` calls so a
+    /// test can prove an orphaned monitor is cleaned up.
+    async fn spawn_mock_compare_provider_counting_deletes() -> (
+        String,
+        Arc<std::sync::atomic::AtomicU64>,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let counter = Arc::new(AtomicU64::new(0));
+        let deletes = Arc::new(AtomicU64::new(0));
+        let delete_counter = deletes.clone();
+        let pauses = Arc::new(AtomicU64::new(0));
+        let pause_counter = pauses.clone();
+        // Create bodies, so a test can prove the domain filter really was
+        // serialized rather than dropped on the way to the provider.
+        let creates: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let create_bodies = creates.clone();
+        let monitors: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let monitor_rows = monitors.clone();
+        let monitor_rows_for_patch = monitors.clone();
+        let monitor_rows_for_delete = monitors.clone();
+        let idempotent_ids: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let create_keys = idempotent_ids.clone();
+
+        async fn mock_fetch(
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+            let urls = body["urls"].as_array().cloned().unwrap_or_default();
+            if urls.len() == 1
+                && urls[0]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("blocked.example")
+            {
+                return (
+                    axum::http::StatusCode::FORBIDDEN,
+                    axum::Json(serde_json::json!({
+                        "error": "Forbidden",
+                        "code": "target_blocked",
+                        "message": "The site refused Keenable's fetcher.",
+                        "type": "target_error",
+                        "retryable": false
+                    })),
+                );
+            }
+            if urls.len() > 1 {
+                if let Some((index, _)) = urls.iter().enumerate().find(|(_, url)| {
+                    url.as_str()
+                        .unwrap_or_default()
+                        .contains("private-index.example")
+                }) {
+                    return (
+                        axum::http::StatusCode::FORBIDDEN,
+                        axum::Json(serde_json::json!({
+                            "error": {
+                                "code": "private_url_not_allowed",
+                                "message": "URL resolves to a private address",
+                                "param": format!("urls[{}]", index)
+                            }
+                        })),
+                    );
+                }
+            }
+            let mut results = Vec::new();
+            for entry in urls {
+                let url = entry.as_str().unwrap_or("").to_string();
+                if url.contains("dead.example") {
+                    results.push(serde_json::json!({
+                        "url": url,
+                        "error": "Not found",
+                        "code": "page_not_found",
+                        "message": "The page no longer exists at this URL"
+                    }));
+                } else if url.contains("redir-single.example") {
+                    static REDIRECT_CALLS: AtomicU64 = AtomicU64::new(0);
+                    let n = REDIRECT_CALLS.fetch_add(1, Ordering::SeqCst);
+                    let final_url = if n.is_multiple_of(2) {
+                        "https://cdn.example/alpha"
+                    } else {
+                        "https://cdn.example/beta"
+                    };
+                    results.push(serde_json::json!({
+                        "url": final_url,
+                        "title": "Redirected",
+                        "content": "# Same markdown\n\nBoth redirect destinations serve these words.",
+                        "structured": {"name": "Redirected"}
+                    }));
+                } else if url.contains("redir-a.example") || url.contains("redir-b.example") {
+                    let final_url = if url.contains("redir-a.example") {
+                        "https://cdn.example/alpha"
+                    } else {
+                        "https://cdn.example/beta"
+                    };
+                    results.push(serde_json::json!({
+                        "url": final_url,
+                        "title": "Redirected",
+                        "content": "# Same markdown
+
+Both redirect destinations serve these words.",
+                        "structured": {"name": "Redirected"}
+                    }));
+                } else if url.contains("alt.example") {
+                    results.push(serde_json::json!({
+                        "url": "https://alt.example/",
+                        "title": "Alt",
+                        "content": "# Alt\n\nAlt sells LLM eval tooling from Berlin.",
+                        "structured": {
+                            "name": "Alt", "website": "https://alt.example",
+                            "industry": "Eval tooling", "headquarters": "Berlin, Germany",
+                            "founded": "2020", "employee_count": "120",
+                            "funding_total": "$40M", "description": "LLM eval tooling",
+                            "price": "$499"
+                        }
+                    }));
+                } else {
+                    results.push(serde_json::json!({
+                        "url": url,
+                        "title": "Rival pricing",
+                        "content": "# Rival pricing\n\nEnterprise: $999 per month.",
+                        "structured": {
+                            "name": "Rival", "website": "https://rival.example",
+                            "industry": "AI agent platform", "headquarters": null,
+                            "founded": "2023", "employee_count": "40",
+                            "funding_total": "$12M",
+                            "description": "Agent platform for research teams",
+                            "price": "$999"
+                        }
+                    }));
+                }
+            }
+            (
+                axum::http::StatusCode::OK,
+                axum::Json(serde_json::json!({"results": results})),
+            )
+        }
+
+        let create_counter = counter.clone();
+        async fn mock_versions() -> axum::Json<serde_json::Value> {
+            axum::Json(serde_json::json!({
+                "data": [
+                    {
+                        "id": "ver_2", "version": 2,
+                        "fetched_at": "2026-12-04T03:00:00Z",
+                        "title": "Rival pricing",
+                        "summary": "Enterprise price raised to $999",
+                        "items": ["Enterprise: $999 per month"],
+                        "diff": {"changed": ["Enterprise: $799 -> $999"]},
+                        "notified": true
+                    },
+                    {
+                        "id": "ver_1", "version": 1,
+                        "fetched_at": "2026-12-03T03:00:00Z",
+                        "title": "Rival pricing",
+                        "summary": "Initial capture",
+                        "items": [],
+                        "notified": false
+                    }
+                ],
+                "has_more": false
+            }))
+        }
+
+        async fn mock_results(
+            axum::extract::Query(params): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >,
+        ) -> axum::Json<serde_json::Value> {
+            let floor = params
+                .get("min_importance")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(1);
+            let rows = [
+                serde_json::json!({
+                    "url": "https://rival.example/blog/agents",
+                    "title": "Rival ships multi-agent research",
+                    "summary": "Rival launched a multi-agent research mode.",
+                    "importance": 5,
+                    "id": "res_null_timestamp",
+                    "matched_at": null
+                }),
+                serde_json::json!({
+                    "url": "https://rival.example/changelog",
+                    "title": "Changelog: button colour",
+                    "summary": "Cosmetic change.",
+                    "importance": 2,
+                    "id": "res_timestamped",
+                    "matched_at": "2026-12-04T01:00:00Z"
+                }),
+            ]
+            .into_iter()
+            .filter(|r| r["importance"].as_i64().unwrap_or(0) >= floor)
+            .collect::<Vec<_>>();
+            axum::Json(serde_json::json!({"data": rows, "has_more": false}))
+        }
+
+        let app = axum::Router::new()
+            .route("/v1/fetch", axum::routing::post(mock_fetch))
+            .route("/v1/fetch/public", axum::routing::post(mock_fetch))
+            .route(
+                "/v1/monitors",
+                axum::routing::post(
+                    move |headers: axum::http::HeaderMap,
+                          axum::Json(body): axum::Json<serde_json::Value>| {
+                        let idem_key = headers
+                            .get("idempotency-key")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let mut captured = body.clone();
+                        captured["_received_idempotency_key"] =
+                            serde_json::json!(idem_key.clone());
+                        create_bodies
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(captured);
+                        let monitors = monitor_rows.clone();
+                        let create_keys = create_keys.clone();
+                        let create_counter = create_counter.clone();
+                        async move {
+                            // Enforce the contract the live provider enforces
+                            // (probed 2026-12-04): the schedule is `{type,
+                            // value}` and the domain filter is
+                            // `search.include_domains`.
+                            let mut unsupported: Vec<&str> = Vec::new();
+                            if body["schedule"]["type"] != serde_json::json!("interval") {
+                                unsupported.push("schedule.type");
+                            }
+                            if body["schedule"]["value"].is_null() {
+                                unsupported.push("schedule.value");
+                            }
+                            if body["schedule"].get("interval").is_some() {
+                                unsupported.push("schedule.interval");
+                            }
+                            if body["search"].get("domains").is_some() {
+                                unsupported.push("search.domains");
+                            }
+                            if let Some(list) = body["search"].get("include_domains") {
+                                if !list.is_array() {
+                                    unsupported.push("search.include_domains");
+                                }
+                            }
+                            // A domain-filtered watch goes out as a search
+                            // monitor and cannot work without the domain filter
+                            // the live provider requires, so the mock refuses it.
+                            if body["type"] == serde_json::json!("search")
+                                && !body["search"]["include_domains"].is_array()
+                            {
+                                unsupported.push("search.include_domains (required for topic watches)");
+                            }
+                            if idem_key.is_empty()
+                                || body["metadata"]["research_gateway_create"]
+                                    != serde_json::json!(idem_key)
+                            {
+                                unsupported.push("Idempotency-Key + metadata.research_gateway_create");
+                            }
+                            if !unsupported.is_empty() {
+                                return (
+                                    axum::http::StatusCode::BAD_REQUEST,
+                                    axum::Json(serde_json::json!({
+                                        "message": format!(
+                                            "monitor_option_not_supported: {} not a supported field",
+                                            unsupported.join("; ")
+                                        )
+                                    })),
+                                );
+                            }
+
+                            if let Some(existing_id) = create_keys
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&idem_key)
+                                .cloned()
+                            {
+                                let existing = monitors
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .iter()
+                                    .find(|m| m["id"] == serde_json::json!(existing_id))
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        serde_json::json!({
+                                            "id": existing_id,
+                                            "type": body["type"],
+                                            "status": "active",
+                                            "metadata": body["metadata"],
+                                        })
+                                    });
+                                return (
+                                    axum::http::StatusCode::OK,
+                                    axum::Json(existing),
+                                );
+                            }
+
+                            let n = create_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                            let monitor = serde_json::json!({
+                                "id": format!("mon_mock_{}", n),
+                                "name": body["name"],
+                                "type": body["type"],
+                                "status": "active",
+                                "metadata": body["metadata"],
+                            });
+                            let monitor_id = monitor["id"].as_str().unwrap().to_string();
+                            monitors
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(monitor.clone());
+                            create_keys
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(idem_key, monitor_id);
+                            (axum::http::StatusCode::CREATED, axum::Json(monitor))
+                        }
+                    },
+                )
+                .get(
+                    move |axum::extract::Query(params): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| {
+                        let monitors = monitors.clone();
+                        async move {
+                            let wanted = params.get("metadata[research_gateway_create]");
+                            let data = monitors
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .iter()
+                                .filter(|m| {
+                                    wanted.is_none_or(|key| {
+                                        m["metadata"]["research_gateway_create"]
+                                            == serde_json::json!(key)
+                                    })
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            axum::Json(serde_json::json!({"data": data, "has_more": false}))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/v1/monitors/{id}",
+                axum::routing::delete(move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    let deletes = delete_counter.clone();
+                    let monitors = monitor_rows_for_delete.clone();
+                    async move {
+                        let mut rows = monitors.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(position) = rows
+                            .iter()
+                            .position(|m| m["id"] == serde_json::json!(id))
+                        else {
+                            return axum::http::StatusCode::NOT_FOUND;
+                        };
+                        deletes.fetch_add(1, Ordering::SeqCst);
+                        let name = rows[position]["name"].as_str().unwrap_or_default();
+                        if name.contains("delete-error") {
+                            return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+                        }
+                        if name.contains("delete-rate") {
+                            return axum::http::StatusCode::TOO_MANY_REQUESTS;
+                        }
+                        rows.remove(position);
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                })
+                .patch(
+                    move |axum::extract::Path(id): axum::extract::Path<String>,
+                          axum::Json(body): axum::Json<serde_json::Value>| {
+                        let pauses = pause_counter.clone();
+                        let monitors = monitor_rows_for_patch.clone();
+                        async move {
+                            if body["status"] != serde_json::json!("paused") {
+                                return (
+                                    axum::http::StatusCode::BAD_REQUEST,
+                                    axum::Json(serde_json::json!({"message":"unsupported status"})),
+                                );
+                            }
+                            pauses.fetch_add(1, Ordering::SeqCst);
+                            let mut rows = monitors.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(row) = rows.iter_mut().find(|m| m["id"] == serde_json::json!(id)) {
+                                row["status"] = serde_json::json!("paused");
+                                return (axum::http::StatusCode::OK, axum::Json(row.clone()));
+                            }
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(serde_json::json!({"id": id, "status": "paused"})),
+                            )
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/v1/monitors/{id}/versions",
+                axum::routing::get(mock_versions),
+            )
+            .route(
+                "/v1/monitors/{id}/results",
+                axum::routing::get(mock_results),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{}", addr), deletes, creates, pauses)
+    }
+
+    async fn spawn_test_app_with_provider(
+        provider_base: String,
+    ) -> (String, String, Arc<AppState>) {
+        spawn_test_app_with_provider_enforcement(provider_base, false).await
+    }
+
+    async fn spawn_test_app_with_provider_enforcement(
+        provider_base: String,
+        enforce_public_targets: bool,
+    ) -> (String, String, Arc<AppState>) {
+        let (app, state, key) = test_app_with_search_enforcement(
+            Arc::new(aisa::AisaClient::new(
+                String::new(),
+                "https://api.aisa.one".to_string(),
+                "/search".to_string(),
+                aisa::AISA_DEFAULT_MAX_CALL_USD,
+                aisa::AISA_DEFAULT_AGENT_DAILY_CAP,
+            )),
+            Arc::new(upstream::SearchProviderClient::new(
+                provider_base,
+                String::new(),
+                "test-provider-key".to_string(),
+            )),
+            enforce_public_targets,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{}", addr), key, state)
+    }
+
+    #[tokio::test]
+    async fn extract_company_preset_fills_fields_with_evidence_and_marks_a_failed_url() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/extract", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "profile": "company",
+                "urls": ["https://rival.example/pricing", "https://dead.example/x"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(uuid::Uuid::parse_str(body["request_id"].as_str().unwrap()).is_ok());
+        assert_eq!(body["profile"], serde_json::json!("company"));
+        assert_eq!(body["ok"], serde_json::json!(1));
+        assert_eq!(body["failed"], serde_json::json!(1));
+        assert_eq!(body["profiles"].as_array().unwrap().len(), 2);
+
+        let good = &body["profiles"][0];
+        // One preset field (headquarters) is unanswered, so the row is
+        // partial: "ok" means every field was answered.
+        assert_eq!(good["status"], serde_json::json!("partial"));
+        let evidence_id = good["evidence_id"].as_str().unwrap();
+        assert!(evidence_id.starts_with("ev_"));
+        let fields = good["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 8);
+        for field in fields {
+            assert_eq!(
+                field["evidence_id"], good["evidence_id"],
+                "every field cites its capture"
+            );
+        }
+        let name = fields
+            .iter()
+            .find(|f| f["name"] == serde_json::json!("name"))
+            .unwrap();
+        assert_eq!(name["value"], serde_json::json!("Rival"));
+        assert_eq!(name["empty"], serde_json::json!(false));
+        let hq = fields
+            .iter()
+            .find(|f| f["name"] == serde_json::json!("headquarters"))
+            .unwrap();
+        assert_eq!(hq["empty"], serde_json::json!(true));
+        assert!(hq["value"].is_null());
+
+        let bad = &body["profiles"][1];
+        assert_eq!(bad["status"], serde_json::json!("failed"));
+        assert_eq!(bad["error"]["code"], serde_json::json!("page_not_found"));
+        assert!(bad["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no longer exists"));
+        assert!(bad["evidence_id"].is_null());
+        let good_names: std::collections::BTreeSet<_> = good["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        let bad_fields = bad["fields"].as_array().unwrap();
+        let bad_names: std::collections::BTreeSet<_> = bad_fields
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(bad_names, good_names);
+        assert!(bad_fields
+            .iter()
+            .all(|f| f["empty"] == serde_json::json!(true) && f["value"].is_null()));
+
+        // The capture is readable evidence, scoped to the caller.
+        assert!(state
+            .store
+            .evidence_get_scoped("tester", evidence_id)
+            .is_some());
+        let stored = state
+            .store
+            .profile_get("tester", good["profile_id"].as_str().unwrap())
+            .expect("profile stored");
+        assert_eq!(stored.url, "https://rival.example/pricing");
+        assert_eq!(stored.profile_kind, "company");
+    }
+
+    /// An indexed provider rejection preserves the bad URL's row even when
+    /// the shared limiter refuses the retry: remaining URLs become explicit
+    /// rate-limited rows instead of disappearing into a batch-wide 429.
+    #[tokio::test]
+    async fn extract_retry_limit_returns_per_url_failures() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, state) = spawn_test_app_with_provider(provider).await;
+        for _ in 0..4 {
+            assert!(state
+                .limits
+                .check_search_global(auth::SearchEndpoint::Fetch)
+                .is_none());
+        }
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/extract", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "profile": "company",
+                "urls": ["https://private-index.example/", "https://alt.example/"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let rows = body["profiles"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["status"], serde_json::json!("failed"));
+        assert_eq!(
+            rows[0]["error"]["code"],
+            serde_json::json!("private_url_not_allowed")
+        );
+        assert_eq!(rows[1]["status"], serde_json::json!("failed"));
+        assert_eq!(rows[1]["error"]["code"], serde_json::json!("rate_limited"));
+    }
+
+    #[tokio::test]
+    async fn extract_custom_schema_returns_only_the_requested_field() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/extract", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "urls": ["https://alt.example/"],
+                "schema": {
+                    "type": "object",
+                    "properties": {"price": {"type": ["string", "null"], "description": "monthly price"}}
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["profile"], serde_json::json!("custom"));
+        let fields = body["profiles"][0]["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0]["name"], serde_json::json!("price"));
+        assert_eq!(fields[0]["value"], serde_json::json!("$499"));
+
+        // A preset plus a schema is ambiguous and refused before any call.
+        let resp = client
+            .post(format!("{}/v1/research/extract", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "profile": "company",
+                "urls": ["https://alt.example/"],
+                "schema": {"type": "object", "properties": {"a": {"type": "string"}}}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], serde_json::json!("bad_input"));
+    }
+
+    #[tokio::test]
+    async fn profiles_compare_lines_two_profiles_with_per_cell_evidence() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/extract", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "profile": "company",
+                "urls": ["https://rival.example/pricing", "https://alt.example/"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let extracted: serde_json::Value = resp.json().await.unwrap();
+        let a = extracted["profiles"][0]["profile_id"].as_str().unwrap();
+        let b = extracted["profiles"][1]["profile_id"].as_str().unwrap();
+
+        let resp = client
+            .get(format!(
+                "{}/v1/research/profiles/compare?ids={},{}",
+                base, a, b
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let matrix: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(matrix["profiles"].as_array().unwrap().len(), 2);
+        assert_eq!(matrix["rows"].as_array().unwrap().len(), 8);
+        let hq = matrix["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["field"] == serde_json::json!("headquarters"))
+            .unwrap();
+        assert_eq!(hq["cells"][0]["empty"], serde_json::json!(true));
+        assert_eq!(
+            hq["cells"][1]["value"],
+            serde_json::json!("Berlin, Germany")
+        );
+        for (idx, cell) in hq["cells"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(
+                cell["evidence_id"].as_str().unwrap(),
+                extracted["profiles"][idx]["evidence_id"].as_str().unwrap()
+            );
+        }
+        let name_row = matrix["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["field"] == serde_json::json!("name"))
+            .unwrap();
+        for (idx, cell) in name_row["cells"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(
+                cell["evidence_id"].as_str().unwrap(),
+                extracted["profiles"][idx]["evidence_id"].as_str().unwrap(),
+                "each populated name cell must cite its own URL capture"
+            );
+        }
+        assert!(matrix["empty_cells"].as_u64().unwrap() >= 1);
+
+        // One id is not a comparison.
+        let resp = client
+            .get(format!("{}/v1/research/profiles/compare?ids={}", base, a))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // An unknown id is a 404, not a silent empty column.
+        let resp = client
+            .get(format!(
+                "{}/v1/research/profiles/compare?ids={},prof_missing",
+                base, a
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    /// Inconclusive DNS during pending-watch recovery is not a confirmed
+    /// target-policy violation: it must neither delete provider history nor
+    /// block unrelated watch creates. The pending operation stays recoverable.
+    #[tokio::test]
+    async fn unresolvable_pending_watch_stays_recoverable_without_blocking_creates() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, state) = spawn_test_app_with_provider_enforcement(provider, true).await;
+        let pending_key = "rgw-test-unresolvable-pending";
+        let target = "https://definitely-unresolvable.invalid/";
+        let pending_body = serde_json::json!({
+            "type": "page",
+            "name": "unresolvable page",
+            "page": {
+                "url": target,
+                "watch_for": "text",
+                "sensitivity": "meaningful"
+            },
+            "schedule": {"type": "interval", "value": "6h"},
+            "metadata": {"research_gateway_create": pending_key}
+        });
+        let pending_spec = serde_json::json!({
+            "kind": "page",
+            "target": target,
+            "interval": "6h",
+            "name": "unresolvable page",
+            "watch_for": "text",
+            "sensitivity": "meaningful",
+            "min_importance": 3
+        });
+        state
+            .store
+            .watch_pending_get_or_put(
+                "tester",
+                "logical-unresolvable-pending",
+                pending_key,
+                &pending_body.to_string(),
+                &pending_spec.to_string(),
+            )
+            .expect("pending create row");
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://93.184.216.34/"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(state
+            .store
+            .watch_pending_list("tester")
+            .iter()
+            .any(|p| p.idempotency_key == pending_key));
+        assert!(state.store.watch_orphan_list("tester").is_empty());
+    }
+
+    /// A 5xx delete response is not proof that the provider refused the
+    /// delete: the local row must stay `deleting` so a retry can confirm 404.
+    #[tokio::test]
+    async fn ambiguous_provider_delete_error_keeps_watch_deleting() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://delete-error.example/pricing",
+                "name": "delete-error watch"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let created: serde_json::Value = resp.json().await.unwrap();
+        let id = created["watch"]["watch_id"].as_str().unwrap();
+
+        let resp = client
+            .delete(format!("{}/v1/research/watch/{}", base, id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+
+        let resp = client
+            .get(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let listed: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            listed["watches"][0]["status"],
+            serde_json::json!("deleting")
+        );
+    }
+
+    /// A provider 429 refuses the DELETE without accepting it: the local
+    /// watch returns to its prior active state instead of sticking deleting.
+    #[tokio::test]
+    async fn rate_limited_provider_delete_restores_active_watch() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://delete-rate.example/pricing",
+                "name": "delete-rate watch"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let created: serde_json::Value = resp.json().await.unwrap();
+        let id = created["watch"]["watch_id"].as_str().unwrap();
+
+        let resp = client
+            .delete(format!("{}/v1/research/watch/{}", base, id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+        let resp = client
+            .get(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let listed: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(listed["watches"][0]["status"], serde_json::json!("active"));
+    }
+
+    /// A pending create whose target snapshot is corrupt must not be
+    /// replayed: without the snapshot the gateway cannot validate the target.
+    #[tokio::test]
+    async fn corrupt_pending_snapshot_is_not_replayed() {
+        let (provider, creates) = spawn_mock_compare_provider_capturing_creates().await;
+        let (base, key, state) = spawn_test_app_with_provider(provider).await;
+        let pending_key = "rgw-test-corrupt-spec";
+        let pending_body = serde_json::json!({
+            "type": "page",
+            "name": "corrupt pending",
+            "page": {"url": "https://corrupt.example/", "sensitivity": "meaningful"},
+            "schedule": {"type": "interval", "value": "6h"},
+            "metadata": {"research_gateway_create": pending_key}
+        });
+        state
+            .store
+            .watch_pending_get_or_put(
+                "tester",
+                "logical-corrupt-spec",
+                pending_key,
+                &pending_body.to_string(),
+                "not-json",
+            )
+            .expect("pending create row");
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://unrelated.example/pricing"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            creates.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            1,
+            "only the unrelated create may reach the provider"
+        );
+        assert!(state.store.watch_pending_list("tester").is_empty());
+    }
+
+    /// Regression for the original lost-response case: the provider already
+    /// has a monitor tagged with the pending operation key. Recovery must
+    /// adopt that monitor rather than creating a duplicate.
+    #[tokio::test]
+    async fn pending_recovery_adopts_the_monitor_created_before_the_lost_response() {
+        let (provider, creates) = spawn_mock_compare_provider_capturing_creates().await;
+        let pending_key = "rgw-test-lost-create-response";
+        let pending_body = serde_json::json!({
+            "type": "page",
+            "name": "lost response watch",
+            "page": {"url": "https://lost.example/pricing", "sensitivity": "meaningful"},
+            "schedule": {"type": "interval", "value": "6h"},
+            "metadata": {"research_gateway_create": pending_key}
+        });
+        reqwest::Client::new()
+            .post(format!("{}/v1/monitors", provider))
+            .header("Idempotency-Key", pending_key)
+            .json(&pending_body)
+            .send()
+            .await
+            .unwrap();
+
+        let (base, key, state) = spawn_test_app_with_provider(provider.clone()).await;
+        let pending_spec = serde_json::json!({
+            "kind": "page",
+            "target": "https://lost.example/pricing",
+            "interval": "6h",
+            "name": "lost response watch",
+            "watch_for": null,
+            "sensitivity": "meaningful",
+            "min_importance": 3
+        });
+        state
+            .store
+            .watch_pending_get_or_put(
+                "tester",
+                "logical-lost-response",
+                pending_key,
+                &pending_body.to_string(),
+                &pending_spec.to_string(),
+            )
+            .expect("pending create row");
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://unrelated.example/pricing"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let resp = client
+            .get(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let listed: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(listed["count"], serde_json::json!(2));
+        let monitors: serde_json::Value = client
+            .get(format!("{}/v1/monitors", provider))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rows = monitors["data"].as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "recovery must not duplicate the lost monitor"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(
+                    |m| m["metadata"]["research_gateway_create"] == serde_json::json!(pending_key)
+                )
+                .count(),
+            1
+        );
+        assert!(state.store.watch_pending_list("tester").is_empty());
+        assert_eq!(
+            creates.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            2,
+            "only the original provider create and the unrelated create may be sent"
+        );
+    }
+
+    /// A negative metadata lookup does not prove that an earlier create will
+    /// never finish. Recovery must retain the operation key so the late monitor
+    /// can still be found and cleaned when its target violates target policy.
+    #[tokio::test]
+    async fn late_policy_violating_monitor_is_cleaned_after_negative_recovery_lookup() {
+        let (provider, _creates) = spawn_mock_compare_provider_capturing_creates().await;
+        let (base, key, state) =
+            spawn_test_app_with_provider_enforcement(provider.clone(), true).await;
+        let pending_key = "rgw-test-late-policy-monitor";
+        let target = "https://127.0.0.1/";
+        let pending_body = serde_json::json!({
+            "type": "page",
+            "name": "late policy monitor",
+            "page": {"url": target, "sensitivity": "meaningful"},
+            "schedule": {"type": "interval", "value": "6h"},
+            "metadata": {"research_gateway_create": pending_key}
+        });
+        let pending_spec = serde_json::json!({
+            "kind": "page",
+            "target": target,
+            "interval": "6h",
+            "name": "late policy monitor",
+            "watch_for": null,
+            "sensitivity": "meaningful",
+            "min_importance": 3
+        });
+        state
+            .store
+            .watch_pending_get_or_put(
+                "tester",
+                "logical-late-policy-monitor",
+                pending_key,
+                &pending_body.to_string(),
+                &pending_spec.to_string(),
+            )
+            .expect("pending create row");
+
+        let client = reqwest::Client::new();
+        for path in ["/first", "/second"] {
+            let resp = client
+                .post(format!("{}/v1/research/watch", base))
+                .bearer_auth(&key)
+                .json(&serde_json::json!({
+                    "kind": "page",
+                    "url": format!("https://93.184.216.34{}", path)
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            if path == "/first" {
+                assert!(state
+                    .store
+                    .watch_pending_list("tester")
+                    .iter()
+                    .any(|p| p.idempotency_key == pending_key));
+
+                // The original provider POST completes only after the first
+                // recovery pass already saw an empty metadata lookup.
+                let resp = reqwest::Client::new()
+                    .post(format!("{}/v1/monitors", provider))
+                    .header("Idempotency-Key", pending_key)
+                    .json(&pending_body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+            }
+        }
+
+        assert!(state.store.watch_pending_list("tester").is_empty());
+        let monitors: serde_json::Value = client
+            .get(format!("{}/v1/monitors", provider))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!monitors["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["metadata"]["research_gateway_create"] == serde_json::json!(pending_key)));
+    }
+
+    /// A watch the local store refuses (cap reached) must not leave the
+    /// upstream monitor behind: the create call deletes it before returning.
+    /// The provider can reject the whole fetch call with a target error
+    /// instead of returning a per-URL row. That target refusal belongs on the
+    /// affected profile, not as a gateway-wide upstream failure.
+    #[tokio::test]
+    async fn extract_turns_a_whole_call_target_rejection_into_a_failed_profile() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/extract", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "profile": "company",
+                "urls": ["https://blocked.example/pricing"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["profiles"][0]["error"]["code"],
+            serde_json::json!("target_blocked")
+        );
+        assert_eq!(body["profiles"][0]["status"], serde_json::json!("failed"));
+    }
+
+    /// Target enforcement rejects only the unsafe URL. The approved URL in
+    /// the same batch still reaches the provider and becomes a profile.
+    #[tokio::test]
+    async fn extract_enforces_targets_per_url_without_blocking_the_batch() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, state) = spawn_test_app_with_provider_enforcement(provider, true).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/extract", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "profile": "company",
+                "urls": ["https://8.8.8.8/", "http://127.0.0.1:9/"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["ok"], serde_json::json!(1));
+        assert_eq!(body["failed"], serde_json::json!(1));
+        assert_eq!(body["profiles"][0]["status"], serde_json::json!("partial"));
+        assert_eq!(
+            body["profiles"][1]["error"]["code"],
+            serde_json::json!("target_not_public")
+        );
+        let failed_id = body["profiles"][1]["profile_id"].as_str().unwrap();
+        assert!(state.store.profile_get("tester", failed_id).is_some());
+    }
+
+    /// Re-fetching the same requested URL can redirect somewhere new. The
+    /// evidence key must separate those captures even when the markdown is
+    /// byte-identical; otherwise the first profile starts citing the second
+    /// destination after dedup refresh.
+    #[tokio::test]
+    async fn evidence_identity_includes_the_final_url_after_redirects() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+        let mut evidence_ids = Vec::new();
+        for _ in 0..2 {
+            let resp = client
+                .post(format!("{}/v1/research/extract", base))
+                .bearer_auth(&key)
+                .json(&serde_json::json!({
+                    "profile": "company",
+                    "urls": ["https://redir-single.example/"]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let extracted: serde_json::Value = resp.json().await.unwrap();
+            evidence_ids.push(
+                extracted["profiles"][0]["evidence_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        assert_ne!(evidence_ids[0], evidence_ids[1]);
+        let first = state.store.evidence_get(&evidence_ids[0]).unwrap();
+        let second = state.store.evidence_get(&evidence_ids[1]).unwrap();
+        assert_eq!(
+            first.final_url.as_deref(),
+            Some("https://cdn.example/alpha")
+        );
+        assert_eq!(
+            second.final_url.as_deref(),
+            Some("https://cdn.example/beta")
+        );
+    }
+
+    /// A pending create row is how the gateway recovers when the original
+    /// provider create outcome was uncertain. A later watch request sweeps it:
+    /// the pending request is fulfilled and its pending marker is removed.
+    #[tokio::test]
+    async fn a_later_watch_create_resolves_an_uncertain_pending_create() {
+        let (provider, creates) = spawn_mock_compare_provider_capturing_creates().await;
+        let (base, key, state) = spawn_test_app_with_provider(provider).await;
+        let pending_key = "rgw-test-pending-create";
+        let pending_body = serde_json::json!({
+            "type": "page",
+            "name": "old.example pricing",
+            "page": {
+                "url": "https://old.example/pricing",
+                "watch_for": "text",
+                "sensitivity": "meaningful"
+            },
+            "schedule": {"type": "interval", "value": "6h"},
+            "metadata": {"research_gateway_create": pending_key}
+        });
+        let pending_spec = serde_json::json!({
+            "kind": "page",
+            "target": "https://old.example/pricing",
+            "interval": "6h",
+            "name": "old.example pricing",
+            "watch_for": "text",
+            "sensitivity": "meaningful",
+            "min_importance": 3
+        });
+        state
+            .store
+            .watch_pending_get_or_put(
+                "tester",
+                "logical-old-pending",
+                pending_key,
+                &pending_body.to_string(),
+                &pending_spec.to_string(),
+            )
+            .expect("pending create row");
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://new.example/pricing"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let resp = client
+            .get(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let listed: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            listed["count"],
+            serde_json::json!(2),
+            "the recovered pending watch and the new watch must both be stored"
+        );
+        assert_eq!(
+            creates.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            2,
+            "one create belongs to the recovered pending watch and one to the new watch"
+        );
+        assert!(
+            state.store.watch_pending_list("tester").is_empty(),
+            "successfully recovered creates must drop their pending markers"
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_create_cleans_up_the_monitor_when_the_store_refuses() {
+        let (provider, deletes, _creates, _pauses) =
+            spawn_mock_compare_provider_counting_deletes().await;
+        let (base, key, state) = spawn_test_app_with_provider(provider.clone()).await;
+        for i in 0..store::WATCH_CAP_PER_WORKSPACE {
+            state
+                .store
+                .watch_put(
+                    "tester",
+                    "page",
+                    &format!("https://fill{}.example/pricing", i),
+                    &format!("logical-fill-{}", i),
+                    None,
+                    None,
+                    None,
+                    "6h",
+                    3,
+                    &format!("mon_fill_{}", i),
+                    "active",
+                )
+                .expect("fill watch");
+        }
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://rival.example/pricing"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], serde_json::json!("conflict"));
+        assert_eq!(
+            deletes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the orphaned upstream monitor must be deleted"
+        );
+        let monitors: serde_json::Value = client
+            .get(format!("{}/v1/monitors", provider))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !monitors["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == serde_json::json!("mon_mock_1")),
+            "cleanup must remove the monitor created by the refused watch"
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_page_round_trip_lists_changes_once_and_deletes() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider.clone()).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "page",
+                "url": "https://rival.example/pricing",
+                "interval": "1h",
+                "sensitivity": "any"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let watch = &body["watch"];
+        let watch_id = watch["watch_id"].as_str().unwrap();
+        assert!(watch_id.starts_with("watch_"));
+        assert_eq!(watch["kind"], serde_json::json!("page"));
+        assert_eq!(watch["interval"], serde_json::json!("1h"));
+        assert_eq!(watch["sensitivity"], serde_json::json!("any"));
+        assert_eq!(watch["status"], serde_json::json!("active"));
+        let monitor_id = watch["monitor_id"].as_str().unwrap().to_string();
+        assert!(monitor_id.starts_with("mon_"));
+
+        let resp = client
+            .get(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let listed: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(listed["count"], serde_json::json!(1));
+        assert_eq!(
+            listed["watches"][0]["watch_id"],
+            serde_json::json!(watch_id)
+        );
+
+        let resp = client
+            .get(format!(
+                "{}/v1/research/watch/{}/changes?limit=2",
+                base, watch_id
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let first: serde_json::Value = resp.json().await.unwrap();
+        let changes = first["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0]["version"], serde_json::json!(2));
+        let first_evidence = changes[0]["evidence_id"].as_str().unwrap().to_string();
+        assert!(first_evidence.starts_with("ev_"));
+        assert!(changes[0]["diff"].is_object());
+
+        // A second call re-serves the same evidence ids (no duplicates).
+        let resp = client
+            .get(format!(
+                "{}/v1/research/watch/{}/changes?limit=2",
+                base, watch_id
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let second: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            second["changes"][0]["evidence_id"].as_str().unwrap(),
+            first_evidence
+        );
+
+        let resp = client
+            .delete(format!("{}/v1/research/watch/{}", base, watch_id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["deleted"], serde_json::json!(true));
+
+        let resp = client
+            .get(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        let listed: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(listed["count"], serde_json::json!(0));
+        let monitors: serde_json::Value = client
+            .get(format!("{}/v1/monitors", provider))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !monitors["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == serde_json::json!(monitor_id)),
+            "the created provider monitor must be deleted"
+        );
+
+        // Deleting twice is a 404.
+        let resp = client
+            .delete(format!("{}/v1/research/watch/{}", base, watch_id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn watch_topic_honours_the_importance_floor() {
+        let (provider, creates) = spawn_mock_compare_provider_capturing_creates().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "topic",
+                "query": "ai agent platform",
+                "domains": ["rival.example"],
+                "min_importance": 4
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let watch_id = body["watch"]["watch_id"].as_str().unwrap();
+        assert_eq!(body["watch"]["min_importance"], serde_json::json!(4));
+        assert_eq!(body["watch"]["interval"], serde_json::json!("12h"));
+
+        // The domain filter has to reach the provider: the mock only
+        // rejects the wrong field name, so assert the value itself.
+        let sent = creates.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(sent.len(), 1, "one monitor was created");
+        assert_eq!(
+            sent[0]["search"]["include_domains"],
+            serde_json::json!(["rival.example"]),
+            "the topic domain filter must be serialized as search.include_domains"
+        );
+        assert_eq!(
+            sent[0]["_received_idempotency_key"], sent[0]["metadata"]["research_gateway_create"],
+            "the provider idempotency key must also be discoverable in monitor metadata"
+        );
+
+        // Repeating the exact same create returns the existing watch without
+        // spending another upstream monitor-create call.
+        let resp = client
+            .post(format!("{}/v1/research/watch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "kind": "topic",
+                "query": "ai agent platform",
+                "domains": ["rival.example"],
+                "min_importance": 4
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let repeat: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(repeat["watch"]["watch_id"], serde_json::json!(watch_id));
+        assert_eq!(
+            creates.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            1,
+            "an identical watch create must be idempotent"
+        );
+
+        let resp = client
+            .get(format!("{}/v1/research/watch/{}/changes", base, watch_id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let changes: serde_json::Value = resp.json().await.unwrap();
+        let rows = changes["changes"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "importance floor 4 keeps only the launch");
+        assert_eq!(
+            rows[0]["url"],
+            serde_json::json!("https://rival.example/blog/agents")
+        );
+        assert_eq!(rows[0]["importance"], serde_json::json!(5));
+        assert!(rows[0]["evidence_id"].as_str().unwrap().starts_with("ev_"));
+    }
+
+    /// Logical watch identity includes the provider-visible domain filter
+    /// and the local importance floor. A fresh create after deletion gets a
+    /// fresh provider idempotency key, so the provider cannot replay the
+    /// deleted monitor's original create response.
+    #[tokio::test]
+    async fn watch_identity_tracks_filters_and_recreation_gets_a_fresh_key() {
+        let (provider, creates) = spawn_mock_compare_provider_capturing_creates().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+        let original = serde_json::json!({
+            "kind": "topic",
+            "query": "agent platform",
+            "domains": ["alpha.example"],
+            "min_importance": 3
+        });
+        let create = |payload: serde_json::Value| {
+            let client = client.clone();
+            let base = base.clone();
+            let key = key.clone();
+            async move {
+                client
+                    .post(format!("{}/v1/research/watch", base))
+                    .bearer_auth(key)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let first_resp = create(original.clone()).await;
+        assert_eq!(first_resp.status(), reqwest::StatusCode::OK);
+        let first: serde_json::Value = first_resp.json().await.unwrap();
+        let first_id = first["watch"]["watch_id"].as_str().unwrap().to_string();
+        let first_key = creates.lock().unwrap_or_else(|e| e.into_inner())[0]
+            ["_received_idempotency_key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let repeat = create(original.clone()).await;
+        let repeat: serde_json::Value = repeat.json().await.unwrap();
+        assert_eq!(repeat["watch"]["watch_id"], serde_json::json!(first_id));
+        assert_eq!(creates.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+
+        let mut floor = original.clone();
+        floor["min_importance"] = serde_json::json!(4);
+        let floor_resp = create(floor).await;
+        assert_eq!(floor_resp.status(), reqwest::StatusCode::OK);
+        let floor_body: serde_json::Value = floor_resp.json().await.unwrap();
+        let floor_id = floor_body["watch"]["watch_id"].as_str().unwrap();
+        assert_ne!(floor_id, first_id);
+        assert_eq!(creates.lock().unwrap_or_else(|e| e.into_inner()).len(), 2);
+
+        let mut domains = original.clone();
+        domains["domains"] = serde_json::json!(["beta.example"]);
+        let domain_resp = create(domains).await;
+        assert_eq!(domain_resp.status(), reqwest::StatusCode::OK);
+        let domain_body: serde_json::Value = domain_resp.json().await.unwrap();
+        let domain_id = domain_body["watch"]["watch_id"].as_str().unwrap();
+        assert_ne!(domain_id, first_id);
+        assert_eq!(creates.lock().unwrap_or_else(|e| e.into_inner()).len(), 3);
+
+        let resp = client
+            .delete(format!("{}/v1/research/watch/{}", base, first_id))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let recreated_resp = create(original).await;
+        assert_eq!(recreated_resp.status(), reqwest::StatusCode::OK);
+        let recreated: serde_json::Value = recreated_resp.json().await.unwrap();
+        assert_ne!(recreated["watch"]["watch_id"], serde_json::json!(first_id));
+        let sent = creates.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(sent.len(), 4);
+        let recreated_key = sent[3]["_received_idempotency_key"].as_str().unwrap();
+        assert_ne!(recreated_key, first_key);
+    }
+
+    /// Migration-paused legacy monitors are paused upstream, not deleted:
+    /// their provider-side history remains available while duplicate polling stops.
+    #[tokio::test]
+    async fn legacy_pause_sweeper_pauses_without_deleting() {
+        let (provider, deletes, _creates, pauses) =
+            spawn_mock_compare_provider_counting_deletes().await;
+        let store = store::Store::open(":memory:").unwrap();
+        let row = store
+            .watch_put(
+                "tester",
+                "page",
+                "https://rival.example/pricing",
+                "dup-key-legacy-watch-dup",
+                None,
+                None,
+                None,
+                "6h",
+                3,
+                "mon_legacy",
+                "active",
+            )
+            .unwrap();
+        store
+            .watch_pause_pending_put("tester", &row.id, "mon_legacy")
+            .unwrap();
+        let client = upstream::SearchProviderClient::new(
+            provider,
+            String::new(),
+            "test-provider-key".to_string(),
+        );
+        compare::sweep_legacy_watch_pauses(&client, &store).await;
+        assert_eq!(pauses.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(deletes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(store.watch_pause_pending_list().is_empty());
+        assert_eq!(store.watch_get("tester", &row.id).unwrap().status, "paused");
+    }
+
+    #[tokio::test]
+    async fn watch_rejects_short_intervals_and_unknown_kinds() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        for payload in [
+            serde_json::json!({"kind": "page", "url": "https://rival.example", "interval": "5m"}),
+            serde_json::json!({"kind": "repo", "url": "https://rival.example"}),
+            serde_json::json!({"kind": "page"}),
+            serde_json::json!({"kind": "topic", "query": ""}),
+        ] {
+            let resp = client
+                .post(format!("{}/v1/research/watch", base))
+                .bearer_auth(&key)
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "payload {} must be refused",
+                payload
+            );
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(body["error"]["code"], serde_json::json!("bad_input"));
+        }
+    }
+
+    #[tokio::test]
+    async fn extract_needs_a_profile_and_rejects_unknown_presets() {
+        let provider = spawn_mock_compare_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider).await;
+        let client = reqwest::Client::new();
+
+        for payload in [
+            serde_json::json!({"urls": ["https://rival.example"]}),
+            serde_json::json!({"profile": "startup", "urls": ["https://rival.example"]}),
+            serde_json::json!({"profile": "custom", "urls": ["https://rival.example"]}),
+            serde_json::json!({"profile": "company", "urls": []}),
+        ] {
+            let resp = client
+                .post(format!("{}/v1/research/extract", base))
+                .bearer_auth(&key)
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "payload {} must be refused",
+                payload
+            );
+        }
     }
 }

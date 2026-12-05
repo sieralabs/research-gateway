@@ -657,7 +657,7 @@ pub async fn map(deps: &Deps<'_>, req: &MapRequest) -> Result<MapOutcome, CoreEr
             ));
         }
         UpstreamOutcome::Timeout => return Err(CoreError::timeout("firecrawl map timed out")),
-        UpstreamOutcome::Status { status } => {
+        UpstreamOutcome::Status { status, .. } => {
             return Err(CoreError::upstream(format!(
                 "firecrawl map returned status {}",
                 status
