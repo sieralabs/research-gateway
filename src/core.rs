@@ -2287,6 +2287,22 @@ struct BatchDefaults {
     max_chars: Option<u32>,
 }
 
+/// A mixed batch should not consume the whole per-second provider budget
+/// and then fail its own remaining operations. Only the gateway's internal
+/// search-provider budget is paced here; upstream 429s and Firecrawl limits
+/// still surface to the caller unchanged.
+fn batch_provider_budget_retry(err: &CoreError) -> Option<u64> {
+    match err {
+        CoreError::RateLimited {
+            message,
+            retry_after_s,
+        } if message.starts_with("search provider global rate limit exceeded") => {
+            Some(retry_after_s.unwrap_or(1).clamp(1, 2))
+        }
+        _ => None,
+    }
+}
+
 async fn run_batch_item(
     deps: &Deps<'_>,
     index: usize,
@@ -2333,7 +2349,19 @@ async fn run_batch_item(
             snippet_max_length: item.snippet_max_length,
             sort: item.sort,
         };
-        return match search(deps, &req).await {
+        let mut retries = 0u8;
+        let result = loop {
+            let result = search(deps, &req).await;
+            match result {
+                Err(err) if retries < 3 && batch_provider_budget_retry(&err).is_some() => {
+                    let delay = batch_provider_budget_retry(&err).unwrap_or(1);
+                    retries += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                }
+                other => break other,
+            }
+        };
+        return match result {
             Ok(outcome) => BatchItemOutcome {
                 index,
                 kind: "search".into(),
@@ -2364,7 +2392,19 @@ async fn run_batch_item(
         offset: item.offset.unwrap_or(defaults.offset),
         max_chars: item.max_chars.or(defaults.max_chars),
     };
-    match fetch(deps, &req).await {
+    let mut retries = 0u8;
+    let result = loop {
+        let result = fetch(deps, &req).await;
+        match result {
+            Err(err) if retries < 3 && batch_provider_budget_retry(&err).is_some() => {
+                let delay = batch_provider_budget_retry(&err).unwrap_or(1);
+                retries += 1;
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            }
+            other => break other,
+        }
+    };
+    match result {
         Ok(outcome) => BatchItemOutcome {
             index,
             kind: "fetch".into(),

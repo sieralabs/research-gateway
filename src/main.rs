@@ -5958,6 +5958,39 @@ Both redirect destinations serve these words.",
     }
 
     #[tokio::test]
+    async fn mixed_batch_paces_its_own_provider_budget_for_more_than_five_searches() {
+        let provider = spawn_feature_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider.base).await;
+        let started = std::time::Instant::now();
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1/research/batch", base))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "queries": ["q1", "q2", "q3", "q4", "q5", "q6"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["results"].as_array().unwrap().len(), 6);
+        assert!(
+            body["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["error"].is_null() && item["search"].is_object()),
+            "batch results: {}",
+            body
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "paced batch took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
     async fn mixed_batch_accepts_url_and_query_shorthand_up_to_twenty() {
         let provider = spawn_feature_provider().await;
         let target = spawn_raw_target().await;
