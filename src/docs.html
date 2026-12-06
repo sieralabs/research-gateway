@@ -124,9 +124,9 @@ that long before retrying.</p>
 
 <table>
   <tr><th>Limit</th><th>Value</th><th>Applies to</th></tr>
-  <tr><td>Maximum request body</td><td>65.536 bytes (64 KiB)</td><td>All JSON endpoints — EXCEPT <code>advisory/scan</code>: 2 MiB (2.097.152 bytes)</td></tr>
-  <tr><td>Maximum markdown/evidence</td><td>20.000 characters</td><td>Fetch results and manual <code>evidence</code> uploads (longer content is truncated, <code>truncated:true</code>)</td></tr>
-  <tr><td>Context per evidence in LLM prompt</td><td>2.000 characters</td><td><code>summarize</code>, <code>triage/draft</code> (per item, truncated before being sent to the model)</td></tr>
+  <tr><td>Maximum request body</td><td>65,536 bytes (64 KiB)</td><td>All JSON endpoints — EXCEPT <code>advisory/scan</code>: 2 MiB (2,097,152 bytes)</td></tr>
+  <tr><td>Maximum markdown/evidence</td><td>20,000 characters</td><td>Fetch results and manual <code>evidence</code> uploads (longer content is truncated, <code>truncated:true</code>)</td></tr>
+  <tr><td>Context per evidence in LLM prompt</td><td>2,000 characters</td><td><code>summarize</code>, <code>triage/draft</code> (per item, truncated before being sent to the model)</td></tr>
   <tr><td>Search results per call</td><td>default 5, maximum 10 (<code>limit</code>)</td><td><code>search</code>, <code>aisa/search</code></td></tr>
   <tr><td>Evidence rows per list/search</td><td>default 10, maximum 50 (<code>limit</code>)</td><td><code>GET evidence</code>, <code>evidence/search</code></td></tr>
   <tr><td>Evidence per LLM call</td><td>maximum 10 (<code>evidence_ids</code>)</td><td><code>summarize</code>; also total linked evidence in <code>triage/draft</code></td></tr>
@@ -134,7 +134,7 @@ that long before retrying.</p>
   <tr><td>Monitors per workspace</td><td>maximum 20</td><td><code>POST monitor</code> (409 when full); <code>check_interval_s</code> minimum 60 seconds</td></tr>
   <tr><td>Packages per scan</td><td>maximum 100</td><td><code>advisory/scan</code></td></tr>
   <tr><td>Advisory details per scan</td><td>maximum 50 vulns (sequential, 7-day cache)</td><td><code>advisory/scan</code> (the OSV detail-fetch part)</td></tr>
-  <tr><td>Fetch cache</td><td>TTL 24 hours (86.400 seconds)</td><td><code>fetch</code></td></tr>
+  <tr><td>Fetch cache</td><td>TTL 24 hours (86,400 seconds)</td><td><code>fetch</code></td></tr>
   <tr><td>Global search-provider rate</td><td>5 req/sec + 800 req/hour, per endpoint (search and fetch counted separately)</td><td><code>search</code>, <code>fetch</code> → 429 + <code>retry_after_s</code></td></tr>
   <tr><td>Firecrawl (fetch fallback)</td><td>5 scrapes/minute globally, maximum 2 concurrent</td><td><code>fetch</code></td></tr>
   <tr><td>Firecrawl credits</td><td>150/agent + 900 total per monthly cycle (UTC)</td><td>Accounting reference only — not a hard block; see <code>GET metrics</code></td></tr>
@@ -189,7 +189,7 @@ missing link is not proof that content beyond that boundary does not exist.</p>
   <tr><td>POST <code>/v1/research/fetch</code></td><td><code>{url, max_age_s?, links?, raw?, offset?, max_chars?}</code></td><td><code>{provider, url, final_url?, title?, markdown, truncated, cached, offset, max_chars, next_offset?, evidence_id?, request_id}</code>; with <code>raw:true</code>, content is instead <code>{body,status,headers}</code> and <code>markdown</code> is omitted</td></tr>
   <tr><td>GET <code>/v1/research/metrics</code></td><td>—</td><td>7-day route metrics + Firecrawl key status + per-agent credits</td></tr>
   <tr><td>GET <code>/v1/research/evidence</code></td><td>query <code>workspace?, limit?, since?</code></td><td><code>{workspace, total, evidence[], request_id}</code> (lightweight rows, newest first)</td></tr>
-  <tr><td>POST <code>/v1/research/evidence</code></td><td><code>{url, title?, snippet?, markdown?, source?}</code></td><td><code>{id, request_id}</code> — manual upload (markdown truncated at 20.000 characters)</td></tr>
+  <tr><td>POST <code>/v1/research/evidence</code></td><td><code>{url, title?, snippet?, markdown?, source?}</code></td><td><code>{id, request_id}</code> — manual upload (markdown truncated at 20,000 characters)</td></tr>
   <tr><td>GET <code>/v1/research/evidence/{id}</code></td><td>—</td><td>Full evidence record (markdown, content_hash, provenance)</td></tr>
   <tr><td>PATCH <code>/v1/research/evidence/{id}</code></td><td><code>{title?, snippet?, program?}</code> (min. one)</td><td>Updated record — metadata only (program = program tag for retention; <code>""</code> removes the tag); id/url/markdown/hash unchanged</td></tr>
   <tr><td>DELETE <code>/v1/research/evidence/{id}</code></td><td>—</td><td><code>{deleted}</code>; 409 if still referenced by a finding</td></tr>

@@ -2962,9 +2962,9 @@ mod tests {
             "retry_after_s",
             "max_age_s",
             // exact limits, straight from the code
-            "65.536",
-            "20.000",
-            "2.000",
+            "65,536",
+            "20,000",
+            "2,000",
             "2 MiB",
             "100",
             "50",
@@ -2972,7 +2972,7 @@ mod tests {
             "10",
             "5 req/sec",
             "800",
-            "86.400",
+            "86,400",
             // endpoint list + example flow
             "/v1/research/search",
             "/v1/research/aisa/search",

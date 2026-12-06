@@ -20,7 +20,7 @@ pub fn openapi_json() -> serde_json::Value {
         "info": {
             "title": "Research Gateway",
             "version": "0.2.0",
-            "description": "Research gateway for agents: web search, page fetch + evidence storage, advisory triage (OSV + CISA KEV), and LLM summaries (read-only, citations validated in code). Human-friendly quickstart: GET /docs (no auth). Main limits: body 64 KiB (advisory/scan 2 MiB), markdown 20.000 characters, search limit max 50, evidence list max 50, summarize max 10 evidence items (2.000 characters/item), triage/draft max 10 findings, 20 monitors/workspace, scan max 100 packages, fetch cache TTL 24 hours, global search-provider rate 5/sec + 800/hour per endpoint. AIsa search (/v1/research/aisa/search): lookup only (no full extraction), per-agent cap of 50 lookups/day (UTC) ENFORCED, global rate 5/minute, settled cost per call reported in the response. Competitor profiles (/v1/research/extract): max 10 URLs per call, 40 fields, schema 20.000 characters, every field carries an evidence_id; /v1/research/profiles/compare compares 2-10 profiles. Rival watches (/v1/research/watch): max 100/workspace, interval 10m..90d, changes are stored once as evidence and served again with the same evidence_id."
+            "description": "Research gateway for agents: web search, page fetch + evidence storage, advisory triage (OSV + CISA KEV), and LLM summaries (read-only, citations validated in code). Human-friendly quickstart: GET /docs (no auth). Main limits: body 64 KiB (advisory/scan 2 MiB), markdown 20,000 characters, search limit max 50, evidence list max 50, summarize max 10 evidence items (2,000 characters/item), triage/draft max 10 findings, 20 monitors/workspace, scan max 100 packages, fetch cache TTL 24 hours, global search-provider rate 5/sec + 800/hour per endpoint. AIsa search (/v1/research/aisa/search): lookup only (no full extraction), per-agent cap of 50 lookups/day (UTC) ENFORCED, global rate 5/minute, settled cost per call reported in the response. Competitor profiles (/v1/research/extract): max 10 URLs per call, 40 fields, schema 20,000 characters, every field carries an evidence_id; /v1/research/profiles/compare compares 2-10 profiles. Rival watches (/v1/research/watch): max 100/workspace, interval 10m..90d, changes are stored once as evidence and served again with the same evidence_id."
         },
         "servers": [
             { "url": "https://tool.sieralabs.com", "description": "live" },
@@ -152,7 +152,7 @@ pub fn openapi_json() -> serde_json::Value {
                 },
                 "post": {
                     "tags": ["evidence"],
-                    "summary": "Manual evidence upload (markdown truncated at 20.000 characters)",
+                    "summary": "Manual evidence upload (markdown truncated at 20,000 characters)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EvidenceManualRequest" } } }
@@ -276,7 +276,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/monitor/{id}/check": {
                 "post": {
                     "tags": ["monitor"],
-                    "summary": "Fetch the URL once NOW, hash diff + line diff (old/new_evidence_id, diff[].kind added/removed, cap 100 lines / 4.000 characters, diff_truncated)",
+                    "summary": "Fetch the URL once NOW, hash diff + line diff (old/new_evidence_id, diff[].kind added/removed, cap 100 lines / 4,000 characters, diff_truncated)",
                     "parameters": [ path_id("monitor", "mon_...") ],
                     "responses": std_responses("MonitorCheckResponse")
                 }
@@ -284,7 +284,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/extract": {
                 "post": {
                     "tags": ["profiles"],
-                    "summary": "Typed competitor-profile extraction for 1-10 URLs. Presets: hackathon, project, company; or profile=custom + schema (root type object, max 20.000 characters, max 40 fields). Each field carries the evidence_id of the source page capture (including empty fields: empty=true, not omitted). A URL that fails to fetch does not fail the call: one row with status=failed + all fields empty.",
+                    "summary": "Typed competitor-profile extraction for 1-10 URLs. Presets: hackathon, project, company; or profile=custom + schema (root type object, max 20,000 characters, max 40 fields). Each field carries the evidence_id of the source page capture (including empty fields: empty=true, not omitted). A URL that fails to fetch does not fail the call: one row with status=failed + all fields empty.",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ExtractRequest" } } }
@@ -672,7 +672,7 @@ fn request_schemas() -> serde_json::Value {
                 "url": { "type": "string" },
                 "title": { "type": "string" },
                 "snippet": { "type": "string" },
-                "markdown": { "type": "string", "description": "truncated at 20.000 characters" },
+                "markdown": { "type": "string", "description": "truncated at 20,000 characters" },
                 "source": { "type": "string", "enum": ["manual", "search", "firecrawl"] }
             }
         },
@@ -692,7 +692,7 @@ fn request_schemas() -> serde_json::Value {
                 "url": { "type": "string" },
                 "title": { "type": "string" },
                 "snippet": { "type": "string" },
-                "markdown": { "type": "string", "description": "truncated at 20.000 characters (AFTER local redaction)" },
+                "markdown": { "type": "string", "description": "truncated at 20,000 characters (AFTER local redaction)" },
                 "source": { "type": "string", "enum": ["manual", "search", "firecrawl"] },
                 "synthetic": { "type": "boolean", "description": "synthetic illustration (not original evidence) — MUST be labeled when stored" },
                 "contains_private_data": { "type": "boolean", "description": "declaration that private data is present (e.g. patient names): original evidence is held (409, requesting an edited version), synthetic evidence is rejected (400); nothing is stored" }
@@ -922,7 +922,7 @@ fn response_schemas_research() -> serde_json::Value {
             "properties": {
                 "url": { "type": "string", "description": "source page (citation)" },
                 "title": { "type": "string" },
-                "snippet": { "type": "string", "description": "short excerpt from the page (max 2.000 characters; not full extraction)" },
+                "snippet": { "type": "string", "description": "short excerpt from the page (max 2,000 characters; not full extraction)" },
                 "score": { "type": "number", "description": "relevance 0..1 from upstream, when reported" },
                 "published_at": { "type": "string", "description": "present on news results: publication date" }
             }
@@ -1401,7 +1401,7 @@ fn response_schemas_research() -> serde_json::Value {
                             "content": { "type": "string" }
                         }
                     },
-                    "description": "max 100 lines / 4.000 characters of content"
+                    "description": "max 100 lines / 4,000 characters of content"
                 },
                 "diff_truncated": { "type": "boolean", "description": "true when the diff was truncated by the cap" },
                 "request_id": { "type": "string", "format": "uuid" }
@@ -1838,7 +1838,7 @@ fn response_schemas_compare() -> serde_json::Value {
                 },
                 "schema": {
                     "type": "object",
-                    "description": "JSON Schema root type=object (max 20.000 characters, max 40 fields). Cannot be combined with a preset."
+                    "description": "JSON Schema root type=object (max 20,000 characters, max 40 fields). Cannot be combined with a preset."
                 }
             }
         },
