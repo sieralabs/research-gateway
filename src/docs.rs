@@ -20,22 +20,22 @@ pub fn openapi_json() -> serde_json::Value {
         "info": {
             "title": "Research Gateway",
             "version": "0.2.0",
-            "description": "Gateway riset untuk agen: web search, fetch halaman + penyimpanan evidence, triase advisori (OSV + CISA KEV), dan ringkasan LLM (read-only, sitasi divalidasi di kode). Quickstart manusiawi: GET /docs (tanpa auth). Batas utama: body 64 KiB (advisory/scan 2 MiB), markdown 20.000 karakter, search limit maks 50, evidence list maks 50, summarize maks 10 evidence (2.000 karakter/item), triage/draft maks 10 finding, monitor 20/workspace, scan maks 100 paket, cache fetch TTL 24 jam, rate global search provider 5/dtk + 800/jam per endpoint. AIsa search (/v1/research/aisa/search): lookup saja (tanpa ekstraksi penuh), cap per-agen 50 lookup/hari (UTC) DITERAPKAN, rate global 5/menit, biaya settled per panggilan dilaporkan di respons. Profil kompetitor (/v1/research/extract): maks 10 URL per call, 40 field, schema 20.000 karakter, tiap field membawa evidence_id; /v1/research/profiles/compare 2-10 profil. Watch rival (/v1/research/watch): maks 100/workspace, interval 10m..90d, perubahan disimpan sebagai evidence sekali dan disajikan ulang dengan evidence_id sama."
+            "description": "Research gateway for agents: web search, page fetch + evidence storage, advisory triage (OSV + CISA KEV), and LLM summaries (read-only, citations validated in code). Human-friendly quickstart: GET /docs (no auth). Main limits: body 64 KiB (advisory/scan 2 MiB), markdown 20.000 characters, search limit max 50, evidence list max 50, summarize max 10 evidence items (2.000 characters/item), triage/draft max 10 findings, 20 monitors/workspace, scan max 100 packages, fetch cache TTL 24 hours, global search-provider rate 5/sec + 800/hour per endpoint. AIsa search (/v1/research/aisa/search): lookup only (no full extraction), per-agent cap of 50 lookups/day (UTC) ENFORCED, global rate 5/minute, settled cost per call reported in the response. Competitor profiles (/v1/research/extract): max 10 URLs per call, 40 fields, schema 20.000 characters, every field carries an evidence_id; /v1/research/profiles/compare compares 2-10 profiles. Rival watches (/v1/research/watch): max 100/workspace, interval 10m..90d, changes are stored once as evidence and served again with the same evidence_id."
         },
         "servers": [
             { "url": "https://tool.sieralabs.com", "description": "live" },
-            { "url": "http://127.0.0.1:3100", "description": "server lokal" }
+            { "url": "http://127.0.0.1:3100", "description": "local server" }
         ],
         "security": [ { "bearerAuth": [] }, { "apiKeyHeader": [] } ],
         "tags": [
-            { "name": "public", "description": "Tanpa auth" },
+            { "name": "public", "description": "No auth" },
             { "name": "research", "description": "Search + fetch + metrics" },
-            { "name": "evidence", "description": "Penyimpanan bukti (Fable fase 1)" },
-            { "name": "monitor", "description": "Monitoring URL manual" },
-            { "name": "profiles", "description": "Profil kompetitor dari ekstraksi bertipe (preset/custom schema)" },
-            { "name": "watch", "description": "Watch rival: monitor halaman/topik milik provider, perubahan tersimpan sebagai evidence" },
-            { "name": "triase", "description": "Triase bug bounty (Fable fase 2)" },
-            { "name": "llm", "description": "Ringkasan LLM read-only (Fable fase 3)" }
+            { "name": "evidence", "description": "Evidence storage (Fable phase 1)" },
+            { "name": "monitor", "description": "Manual URL monitoring" },
+            { "name": "profiles", "description": "Competitor profiles from typed extraction (preset/custom schema)" },
+            { "name": "watch", "description": "Rival watch: provider-owned page/topic monitors, with changes stored as evidence" },
+            { "name": "triase", "description": "Bug bounty triage (Fable phase 2)" },
+            { "name": "llm", "description": "Read-only LLM summaries (Fable phase 3)" }
         ],
         "paths": {
             "/healthz": {
@@ -45,7 +45,7 @@ pub fn openapi_json() -> serde_json::Value {
                     "security": [],
                     "responses": {
                         "200": {
-                            "description": "{\"status\":\"ok\"} — tanpa request_id",
+                            "description": "{\"status\":\"ok\"} — no request_id",
                             "content": { "application/json": {} }
                         }
                     }
@@ -54,11 +54,11 @@ pub fn openapi_json() -> serde_json::Value {
             "/docs": {
                 "get": {
                     "tags": ["public"],
-                    "summary": "Quickstart HTML (halaman ini dokumentasi utama)",
+                    "summary": "Quickstart HTML (this page is the main documentation)",
                     "security": [],
                     "responses": {
                         "200": {
-                            "description": "Halaman quickstart HTML statis (tanpa asset eksternal)",
+                            "description": "Static HTML quickstart page (no external assets)",
                             "content": { "text/html": {} }
                         }
                     }
@@ -67,11 +67,11 @@ pub fn openapi_json() -> serde_json::Value {
             "/openapi.json": {
                 "get": {
                     "tags": ["public"],
-                    "summary": "Spesifikasi OpenAPI ini",
+                    "summary": "This OpenAPI specification",
                     "security": [],
                     "responses": {
                         "200": {
-                            "description": "Dokumen OpenAPI 3.0.3 (JSON)",
+                            "description": "OpenAPI 3.0.3 document (JSON)",
                             "content": { "application/json": {} }
                         }
                     }
@@ -80,7 +80,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/search": {
                 "post": {
                     "tags": ["research"],
-                    "summary": "Web search (search provider; hasil otomatis tersimpan sebagai evidence ringan)",
+                    "summary": "Web search (search provider; results are automatically stored as lightweight evidence)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SearchRequest" } } }
@@ -91,7 +91,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/fetch": {
                 "post": {
                     "tags": ["research"],
-                    "summary": "Fetch satu halaman jadi markdown (cache 24 jam, singleflight, fallback Firecrawl; evidence penuh otomatis tersimpan)",
+                    "summary": "Fetch one page as markdown (24-hour cache, singleflight, Firecrawl fallback; full evidence is automatically stored)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FetchRequest" } } }
@@ -124,14 +124,14 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/metrics": {
                 "get": {
                     "tags": ["research"],
-                    "summary": "Metrik rute (7 hari) + status kunci Firecrawl + kredit per siklus + pemakaian AIsa per agen",
+                    "summary": "Route metrics (7 days) + Firecrawl key status + credits per cycle + AIsa usage per agent",
                     "responses": std_responses("MetricsResponse")
                 }
             },
             "/v1/research/aisa/search": {
                 "post": {
                     "tags": ["research"],
-                    "summary": "Pencarian web ber-sitasi via AIsa (search passthrough) — untuk menemukan review/keluhan pengguna; hasil otomatis tersimpan sebagai evidence ringan; cap per-agen per-hari DITERAPKAN",
+                    "summary": "Cited web search via AIsa (search passthrough) — for finding user reviews/complaints; results are automatically stored as lightweight evidence; per-agent daily cap ENFORCED",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AisaSearchRequest" } } }
@@ -142,17 +142,17 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/evidence": {
                 "get": {
                     "tags": ["evidence"],
-                    "summary": "Evidence terbaru workspace agen pemanggil (parameter workspace diterima tapi diabaikan)",
+                    "summary": "Latest evidence in the calling agent's workspace (the workspace parameter is accepted but ignored)",
                     "parameters": [
                         { "name": "workspace", "in": "query", "required": false, "schema": { "type": "string" } },
                         { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 } },
-                        { "name": "since", "in": "query", "required": false, "schema": { "type": "integer", "description": "unix timestamp (detik)" } }
+                        { "name": "since", "in": "query", "required": false, "schema": { "type": "integer", "description": "unix timestamp (seconds)" } }
                     ],
                     "responses": std_responses("EvidenceListResponse")
                 },
                 "post": {
                     "tags": ["evidence"],
-                    "summary": "Upload evidence manual (markdown dipotong 20.000 karakter)",
+                    "summary": "Manual evidence upload (markdown truncated at 20.000 characters)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EvidenceManualRequest" } } }
@@ -163,7 +163,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/evidence/search": {
                 "post": {
                     "tags": ["evidence"],
-                    "summary": "Pencarian teks penuh (FTS5) di evidence tersimpan — BUKAN search upstream",
+                    "summary": "Full-text search (FTS5) in stored evidence — NOT upstream search",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EvidenceSearchRequest" } } }
@@ -174,7 +174,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/evidence/intake-review": {
                 "post": {
                     "tags": ["evidence"],
-                    "summary": "Review bukti bounty SEBELUM simpan: redaksi LOKAL (email/telepon/IP/param URL sensitif; TANPA panggilan LLM eksternal), ilustrasi sintetis WAJIB diberi label, data pribadi (mis. nama pasien) -> 409 minta versi disunting / sintetis + data pribadi -> 400 ditolak; hanya versi redaksi minimum yang disimpan",
+                    "summary": "Review bounty evidence BEFORE storage: LOCAL redaction (email/phone/IP/sensitive URL parameters; NO external LLM call), synthetic illustrations MUST be labeled, private data (e.g. patient names) -> 409 requesting an edited version / synthetic + private data -> 400 rejected; only the minimally redacted version is stored",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EvidenceIntakeReviewRequest" } } }
@@ -185,7 +185,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/evidence/retention": {
                 "get": {
                     "tags": ["evidence"],
-                    "summary": "Kebijakan retensi per program workspace agen pemanggil; sweep kasus kedaluwarsa dulu HANYA di workspace agen pemanggil (parameter workspace diabaikan; evidence + turunan indeks/cache dihapus, yang masih dirujuk finding dilewati dan dicoba ulang sweep berikutnya)",
+                    "summary": "Per-program retention policies in the calling agent's workspace; expired cases are swept first ONLY in the calling agent's workspace (the workspace parameter is ignored; evidence + index/cache derivatives are deleted, items still referenced by findings are skipped and retried on the next sweep)",
                     "parameters": [
                         { "name": "workspace", "in": "query", "required": false, "schema": { "type": "string" } }
                     ],
@@ -193,7 +193,7 @@ pub fn openapi_json() -> serde_json::Value {
                 },
                 "post": {
                     "tags": ["evidence"],
-                    "summary": "Set/update kebijakan retensi SATU program (retensi per program, bukan satu angka global; ditolak setelah kasus ditutup)",
+                    "summary": "Set/update the retention policy for ONE program (retention is per program, not one global number; rejected after the case is closed)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RetentionPolicyRequest" } } }
@@ -204,7 +204,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/evidence/retention/close": {
                 "post": {
                     "tags": ["evidence"],
-                    "summary": "Tutup kasus satu program: closed_at + expires_at (masa simpan per kewajiban program) + backup_expires_at distempel sekali",
+                    "summary": "Close one program's case: closed_at + expires_at (retention period required by the program) + backup_expires_at are stamped once",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RetentionCloseRequest" } } }
@@ -215,12 +215,12 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/audit-events": {
                 "get": {
                     "tags": ["evidence"],
-                    "summary": "Log siapa mengakses/mengekspor versi evidence mana kapan (metadata saja — isi bukti tidak pernah masuk log; selalu workspace agen pemanggil, parameter workspace diabaikan)",
+                    "summary": "Log of who accessed/exported which evidence version when (metadata only — evidence content never enters the log; always the calling agent's workspace, the workspace parameter is ignored)",
                     "parameters": [
                         { "name": "workspace", "in": "query", "required": false, "schema": { "type": "string" } },
                         { "name": "evidence_id", "in": "query", "required": false, "schema": { "type": "string" } },
                         { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 } },
-                        { "name": "since", "in": "query", "required": false, "schema": { "type": "integer", "description": "unix timestamp (detik)" } }
+                        { "name": "since", "in": "query", "required": false, "schema": { "type": "integer", "description": "unix timestamp (seconds)" } }
                     ],
                     "responses": std_responses("AuditEventsResponse")
                 }
@@ -228,13 +228,13 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/evidence/{id}": {
                 "get": {
                     "tags": ["evidence"],
-                    "summary": "Satu evidence penuh (workspace-scoped)",
+                    "summary": "One full evidence item (workspace-scoped)",
                     "parameters": [ path_id("evidence", "ev_...") ],
                     "responses": std_responses("EvidenceResponse")
                 },
                 "patch": {
                     "tags": ["evidence"],
-                    "summary": "Koreksi metadata (title/snippet saja; min satu field)",
+                    "summary": "Correct metadata (title/snippet only; at least one field)",
                     "parameters": [ path_id("evidence", "ev_...") ],
                     "requestBody": {
                         "required": true,
@@ -244,7 +244,7 @@ pub fn openapi_json() -> serde_json::Value {
                 },
                 "delete": {
                     "tags": ["evidence"],
-                    "summary": "Hapus evidence (409 bila masih dirujuk finding)",
+                    "summary": "Delete evidence (409 if still referenced by a finding)",
                     "parameters": [ path_id("evidence", "ev_...") ],
                     "responses": std_responses("DeletedResponse")
                 }
@@ -252,12 +252,12 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/monitor": {
                 "get": {
                     "tags": ["monitor"],
-                    "summary": "Daftar monitor + status check terakhir",
+                    "summary": "List monitors + latest check status",
                     "responses": std_responses("MonitorListResponse")
                 },
                 "post": {
                     "tags": ["monitor"],
-                    "summary": "Daftarkan URL untuk monitoring manual (maks 20/workspace; check_interval_s >= 60; ignore_pattern opsional: substring — baris yang cocok dikecualikan dari hash+diff)",
+                    "summary": "Register a URL for manual monitoring (max 20/workspace; check_interval_s >= 60; optional ignore_pattern: substring — matching lines are excluded from hash+diff)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MonitorCreateRequest" } } }
@@ -268,7 +268,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/monitor/{id}": {
                 "delete": {
                     "tags": ["monitor"],
-                    "summary": "Hapus monitor",
+                    "summary": "Delete monitor",
                     "parameters": [ path_id("monitor", "mon_...") ],
                     "responses": std_responses("DeletedResponse")
                 }
@@ -276,7 +276,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/monitor/{id}/check": {
                 "post": {
                     "tags": ["monitor"],
-                    "summary": "Fetch URL sekali SEKARANG, diff hash + diff baris (old/new_evidence_id, diff[].kind added/removed, cap 100 baris / 4.000 karakter, diff_truncated)",
+                    "summary": "Fetch the URL once NOW, hash diff + line diff (old/new_evidence_id, diff[].kind added/removed, cap 100 lines / 4.000 characters, diff_truncated)",
                     "parameters": [ path_id("monitor", "mon_...") ],
                     "responses": std_responses("MonitorCheckResponse")
                 }
@@ -284,7 +284,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/extract": {
                 "post": {
                     "tags": ["profiles"],
-                    "summary": "Ekstraksi profil kompetitor bertipe untuk 1-10 URL. Preset: hackathon, project, company; atau profile=custom + schema (root type object, maks 20.000 karakter, maks 40 field). Tiap field membawa evidence_id capture halaman asal (termasuk field kosong: empty=true, bukan dihilangkan). URL gagal fetch tidak menggagalkan call: satu baris status=failed + semua field empty.",
+                    "summary": "Typed competitor-profile extraction for 1-10 URLs. Presets: hackathon, project, company; or profile=custom + schema (root type object, max 20.000 characters, max 40 fields). Each field carries the evidence_id of the source page capture (including empty fields: empty=true, not omitted). A URL that fails to fetch does not fail the call: one row with status=failed + all fields empty.",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ExtractRequest" } } }
@@ -295,7 +295,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/profiles/compare": {
                 "get": {
                     "tags": ["profiles"],
-                    "summary": "Bandingkan 2-10 profil tersimpan field per field: satu baris per field, satu sel per profil, tiap sel membawa evidence_id sendiri. Sel kosong eksplisit (empty=true). Profil agen lain = 404.",
+                    "summary": "Compare 2-10 stored profiles field by field: one row per field, one cell per profile, each cell carrying its own evidence_id. Empty cells are explicit (empty=true). Another agent's profile = 404.",
                     "parameters": [
                         {
                             "name": "ids",
@@ -312,13 +312,13 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/watch": {
                 "get": {
                     "tags": ["watch"],
-                    "summary": "Daftar watch milik agen pemanggil (maks 100/workspace) + status provider (status terakhir yang tercatat saat watch dibuat, bukan cek live)",
-                    "description": "status adalah nilai yang tercatat saat watch dibuat, bukan pembacaan langsung ke provider. Panggilan /changes tidak memperbarui status, sehingga watch yang di-pause di sisi provider tetap tampil dengan status yang tercatat.",
+                    "summary": "List watches owned by the calling agent (max 100/workspace) + provider status (the latest status recorded when the watch was created, not a live check)",
+                    "description": "status is the value recorded when the watch was created, not a live provider read. Calls to /changes do not refresh the status, so a watch paused on the provider side still appears with the recorded status.",
                     "responses": std_responses("WatchListResponse")
                 },
                 "post": {
                     "tags": ["watch"],
-                    "summary": "Buat watch rival. kind=page (url; watch_for content|links|text, default diset; sensitivity meaningful|any, default meaningful) atau kind=topic (query + domains opsional; min_importance 1-5, default 3). interval default 6h (page) / 12h (topic), batas 10m..90d. Butuh SEARCH_API_KEY: monitor milik organisasi provider.",
+                    "summary": "Create a rival watch. kind=page (url; watch_for content|links|text, defaults set; sensitivity meaningful|any, default meaningful) or kind=topic (query + optional domains; min_importance 1-5, default 3). interval defaults to 6h (page) / 12h (topic), bounds 10m..90d. Requires SEARCH_API_KEY: the monitor belongs to the provider organization.",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WatchCreateRequest" } } }
@@ -329,7 +329,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/watch/{id}": {
                 "delete": {
                     "tags": ["watch"],
-                    "summary": "Hapus watch + monitor provider-nya (monitor yang sudah hilang di provider tetap dihapus lokal)",
+                    "summary": "Delete the watch + its provider monitor (a monitor already missing at the provider is still deleted locally)",
                     "parameters": [ path_id("watch", "watch_ab12cd34ef56") ],
                     "responses": std_responses("DeletedWatchResponse")
                 }
@@ -337,7 +337,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/watch/{id}/changes": {
                 "get": {
                     "tags": ["watch"],
-                    "summary": "Perubahan sejak watch dibuat. page: versi perubahan (summary, items, diff, notified). topic: hasil baru di atas min_importance. Tiap perubahan disimpan SEKALI sebagai evidence (source=watch) dan dipanggil ulang dengan evidence_id yang sama.",
+                    "summary": "Changes since the watch was created. page: change versions (summary, items, diff, notified). topic: new results above min_importance. Each change is stored ONCE as evidence (source=watch) and returned again with the same evidence_id.",
                     "parameters": [
                         path_id("watch", "watch_ab12cd34ef56"),
                         {
@@ -351,7 +351,7 @@ pub fn openapi_json() -> serde_json::Value {
                             "in": "query",
                             "required": false,
                             "schema": { "type": "string" },
-                            "description": "cursor halaman berikutnya dari next_cursor"
+                            "description": "cursor for the next page from next_cursor"
                         }
                     ],
                     "responses": std_responses("WatchChangesResponse")
@@ -360,7 +360,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/scope": {
                 "get": {
                     "tags": ["triase"],
-                    "summary": "Snapshot scope per workspace agen pemanggil (parameter workspace diabaikan)",
+                    "summary": "Scope snapshots for the calling agent's workspace (the workspace parameter is ignored)",
                     "parameters": [
                         { "name": "workspace", "in": "query", "required": false, "schema": { "type": "string" } }
                     ],
@@ -368,7 +368,7 @@ pub fn openapi_json() -> serde_json::Value {
                 },
                 "post": {
                     "tags": ["triase"],
-                    "summary": "Fetch halaman program bug bounty + simpan snapshot scope (parse konservatif)",
+                    "summary": "Fetch a bug-bounty program page + store a scope snapshot (conservative parsing)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ScopeCreateRequest" } } }
@@ -379,13 +379,13 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/scope/{id}": {
                 "get": {
                     "tags": ["triase"],
-                    "summary": "Satu snapshot scope (workspace-scoped)",
+                    "summary": "One scope snapshot (workspace-scoped)",
                     "parameters": [ path_id("scope", "sc_...") ],
                     "responses": std_responses("ScopeResponse")
                 },
                 "delete": {
                     "tags": ["triase"],
-                    "summary": "Hapus snapshot scope",
+                    "summary": "Delete scope snapshot",
                     "parameters": [ path_id("scope", "sc_...") ],
                     "responses": std_responses("DeletedResponse")
                 }
@@ -393,7 +393,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/policy-versions": {
                 "get": {
                     "tags": ["triase"],
-                    "summary": "Versi aturan program terbaru per workspace agen pemanggil (sumber resmi, waktu pengambilan, versi, kelengkapan salinan) + jumlah tinjauan otorisasi pending (parameter workspace diabaikan)",
+                    "summary": "Latest program rules versions for the calling agent's workspace (official source, retrieval time, version, copy completeness) + count of pending authorization reviews (the workspace parameter is ignored)",
                     "parameters": [
                         { "name": "workspace", "in": "query", "required": false, "schema": { "type": "string" } }
                     ],
@@ -401,7 +401,7 @@ pub fn openapi_json() -> serde_json::Value {
                 },
                 "post": {
                     "tags": ["triase"],
-                    "summary": "Ambil versi aturan program dari sumber resmi (lewat pipeline fetch + evidence otomatis). Salinan TERPOTONG / ambigu / BERUBAH membuka tinjauan otorisasi manusia (perlu baca sumber asli) dan menahan ekspor report/draft",
+                    "summary": "Fetch the program rules version from the official source (through the fetch pipeline + automatic evidence). A TRUNCATED / ambiguous / CHANGED copy opens a human authorization review (original source must be read) and blocks report/draft export",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PolicyVersionCreateRequest" } } }
@@ -412,7 +412,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/policy-versions/{id}": {
                 "get": {
                     "tags": ["triase"],
-                    "summary": "Satu versi aturan (workspace-scoped)",
+                    "summary": "One rules version (workspace-scoped)",
                     "parameters": [ path_id("policy version", "polv_...") ],
                     "responses": std_responses("PolicyVersionGetResponse")
                 }
@@ -420,7 +420,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/authorization-reviews": {
                 "get": {
                     "tags": ["triase"],
-                    "summary": "Tinjauan otorisasi workspace agen pemanggil (status pending menahan ekspor; setiap baris menyuruh manusia membaca sumber asli — bagian yang hilang TIDAK dirangkum; parameter workspace diabaikan)",
+                    "summary": "Authorization reviews in the calling agent's workspace (pending status blocks export; every row instructs a human to read the original source — missing parts are NOT summarized; the workspace parameter is ignored)",
                     "parameters": [
                         { "name": "workspace", "in": "query", "required": false, "schema": { "type": "string" } },
                         { "name": "status", "in": "query", "required": false, "schema": { "type": "string", "enum": ["pending", "resolved"] } }
@@ -431,7 +431,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/authorization-reviews/{id}": {
                 "get": {
                     "tags": ["triase"],
-                    "summary": "Satu tinjauan otorisasi (workspace-scoped)",
+                    "summary": "One authorization review (workspace-scoped)",
                     "parameters": [ path_id("authorization review", "rev_...") ],
                     "responses": std_responses("AuthorizationReviewResponse")
                 }
@@ -439,7 +439,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/authorization-reviews/{id}/resolve": {
                 "post": {
                     "tags": ["triase"],
-                    "summary": "Manusia menyelesaikan tinjauan (sudah membaca sumber asli) — meniadakan penahanan ekspor; resolve kedua → 409 (resolusi pertama dijaga)",
+                    "summary": "A human resolves the review (has read the original source) — removes the export block; a second resolve → 409 (the first resolution is preserved)",
                     "parameters": [ path_id("authorization review", "rev_...") ],
                     "requestBody": {
                         "required": true,
@@ -451,7 +451,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/advisory/scan": {
                 "post": {
                     "tags": ["triase"],
-                    "summary": "Scan Cargo.lock/SBOM → advisori OSV + CISA KEV; finding tersimpan (maks 100 paket; body maks 2 MiB). Respons memuat package_scan[] (status per paket: scanned/unsupported/unscannable/failed + jumlah temuan) dan feeds (status OSV/KEV, versi KEV + waktu feed; feed gagal → status \"unknown\", bukan bersih)",
+                    "summary": "Scan Cargo.lock/SBOM → OSV advisories + CISA KEV; findings stored (max 100 packages; body max 2 MiB). The response includes package_scan[] (per-package status: scanned/unsupported/unscannable/failed + finding count) and feeds (OSV/KEV status, KEV version + feed time; a failed feed → status \"unknown\", not clean)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdvisoryScanRequest" } } }
@@ -462,7 +462,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/advisory/verify": {
                 "post": {
                     "tags": ["triase"],
-                    "summary": "Naikkan finding ke \"temuan terverifikasi\" dengan evidence valid (id tak dikenal → 400)",
+                    "summary": "Upgrade a finding to \"temuan terverifikasi\" with valid evidence (unknown id → 400)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VerifyRequest" } } }
@@ -473,7 +473,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/advisory/findings": {
                 "get": {
                     "tags": ["triase"],
-                    "summary": "Daftar finding workspace agen pemanggil (dengan info advisori; filter status: \"advisori cocok\" / \"temuan terverifikasi\"; parameter workspace diabaikan)",
+                    "summary": "List findings in the calling agent's workspace (with advisory info; status filter: \"advisori cocok\" / \"temuan terverifikasi\"; the workspace parameter is ignored)",
                     "parameters": [
                         { "name": "workspace", "in": "query", "required": false, "schema": { "type": "string" } },
                         { "name": "status", "in": "query", "required": false, "schema": { "type": "string" } }
@@ -484,7 +484,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/report/draft": {
                 "post": {
                     "tags": ["triase"],
-                    "summary": "Draf laporan markdown dari finding + evidence tervalidasi, dengan sitasi ter-audit",
+                    "summary": "Markdown report draft from findings + validated evidence, with audited citations",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReportDraftRequest" } } }
@@ -495,7 +495,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/summarize": {
                 "post": {
                     "tags": ["llm"],
-                    "summary": "Ringkas 1-10 evidence (15-30 detik; id tak dikenal masuk skipped[]; sitasi divalidasi di kode)",
+                    "summary": "Summarize 1-10 evidence items (15-30 seconds; unknown ids go into skipped[]; citations validated in code)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SummarizeRequest" } } }
@@ -506,7 +506,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/triage/draft": {
                 "post": {
                     "tags": ["llm"],
-                    "summary": "Draf triase LLM dari finding terverifikasi (maks 10; butuh evidence terlink)",
+                    "summary": "LLM triage draft from verified findings (max 10; requires linked evidence)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TriageDraftRequest" } } }
@@ -517,7 +517,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/disclosure-cases": {
                 "get": {
                     "tags": ["disclosure"],
-                    "summary": "Daftar kasus pengungkapan workspace agen pemanggil (filter status/channel; nilai filter tidak dikenal → 400; parameter workspace diabaikan)",
+                    "summary": "List disclosure cases in the calling agent's workspace (status/channel filters; unknown filter value → 400; the workspace parameter is ignored)",
                     "parameters": [
                         { "name": "workspace", "in": "query", "required": false, "schema": { "type": "string" } },
                         { "name": "status", "in": "query", "required": false, "schema": { "type": "string", "enum": ["draf siap", "dikirim privat", "ditanggapi", "boleh dipublikasikan"] } },
@@ -527,7 +527,7 @@ pub fn openapi_json() -> serde_json::Value {
                 },
                 "post": {
                     "tags": ["disclosure"],
-                    "summary": "Buka kasus pelacakan pengungkapan (status awal \"draf siap\"; MELACAK, tidak mengirim/mempublikasikan apa pun)",
+                    "summary": "Open a disclosure tracking case (initial status \"draf siap\"; TRACKING only, does not send/publish anything)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DisclosureCaseCreateRequest" } } }
@@ -538,14 +538,14 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/disclosure-cases/{id}": {
                 "get": {
                     "tags": ["disclosure"],
-                    "summary": "Satu kasus + gerbang ekspor publik (blockers[] selalu dihitung dari aturan program)",
-                    "parameters": [path_id("kasus disclosure", "dsc_0123456789ab")],
+                    "summary": "One case + public export gate (blockers[] always computed from program rules)",
+                    "parameters": [path_id("disclosure case", "dsc_0123456789ab")],
                     "responses": std_responses("DisclosureCaseResponse")
                 },
                 "patch": {
                     "tags": ["disclosure"],
-                    "summary": "Perbarui pelacukan: transisi status hanya maju satu langkah (draf siap → dikirim privat → ditanggapi → boleh dipublikasikan); \"boleh dipublikasikan\" butuh report_id + persetujuan versi yang tepat dan DITOLAK 409 untuk kasus yang ditutup otomatis; closed_automatically sticky",
-                    "parameters": [path_id("kasus disclosure", "dsc_0123456789ab")],
+                    "summary": "Update tracking: status transitions advance only one step (draf siap → dikirim privat → ditanggapi → boleh dipublikasikan); \"boleh dipublikasikan\" requires report_id + consent for the exact version and is REJECTED with 409 for automatically closed cases; closed_automatically is sticky",
+                    "parameters": [path_id("disclosure case", "dsc_0123456789ab")],
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DisclosureCasePatchRequest" } } }
@@ -556,16 +556,16 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/disclosure-cases/{id}/export": {
                 "post": {
                     "tags": ["disclosure"],
-                    "summary": "Gerbang ekspor publik: 200 bila tanpa blocker, 409 + daftar blocker bila ada (kasus ditutup otomatis TIDAK PERNAH lolos; OneDoc/Doctolib diblokir aturan program; GitHub butuh hasil cek kebijakan program). Tidak pernah mempublikasikan apa pun",
-                    "parameters": [path_id("kasus disclosure", "dsc_0123456789ab")],
+                    "summary": "Public export gate: 200 when there are no blockers, 409 + blocker list when there are (automatically closed cases NEVER pass; OneDoc/Doctolib are blocked by program rules; GitHub requires the program policy-check result). Never publishes anything",
+                    "parameters": [path_id("disclosure case", "dsc_0123456789ab")],
                     "responses": std_responses("DisclosureCaseResponse")
                 }
             }
         },
         "components": {
             "securitySchemes": {
-                "bearerAuth": { "type": "http", "scheme": "bearer", "description": "Authorization: Bearer <key agen>" },
-                "apiKeyHeader": { "type": "apiKey", "in": "header", "name": "X-Api-Key", "description": "X-Api-Key: <key agen>" }
+                "bearerAuth": { "type": "http", "scheme": "bearer", "description": "Authorization: Bearer <agent key>" },
+                "apiKeyHeader": { "type": "apiKey", "in": "header", "name": "X-Api-Key", "description": "X-Api-Key: <agent key>" }
             },
             "schemas": component_schemas()
         }
@@ -582,13 +582,13 @@ fn request_schemas() -> serde_json::Value {
             "type": "object",
             "required": ["query"],
             "properties": {
-                "query": { "type": "string", "description": "wajib, non-kosong" },
+                "query": { "type": "string", "description": "required, non-empty" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
                 "site": { "type": "string", "description": "domain, optionally with a path (arxiv.org/list/cs.AI); no scheme, port or query" },
-                "published_after": { "type": "string", "description": "YYYY-MM-DD atau ISO 8601" },
-                "published_before": { "type": "string", "description": "YYYY-MM-DD atau ISO 8601" },
-                "indexed_after": { "type": "string", "description": "YYYY-MM-DD atau ISO 8601; filters on when the provider acquired its copy (wire field acquired_after)" },
-                "indexed_before": { "type": "string", "description": "YYYY-MM-DD atau ISO 8601; acquired_before" },
+                "published_after": { "type": "string", "description": "YYYY-MM-DD or ISO 8601" },
+                "published_before": { "type": "string", "description": "YYYY-MM-DD or ISO 8601" },
+                "indexed_after": { "type": "string", "description": "YYYY-MM-DD or ISO 8601; filters on when the provider acquired its copy (wire field acquired_after)" },
+                "indexed_before": { "type": "string", "description": "YYYY-MM-DD or ISO 8601; acquired_before" },
                 "exclude_domains": { "type": "array", "items": { "type": "string" }, "maxItems": 20, "description": "bare domains to drop from the results" },
                 "mode": { "type": "string", "description": "provider retrieval mode, passed through" },
                 "snippet_max_length": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "snippet length in characters" },
@@ -600,7 +600,7 @@ fn request_schemas() -> serde_json::Value {
             "type": "object",
             "required": ["query"],
             "properties": {
-                "query": { "type": "string", "description": "wajib, non-kosong — mis. \"<produk> complaints\" atau \"<layanan> user reviews\"" },
+                "query": { "type": "string", "description": "required, non-empty — e.g. \"<product> complaints\" or \"<service> user reviews\"" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 10, "default": 5, "description": "results per call; this route caps at 10, unlike /v1/research/search which caps at 50" },
                 "topic": { "type": "string", "enum": ["general", "news"], "default": "general", "description": "news results carry published_at" },
                 "time_range": { "type": "string", "description": "day | week | month | year | d..d" },
@@ -614,8 +614,8 @@ fn request_schemas() -> serde_json::Value {
             "type": "object",
             "required": ["url"],
             "properties": {
-                "url": { "type": "string", "description": "URL http/https absolut" },
-                "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "0 = paksa fresh (lewati cache, provider reads live via retrieval.max_age_hours=0); default (tidak diisi) = cache sampai TTL 24 jam" },
+                "url": { "type": "string", "description": "absolute http/https URL" },
+                "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "0 = force fresh (bypass cache, provider reads live via retrieval.max_age_hours=0); default (omitted) = cache up to the 24-hour TTL" },
                 "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 50, "description": "links returned per page as {url,text}; 0 = none" },
                 "raw": { "type": "boolean", "default": false, "description": "true = direct credentialess GET; body is untouched UTF-8 text with target status and response headers, never markdown fences or HTML wrapping" },
                 "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "zero-based character offset; offset + max_chars must be at most 500000" },
@@ -672,7 +672,7 @@ fn request_schemas() -> serde_json::Value {
                 "url": { "type": "string" },
                 "title": { "type": "string" },
                 "snippet": { "type": "string" },
-                "markdown": { "type": "string", "description": "dipotong di 20.000 karakter" },
+                "markdown": { "type": "string", "description": "truncated at 20.000 characters" },
                 "source": { "type": "string", "enum": ["manual", "search", "firecrawl"] }
             }
         },
@@ -692,17 +692,17 @@ fn request_schemas() -> serde_json::Value {
                 "url": { "type": "string" },
                 "title": { "type": "string" },
                 "snippet": { "type": "string" },
-                "markdown": { "type": "string", "description": "dipotong di 20.000 karakter (SETELAH redaksi lokal)" },
+                "markdown": { "type": "string", "description": "truncated at 20.000 characters (AFTER local redaction)" },
                 "source": { "type": "string", "enum": ["manual", "search", "firecrawl"] },
-                "synthetic": { "type": "boolean", "description": "ilustrasi sintetis (bukan bukti asli) — WAJIB diberi label saat disimpan" },
-                "contains_private_data": { "type": "boolean", "description": "deklarasi ada data pribadi (mis. nama pasien): evidence asli ditahan (409, minta versi disunting), sintetis ditolak (400); tidak ada yang disimpan" }
+                "synthetic": { "type": "boolean", "description": "synthetic illustration (not original evidence) — MUST be labeled when stored" },
+                "contains_private_data": { "type": "boolean", "description": "declaration that private data is present (e.g. patient names): original evidence is held (409, requesting an edited version), synthetic evidence is rejected (400); nothing is stored" }
             }
         },
         "EvidenceIntakeReviewResponse": {
             "type": "object",
             "required": ["id", "decision", "synthetic", "synthetic_labeled", "redactions", "llm_forwarded", "request_id"],
             "properties": {
-                "id": { "type": "string", "description": "id evidence versi redaksi minimum (ev_..., dedup via content_hash versi redaksi)" },
+                "id": { "type": "string", "description": "evidence id of the minimally redacted version (ev_..., dedup via the redacted version's content_hash)" },
                 "decision": { "type": "string", "enum": ["stored"] },
                 "synthetic": { "type": "boolean" },
                 "synthetic_labeled": { "type": "boolean" },
@@ -716,26 +716,26 @@ fn request_schemas() -> serde_json::Value {
                         "url_parameters": { "type": "integer" }
                     }
                 },
-                "llm_forwarded": { "type": "boolean", "description": "selalu false — jalur intake tidak pernah meneruskan bukti ke LLM eksternal" },
+                "llm_forwarded": { "type": "boolean", "description": "always false — the intake path never forwards evidence to an external LLM" },
                 "request_id": { "type": "string", "format": "uuid" }
             }
         },
         "EvidencePatchRequest": {
             "type": "object",
-            "description": "min satu field; string kosong menghapus nilai",
+            "description": "at least one field; an empty string clears the value",
             "properties": {
                 "title": { "type": "string" },
                 "snippet": { "type": "string" },
-                "program": { "type": "string", "description": "tag program (retensi); string kosong menghapus tag (untagged = tidak pernah di-purge retensi)" }
+                "program": { "type": "string", "description": "program tag (retention); an empty string removes the tag (untagged = never retention-purged)" }
             }
         },
         "RetentionPolicyRequest": {
             "type": "object",
             "required": ["program", "retention_days"],
             "properties": {
-                "program": { "type": "string", "description": "nama program bug bounty (maks 200 karakter)" },
-                "retention_days": { "type": "integer", "minimum": 0, "maximum": 3650, "description": "masa simpan (hari) sejak kasus ditutup; 0 = purge di sweep berikutnya" },
-                "backup_days": { "type": "integer", "minimum": 0, "maximum": 3650, "default": 30, "description": "tenggang backup SETELAH masa simpan berakhir (backup_expires_at)" }
+                "program": { "type": "string", "description": "bug-bounty program name (max 200 characters)" },
+                "retention_days": { "type": "integer", "minimum": 0, "maximum": 3650, "description": "retention period (days) after the case is closed; 0 = purge on the next sweep" },
+                "backup_days": { "type": "integer", "minimum": 0, "maximum": 3650, "default": 30, "description": "backup grace period AFTER the retention period ends (backup_expires_at)" }
             }
         },
         "RetentionCloseRequest": {
@@ -751,8 +751,8 @@ fn request_schemas() -> serde_json::Value {
             "properties": {
                 "url": { "type": "string" },
                 "label": { "type": "string" },
-                "check_interval_s": { "type": "integer", "description": ">= 60; 0/tidak diisi = manual saja" },
-                "ignore_pattern": { "type": "string", "description": "opsional, substring maks 200 karakter; baris yang mengandung pola dikecualikan dari hash + diff check (abaikan bagian berisik); mengubah pola = hapus + buat ulang monitor" }
+                "check_interval_s": { "type": "integer", "description": ">= 60; 0/omitted = manual only" },
+                "ignore_pattern": { "type": "string", "description": "optional substring, max 200 characters; lines containing the pattern are excluded from hash + diff checks (ignore noisy sections); changing the pattern = delete + recreate the monitor" }
             }
         },
         "ScopeCreateRequest": {
@@ -767,27 +767,27 @@ fn request_schemas() -> serde_json::Value {
             "type": "object",
             "required": ["program_name", "source_url"],
             "properties": {
-                "program_name": { "type": "string", "description": "nama program (mis. doctolib-public-bug-bounty-program)" },
-                "source_url": { "type": "string", "description": "URL sumber resmi aturan program (dibaca manusia saat tinjauan pending)" },
-                "rule_version": { "type": "string", "description": "label versi aturan (opsional; default awalan content hash)" },
-                "rule": { "type": "string", "description": "aturan yang direkam VERBATIM sebagai data (bukan pengecualian kode), mis. safe harbor GitHub: persetujuan internal SIERA tidak memperluas izin ke layanan pihak ketiga" },
-                "ambiguous": { "type": "boolean", "description": "penanda pemanggil: teks aturan ambigu → perlu tinjauan manusia" },
-                "max_age_s": { "type": "integer", "description": "batas segar cache (0 = paksa fetch live)" }
+                "program_name": { "type": "string", "description": "program name (e.g. doctolib-public-bug-bounty-program)" },
+                "source_url": { "type": "string", "description": "official source URL for the program rules (read by a human while review is pending)" },
+                "rule_version": { "type": "string", "description": "rules version label (optional; defaults to the content-hash prefix)" },
+                "rule": { "type": "string", "description": "rules recorded VERBATIM as data (not a code exception), e.g. GitHub safe harbor: SIERA internal approval does not extend permission to third-party services" },
+                "ambiguous": { "type": "boolean", "description": "caller marker: the rules text is ambiguous → requires human review" },
+                "max_age_s": { "type": "integer", "description": "cache freshness bound (0 = force a live fetch)" }
             }
         },
         "AuthorizationReviewResolveRequest": {
             "type": "object",
-            "description": "Body resolve (boleh {}); catatan opsional manusia.",
+            "description": "Resolve body ({} is allowed); optional human note.",
             "properties": {
-                "note": { "type": "string", "description": "catatan manusia saat menyelesaikan tinjauan (mis. isi sumber asli)" }
+                "note": { "type": "string", "description": "human note when resolving the review (e.g. contents of the original source)" }
             }
         },
         "AdvisoryScanRequest": {
             "type": "object",
-            "description": "Salah satu dari cargo_lock atau sbom (keduanya → 400); body maks 2 MiB; maks 100 paket",
+            "description": "Exactly one of cargo_lock or sbom (both → 400); body max 2 MiB; max 100 packages",
             "properties": {
-                "cargo_lock": { "type": "string", "description": "isi file Cargo.lock" },
-                "sbom": { "description": "objek JSON SBOM atau string JSON berisi satu" }
+                "cargo_lock": { "type": "string", "description": "contents of the Cargo.lock file" },
+                "sbom": { "description": "SBOM JSON object or a JSON string containing one" }
             }
         },
         "VerifyRequest": {
@@ -826,51 +826,51 @@ fn request_schemas() -> serde_json::Value {
             "type": "object",
             "required": ["channel", "version"],
             "properties": {
-                "channel": { "type": "string", "enum": ["onedoc", "doctolib", "github"], "description": "kanal resmi (github = GitHub di HackerOne)" },
-                "program": { "type": "string", "description": "nama program (opsional)" },
+                "channel": { "type": "string", "enum": ["onedoc", "doctolib", "github"], "description": "official channel (github = GitHub on HackerOne)" },
+                "program": { "type": "string", "description": "program name (optional)" },
                 "title": { "type": "string" },
-                "report_ref": { "type": "string", "description": "referensi internal (mis. id draf laporan), bukan id platform" },
-                "report_id": { "type": "string", "description": "ID laporan di kanal resmi bila sudah diketahui" },
-                "version": { "type": "string", "description": "versi laporan saat ini — persetujuan nanti harus menyebut versi yang sama persis" }
+                "report_ref": { "type": "string", "description": "internal reference (e.g. report draft id), not a platform id" },
+                "report_id": { "type": "string", "description": "report ID in the official channel, if already known" },
+                "version": { "type": "string", "description": "current report version — later consent must name exactly the same version" }
             }
         },
         "DisclosureConsent": {
             "type": "object",
             "required": ["by", "version"],
             "properties": {
-                "by": { "type": "string", "description": "manusia yang menyetujui" },
-                "version": { "type": "string", "description": "versi laporan yang disetujui" }
+                "by": { "type": "string", "description": "human who approved" },
+                "version": { "type": "string", "description": "approved report version" }
             }
         },
         "DisclosurePolicy": {
             "type": "object",
             "required": ["permits"],
             "properties": {
-                "permits": { "type": "boolean", "description": "hasil cek KEBIJAKAN program (GitHub di HackerOne) — bukan tenggat generik" },
+                "permits": { "type": "boolean", "description": "result of the program POLICY check (GitHub on HackerOne) — not a generic deadline" },
                 "note": { "type": "string" }
             }
         },
         "DisclosureCasePatchRequest": {
             "type": "object",
-            "description": "minimal satu field; transisi status hanya maju satu langkah; closed_automatically sticky",
+            "description": "at least one field; status transitions advance only one step; closed_automatically is sticky",
             "properties": {
                 "status": { "type": "string", "enum": ["draf siap", "dikirim privat", "ditanggapi", "boleh dipublikasikan"] },
                 "program": { "type": "string" },
                 "title": { "type": "string" },
                 "report_id": { "type": "string" },
-                "version": { "type": "string", "description": "versi baru — membatalkan kecocokan persetujuan lama" },
+                "version": { "type": "string", "description": "new version — invalidates the old consent match" },
                 "consent": { "$ref": "#/components/schemas/DisclosureConsent" },
-                "closed_automatically": { "type": "boolean", "description": "true = platform menutup kasus otomatis; sticky, kasus seperti itu tidak pernah boleh diumumkan" },
+                "closed_automatically": { "type": "boolean", "description": "true = the platform closed the case automatically; sticky, such cases may never be announced publicly" },
                 "policy": { "$ref": "#/components/schemas/DisclosurePolicy" }
             }
         },
         // -------------------- response schemas (P2 DM 159) ----------
-        // Bentuk respons 200 per operasi, diambil dari struct
-        // Serialize di src/core.rs, src/store.rs, src/triage.rs,
-        // src/llm.rs dan handler metrics (src/main.rs); field
-        // request_id ditambahkan oleh ok_with_request_id pada
-        // SEMUA respons 200. Field opsional (skip_serializing_if)
-        // absen dari respons saat kosong, bukan null.
+        // 200 response shapes per operation, taken from the
+        // Serialize structs in src/core.rs, src/store.rs, src/triage.rs,
+        // src/llm.rs and the metrics handler (src/main.rs); the
+        // request_id field is added by ok_with_request_id on
+        // ALL 200 responses. Optional fields (skip_serializing_if)
+        // are absent from the response when empty, not null.
         "Error": {
             "type": "object",
             "required": ["request_id", "error"],
@@ -882,7 +882,7 @@ fn request_schemas() -> serde_json::Value {
                     "properties": {
                         "code": { "type": "string", "description": "bad_input | unauthorized | not_found | method_not_allowed | conflict | rate_limited | internal | upstream_error | llm_bad_output | llm_not_configured | upstream_timeout" },
                         "message": { "type": "string" },
-                        "retry_after_s": { "type": "integer", "description": "hanya pada 429" }
+                        "retry_after_s": { "type": "integer", "description": "only on 429" }
                     }
                 }
             }
@@ -920,10 +920,10 @@ fn response_schemas_research() -> serde_json::Value {
             "type": "object",
             "required": ["url", "title", "snippet"],
             "properties": {
-                "url": { "type": "string", "description": "halaman sumber (sitasi)" },
+                "url": { "type": "string", "description": "source page (citation)" },
                 "title": { "type": "string" },
-                "snippet": { "type": "string", "description": "kutipan singkat dari halaman (maks 2.000 karakter; bukan ekstraksi penuh)" },
-                "score": { "type": "number", "description": "relevansi 0..1 dari upstream, bila dilaporkan" },
+                "snippet": { "type": "string", "description": "short excerpt from the page (max 2.000 characters; not full extraction)" },
+                "score": { "type": "number", "description": "relevance 0..1 from upstream, when reported" },
                 "published_at": { "type": "string", "description": "present on news results: publication date" }
             }
         },
@@ -931,13 +931,13 @@ fn response_schemas_research() -> serde_json::Value {
             "type": "object",
             "required": ["provider", "query", "results", "cost_usd", "cost_known", "lookups_today", "daily_cap", "request_id"],
             "properties": {
-                "provider": { "type": "string", "description": "selalu \"aisa-search\"" },
+                "provider": { "type": "string", "description": "always \"aisa-search\"" },
                 "query": { "type": "string" },
                 "results": { "type": "array", "items": { "$ref": "#/components/schemas/AisaResultItem" } },
-                "cost_usd": { "type": "number", "nullable": true, "description": "biaya panggilan ini yang DISETELKAN (header X-AISA-Customer-Cost-Micros-USD); null = tidak dilaporkan (TIDAK berarti gratis)" },
+                "cost_usd": { "type": "number", "nullable": true, "description": "SETTLED cost of this call (X-AISA-Customer-Cost-Micros-USD header); null = not reported (does NOT mean free)" },
                 "cost_known": { "type": "boolean" },
-                "lookups_today": { "type": "integer", "description": "lookup agen ini hari ini (UTC), termasuk yang ini" },
-                "daily_cap": { "type": "integer", "description": "cap per-agen per-hari yang diterapkan (default 50)" },
+                "lookups_today": { "type": "integer", "description": "lookups by this agent today (UTC), including this one" },
+                "daily_cap": { "type": "integer", "description": "enforced per-agent daily cap (default 50)" },
                 "request_id": { "type": "string", "format": "uuid" }
             }
         },
@@ -947,7 +947,7 @@ fn response_schemas_research() -> serde_json::Value {
             "properties": {
                 "provider": { "type": "string" },
                 "url": { "type": "string" },
-                "final_url": { "type": "string", "description": "URL akhir setelah redirect, bila upstream melaporkan" },
+                "final_url": { "type": "string", "description": "final URL after redirects, when reported upstream" },
                 "title": { "type": "string" },
                 "markdown": { "type": "string", "description": "extracted markdown; omitted on raw responses" },
                 "body": { "type": "string", "description": "untouched target body for raw:true" },
@@ -961,7 +961,7 @@ fn response_schemas_research() -> serde_json::Value {
                 "max_chars": { "type": "integer" },
                 "next_offset": { "type": "integer", "description": "offset for the next page when truncated is true" },
                 "published_at": { "type": "string", "nullable": true, "description": "absent on cache hits" },
-                "evidence_id": { "type": "string", "description": "evidence penuh yang otomatis tersimpan (absen bila tidak bisa disimpan)" }
+                "evidence_id": { "type": "string", "description": "full evidence item stored automatically (absent when it could not be stored)" }
             }
         },
         "FetchResponse": {
@@ -970,7 +970,7 @@ fn response_schemas_research() -> serde_json::Value {
             "properties": {
                 "provider": { "type": "string" },
                 "url": { "type": "string" },
-                "final_url": { "type": "string", "description": "URL akhir setelah redirect, bila upstream melaporkan" },
+                "final_url": { "type": "string", "description": "final URL after redirects, when reported upstream" },
                 "title": { "type": "string" },
                 "markdown": { "type": "string", "description": "extracted markdown; omitted on raw responses" },
                 "body": { "type": "string", "description": "untouched target body for raw:true" },
@@ -984,7 +984,7 @@ fn response_schemas_research() -> serde_json::Value {
                 "max_chars": { "type": "integer" },
                 "next_offset": { "type": "integer", "description": "offset for the next page when truncated is true" },
                 "published_at": { "type": "string", "nullable": true, "description": "absent on cache hits" },
-                "evidence_id": { "type": "string", "description": "evidence penuh yang otomatis tersimpan (absen bila tidak bisa disimpan)" },
+                "evidence_id": { "type": "string", "description": "full evidence item stored automatically (absent when it could not be stored)" },
                 "request_id": { "type": "string", "format": "uuid" }
             }
         },
@@ -1050,10 +1050,10 @@ fn response_schemas_research() -> serde_json::Value {
                     "type": "object",
                     "required": ["today", "days", "latency"],
                     "properties": {
-                        "today": { "type": "string", "description": "tanggal UTC hari ini (YYYY-MM-DD)" },
+                        "today": { "type": "string", "description": "today's UTC date (YYYY-MM-DD)" },
                         "days": {
                             "type": "array",
-                            "description": "7 hari UTC terakhir, terbaru dulu (in-memory; restart reset)",
+                            "description": "last 7 UTC days, newest first (in-memory; reset by restart)",
                             "items": {
                                 "type": "object",
                                 "required": ["date", "routes", "agents"],
@@ -1061,7 +1061,7 @@ fn response_schemas_research() -> serde_json::Value {
                                     "date": { "type": "string" },
                                     "routes": {
                                         "type": "object",
-                                        "description": "rute -> counter",
+                                        "description": "route -> counter",
                                         "additionalProperties": {
                                             "type": "object",
                                             "required": ["requests", "cache_hits", "cache_misses", "agent_429", "upstream_429", "upstream_402", "fallback_fired", "fallback_skipped", "providers"],
@@ -1073,14 +1073,14 @@ fn response_schemas_research() -> serde_json::Value {
                                                 "upstream_429": { "type": "integer" },
                                                 "upstream_402": { "type": "integer" },
                                                 "fallback_fired": { "type": "integer" },
-                                                "fallback_skipped": { "type": "object", "additionalProperties": { "type": "integer" }, "description": "alasan -> jumlah" },
-                                                "providers": { "type": "object", "additionalProperties": { "type": "integer" }, "description": "provider -> jumlah" }
+                                                "fallback_skipped": { "type": "object", "additionalProperties": { "type": "integer" }, "description": "reason -> count" },
+                                                "providers": { "type": "object", "additionalProperties": { "type": "integer" }, "description": "provider -> count" }
                                             }
                                         }
                                     },
                                     "agents": {
                                         "type": "object",
-                                        "description": "agen -> pemakaian harian",
+                                        "description": "agent -> daily usage",
                                         "additionalProperties": {
                                             "type": "object",
                                             "required": ["requests", "over_reference_rate"],
@@ -1095,7 +1095,7 @@ fn response_schemas_research() -> serde_json::Value {
                         },
                         "latency": {
                             "type": "object",
-                            "description": "rute -> sampel latensi terkini",
+                            "description": "route -> recent latency samples",
                             "additionalProperties": {
                                 "type": "object",
                                 "required": ["samples", "p50_us", "p95_us"],
@@ -1113,14 +1113,14 @@ fn response_schemas_research() -> serde_json::Value {
                     "required": ["count", "active", "keys"],
                     "properties": {
                         "count": { "type": "integer" },
-                        "active": { "type": "string", "nullable": true, "description": "label kunci aktif (firecrawl-N), null bila tidak ada" },
+                        "active": { "type": "string", "nullable": true, "description": "active key label (firecrawl-N), null when absent" },
                         "keys": {
                             "type": "array",
                             "items": {
                                 "type": "object",
                                 "required": ["label", "active", "exhausted_402"],
                                 "properties": {
-                                    "label": { "type": "string", "description": "label saja, nilai kunci TIDAK PERNAH disertakan" },
+                                    "label": { "type": "string", "description": "label only; the key value is NEVER included" },
                                     "active": { "type": "boolean" },
                                     "exhausted_402": { "type": "boolean" }
                                 }
@@ -1132,7 +1132,7 @@ fn response_schemas_research() -> serde_json::Value {
                     "type": "object",
                     "required": ["cycle", "cap_reference", "note", "total_used", "per_agent"],
                     "properties": {
-                        "cycle": { "type": "string", "description": "siklus tagihan YYYY-MM" },
+                        "cycle": { "type": "string", "description": "billing cycle YYYY-MM" },
                         "cap_reference": {
                             "type": "object",
                             "required": ["per_agent", "total"],
@@ -1145,7 +1145,7 @@ fn response_schemas_research() -> serde_json::Value {
                         "total_used": { "type": "integer" },
                         "per_agent": {
                             "type": "object",
-                            "description": "agen -> pemakaian kredit siklus ini",
+                            "description": "agent -> credit usage this cycle",
                             "additionalProperties": {
                                 "type": "object",
                                 "required": ["used", "remaining_vs_cap", "cap_reference"],
@@ -1162,19 +1162,19 @@ fn response_schemas_research() -> serde_json::Value {
                     "type": "object",
                     "required": ["configured", "day", "cap_enforced", "per_agent"],
                     "properties": {
-                        "configured": { "type": "boolean", "description": "AISA_API_KEY terpasang" },
-                        "day": { "type": "string", "description": "jendela harian UTC (YYYY-MM-DD)" },
+                        "configured": { "type": "boolean", "description": "AISA_API_KEY configured" },
+                        "day": { "type": "string", "description": "UTC daily window (YYYY-MM-DD)" },
                         "cap_enforced": {
                             "type": "object",
                             "required": ["per_agent_per_day", "global_per_min"],
                             "properties": {
-                                "per_agent_per_day": { "type": "integer", "description": "DITERAPKAN (429 bila terlampaui)" },
+                                "per_agent_per_day": { "type": "integer", "description": "ENFORCED (429 when exceeded)" },
                                 "global_per_min": { "type": "integer" }
                             }
                         },
                         "per_agent": {
                             "type": "object",
-                            "description": "agen -> lookup + biaya settled hari ini",
+                            "description": "agent -> lookups + settled cost today",
                             "additionalProperties": {
                                 "type": "object",
                                 "required": ["lookups", "cost_usd", "remaining_vs_cap"],
@@ -1192,20 +1192,20 @@ fn response_schemas_research() -> serde_json::Value {
         },
         "EvidenceSummary": {
             "type": "object",
-            "description": "Satu evidence tanpa badan markdown (list + hasil pencarian FTS).",
+            "description": "One evidence item without the markdown body (list + FTS search results).",
             "required": ["id", "url", "fetched_at"],
             "properties": {
                 "id": { "type": "string" },
                 "url": { "type": "string" },
                 "title": { "type": "string" },
                 "snippet": { "type": "string" },
-                "fetched_at": { "type": "integer", "description": "unix timestamp (detik)" },
+                "fetched_at": { "type": "integer", "description": "unix timestamp (seconds)" },
                 "published_at": { "type": "string" }
             }
         },
         "Evidence": {
             "type": "object",
-            "description": "Satu evidence penuh (markdown disertakan).",
+            "description": "One full evidence item (markdown included).",
             "required": ["id", "workspace", "url", "content_hash", "fetched_at", "truncated", "markdown"],
             "properties": {
                 "id": { "type": "string" },
@@ -1215,16 +1215,16 @@ fn response_schemas_research() -> serde_json::Value {
                 "title": { "type": "string" },
                 "snippet": { "type": "string" },
                 "content_hash": { "type": "string" },
-                "fetched_at": { "type": "integer", "description": "unix timestamp (detik)" },
+                "fetched_at": { "type": "integer", "description": "unix timestamp (seconds)" },
                 "published_at": { "type": "string" },
                 "source": { "type": "string", "description": "manual | search | firecrawl" },
-                "truncated": { "type": "boolean", "nullable": true, "description": "apakah markdown capture ini terpotong di cap; null = tidak diketahui (capture era lama sebelum flag ada)" },
-                "program": { "type": "string", "description": "tag program (retensi per program); absen = untagged" },
+                "truncated": { "type": "boolean", "nullable": true, "description": "whether this capture's markdown was truncated at the cap; null = unknown (old capture from before the flag existed)" },
+                "program": { "type": "string", "description": "program tag (per-program retention); absent = untagged" },
                 "markdown": { "type": "string" }
             }
         },
         "EvidenceResponse": {
-            "description": "Evidence penuh + request_id (respons GET dan PATCH /v1/research/evidence/{id}).",
+            "description": "Full evidence + request_id (response of GET and PATCH /v1/research/evidence/{id}).",
             "allOf": [
                 { "$ref": "#/components/schemas/Evidence" },
                 {
@@ -1248,7 +1248,7 @@ fn response_schemas_research() -> serde_json::Value {
             "type": "object",
             "required": ["id", "request_id"],
             "properties": {
-                "id": { "type": "string", "description": "id evidence yang tersimpan (ev_..., dedup via content_hash)" },
+                "id": { "type": "string", "description": "id of the stored evidence (ev_..., dedup via content_hash)" },
                 "request_id": { "type": "string", "format": "uuid" }
             }
         },
@@ -1265,27 +1265,27 @@ fn response_schemas_research() -> serde_json::Value {
         },
         "DeletedResponse": {
             "type": "object",
-            "description": "Respons delete evidence/monitor/scope.",
+            "description": "Response for evidence/monitor/scope deletion.",
             "required": ["deleted", "request_id"],
             "properties": {
-                "deleted": { "type": "string", "description": "id yang barusan dihapus" },
+                "deleted": { "type": "string", "description": "id just deleted" },
                 "request_id": { "type": "string", "format": "uuid" }
             }
         },
         "RetentionPolicy": {
             "type": "object",
-            "description": "Kebijakan retensi satu program (retensi per program, bukan satu angka global).",
+            "description": "Retention policy for one program (retention is per program, not one global number).",
             "required": ["id", "workspace", "program", "retention_days", "backup_days", "created_at", "updated_at"],
             "properties": {
                 "id": { "type": "string" },
                 "workspace": { "type": "string" },
                 "program": { "type": "string" },
-                "retention_days": { "type": "integer", "description": "masa simpan (hari) sejak kasus ditutup" },
-                "backup_days": { "type": "integer", "description": "tenggang backup setelah masa simpan berakhir" },
-                "closed_at": { "type": "integer", "description": "unix timestamp (detik); absen = kasus belum ditutup" },
-                "expires_at": { "type": "integer", "description": "closed_at + retention_days; purges mulai di sini" },
-                "backup_expires_at": { "type": "integer", "description": "expires_at + backup_days; backup harus sudah dihapus" },
-                "purged_at": { "type": "integer", "description": "unix timestamp sweep purge terakhir" },
+                "retention_days": { "type": "integer", "description": "retention period (days) after the case is closed" },
+                "backup_days": { "type": "integer", "description": "backup grace period after the retention period ends" },
+                "closed_at": { "type": "integer", "description": "unix timestamp (seconds); absent = case not yet closed" },
+                "expires_at": { "type": "integer", "description": "closed_at + retention_days; purges start here" },
+                "backup_expires_at": { "type": "integer", "description": "expires_at + backup_days; backups must already be deleted" },
+                "purged_at": { "type": "integer", "description": "unix timestamp of the latest purge sweep" },
                 "created_at": { "type": "integer" },
                 "updated_at": { "type": "integer" }
             }
@@ -1300,13 +1300,13 @@ fn response_schemas_research() -> serde_json::Value {
         },
         "RetentionPurge": {
             "type": "object",
-            "description": "Hasil sweep satu kasus kedaluwarsa.",
+            "description": "Sweep result for one expired case.",
             "required": ["program", "purged_evidence", "skipped_referenced", "cache_deleted", "purged_at"],
             "properties": {
                 "program": { "type": "string" },
-                "purged_evidence": { "type": "integer", "description": "evidence dihapus (FTS ikut via trigger)" },
-                "skipped_referenced": { "type": "integer", "description": "evidence DIBELIT TAHAN karena masih dirujuk finding — diulang sweep berikutnya" },
-                "cache_deleted": { "type": "integer", "description": "baris fetch_cache (turunan) dihapus untuk URL yang sama" },
+                "purged_evidence": { "type": "integer", "description": "evidence deleted (FTS follows via trigger)" },
+                "skipped_referenced": { "type": "integer", "description": "evidence HELD BACK because it is still referenced by a finding — retried on the next sweep" },
+                "cache_deleted": { "type": "integer", "description": "fetch_cache rows (derivatives) deleted for the same URL" },
                 "purged_at": { "type": "integer" }
             }
         },
@@ -1316,13 +1316,13 @@ fn response_schemas_research() -> serde_json::Value {
             "properties": {
                 "workspace": { "type": "string" },
                 "policies": { "type": "array", "items": { "$ref": "#/components/schemas/RetentionPolicy" } },
-                "purged": { "type": "array", "items": { "$ref": "#/components/schemas/RetentionPurge" }, "description": "hasil sweep panggilan ini (kasus closed + kedaluwarsa + belum dipurge)" },
+                "purged": { "type": "array", "items": { "$ref": "#/components/schemas/RetentionPurge" }, "description": "sweep results for this call (closed + expired + not yet purged cases)" },
                 "request_id": { "type": "string", "format": "uuid" }
             }
         },
         "AuditEvent": {
             "type": "object",
-            "description": "Satu event akses/ekspor evidence — tanpa isi bukti (hanya siapa/versi mana/kapan).",
+            "description": "One evidence access/export event — without evidence content (only who/which version/when).",
             "required": ["id", "workspace", "evidence_id", "action", "agent", "at"],
             "properties": {
                 "id": { "type": "string" },
@@ -1330,7 +1330,7 @@ fn response_schemas_research() -> serde_json::Value {
                 "evidence_id": { "type": "string" },
                 "action": { "type": "string", "description": "access | export | retention_purge" },
                 "agent": { "type": "string" },
-                "at": { "type": "integer", "description": "unix timestamp (detik)" }
+                "at": { "type": "integer", "description": "unix timestamp (seconds)" }
             }
         },
         "AuditEventsResponse": {
@@ -1338,7 +1338,7 @@ fn response_schemas_research() -> serde_json::Value {
             "required": ["workspace", "total", "events", "request_id"],
             "properties": {
                 "workspace": { "type": "string" },
-                "evidence_id": { "type": "string", "description": "filter panggilan ini (absen bila tanpa filter)" },
+                "evidence_id": { "type": "string", "description": "filter for this call (absent when unfiltered)" },
                 "total": { "type": "integer" },
                 "events": { "type": "array", "items": { "$ref": "#/components/schemas/AuditEvent" } },
                 "request_id": { "type": "string", "format": "uuid" }
@@ -1346,7 +1346,7 @@ fn response_schemas_research() -> serde_json::Value {
         },
         "Monitor": {
             "type": "object",
-            "description": "Satu URL terpantau (check manual; belum ada scheduler).",
+            "description": "One monitored URL (manual checks; no scheduler yet).",
             "required": ["id", "workspace", "url", "created_at"],
             "properties": {
                 "id": { "type": "string" },
@@ -1354,16 +1354,16 @@ fn response_schemas_research() -> serde_json::Value {
                 "url": { "type": "string" },
                 "label": { "type": "string" },
                 "last_hash": { "type": "string" },
-                "last_checked_at": { "type": "integer", "description": "unix timestamp (detik), absen sebelum check pertama" },
-                "last_changed": { "type": "boolean", "description": "apakah check TERAKHIR menemukan perubahan" },
-                "created_at": { "type": "integer", "description": "unix timestamp (detik)" },
+                "last_checked_at": { "type": "integer", "description": "unix timestamp (seconds), absent before the first check" },
+                "last_changed": { "type": "boolean", "description": "whether the LATEST check found a change" },
+                "created_at": { "type": "integer", "description": "unix timestamp (seconds)" },
                 "check_interval_s": { "type": "integer" },
-                "ignore_pattern": { "type": "string", "description": "substring; baris yang cocok dikecualikan dari hash + diff" },
-                "last_evidence_id": { "type": "string", "description": "evidence id capture check terakhir yang sukses" }
+                "ignore_pattern": { "type": "string", "description": "substring; matching lines are excluded from hash + diff" },
+                "last_evidence_id": { "type": "string", "description": "evidence id of the latest successful check capture" }
             }
         },
         "MonitorResponse": {
-            "description": "Monitor yang baru dibuat + request_id.",
+            "description": "Newly created monitor + request_id.",
             "allOf": [
                 { "$ref": "#/components/schemas/Monitor" },
                 {
@@ -1386,11 +1386,11 @@ fn response_schemas_research() -> serde_json::Value {
             "required": ["changed", "new_hash", "fetched_at", "diff", "diff_truncated", "request_id"],
             "properties": {
                 "changed": { "type": "boolean" },
-                "old_hash": { "type": "string", "description": "hash capture sebelumnya (absen pada check pertama)" },
+                "old_hash": { "type": "string", "description": "hash of the previous capture (absent on the first check)" },
                 "new_hash": { "type": "string" },
-                "fetched_at": { "type": "integer", "description": "unix timestamp (detik)" },
-                "old_evidence_id": { "type": "string", "description": "sisi lama diff (absen pada check pertama)" },
-                "new_evidence_id": { "type": "string", "description": "sisi baru diff — capture check ini" },
+                "fetched_at": { "type": "integer", "description": "unix timestamp (seconds)" },
+                "old_evidence_id": { "type": "string", "description": "old side of the diff (absent on the first check)" },
+                "new_evidence_id": { "type": "string", "description": "new side of the diff — this check's capture" },
                 "diff": {
                     "type": "array",
                     "items": {
@@ -1401,32 +1401,32 @@ fn response_schemas_research() -> serde_json::Value {
                             "content": { "type": "string" }
                         }
                     },
-                    "description": "maks 100 baris / 4.000 karakter konten"
+                    "description": "max 100 lines / 4.000 characters of content"
                 },
-                "diff_truncated": { "type": "boolean", "description": "true bila diff dipotong oleh cap" },
+                "diff_truncated": { "type": "boolean", "description": "true when the diff was truncated by the cap" },
                 "request_id": { "type": "string", "format": "uuid" }
             }
         },
         "Scope": {
             "type": "object",
-            "description": "Satu snapshot scope program (field yang gagal diparse absen; raw_markdown selalu ada).",
+            "description": "One program scope snapshot (fields that fail parsing are absent; raw_markdown is always present).",
             "required": ["id", "workspace", "url", "fetched_at", "raw_markdown", "content_hash", "permission_label"],
             "properties": {
                 "id": { "type": "string" },
                 "workspace": { "type": "string" },
                 "program_name": { "type": "string" },
                 "url": { "type": "string" },
-                "fetched_at": { "type": "integer", "description": "unix timestamp (detik)" },
+                "fetched_at": { "type": "integer", "description": "unix timestamp (seconds)" },
                 "scope_in": { "type": "string" },
                 "scope_out": { "type": "string" },
                 "restrictions": { "type": "string" },
                 "raw_markdown": { "type": "string" },
                 "content_hash": { "type": "string" },
-                "permission_label": { "type": "string", "description": "hasil parse konservatif izin program (mis. in-scope terbatas)" }
+                "permission_label": { "type": "string", "description": "conservative parse result for program permission (e.g. limited in-scope)" }
             }
         },
         "ScopeResponse": {
-            "description": "Snapshot scope + request_id (respons POST dan GET /v1/research/scope).",
+            "description": "Snapshot scope + request_id (response of POST and GET /v1/research/scope).",
             "allOf": [
                 { "$ref": "#/components/schemas/Scope" },
                 {
@@ -1450,35 +1450,35 @@ fn response_schemas_research() -> serde_json::Value {
             "type": "object",
             "required": ["id", "workspace", "program_name", "source_url", "fetched_at", "rule_version", "content_hash", "status", "raw_markdown", "created_at"],
             "properties": {
-                "id": { "type": "string", "description": "polv_ + 12 hex — satu baris per program per workspace (versi TERBARU)" },
+                "id": { "type": "string", "description": "polv_ + 12 hex — one row per program per workspace (LATEST version)" },
                 "workspace": { "type": "string" },
                 "program_name": { "type": "string" },
-                "source_url": { "type": "string", "description": "sumber resmi aturan program (URL)" },
-                "fetched_at": { "type": "integer", "description": "waktu pengambilan asli (unix detik)" },
-                "rule_version": { "type": "string", "description": "label versi aturan (default awalan content hash)" },
+                "source_url": { "type": "string", "description": "official source of the program rules (URL)" },
+                "fetched_at": { "type": "integer", "description": "original retrieval time (unix seconds)" },
+                "rule_version": { "type": "string", "description": "rules version label (defaults to the content-hash prefix)" },
                 "content_hash": { "type": "string" },
-                "complete": { "type": "boolean", "nullable": true, "description": "apakah salinan lengkap; null = tidak diketahui (capture lama, TIDAK pernah diklaim lengkap)" },
-                "status": { "type": "string", "enum": ["current", "changed", "truncated", "ambiguous"], "description": "vonis saat pengambilan; selain current membuka tinjauan manusia" },
-                "raw_markdown": { "type": "string", "description": "salinan aturan apa adanya (bisa terpotong — cek complete)" },
-                "rule_text": { "type": "string", "description": "aturan yang direkam VERBATIM sebagai data (bukan pengecualian kode)" },
-                "created_at": { "type": "integer", "description": "unix timestamp (detik)" }
+                "complete": { "type": "boolean", "nullable": true, "description": "whether the copy is complete; null = unknown (old capture, NEVER claimed complete)" },
+                "status": { "type": "string", "enum": ["current", "changed", "truncated", "ambiguous"], "description": "verdict at retrieval time; anything other than current opens a human review" },
+                "raw_markdown": { "type": "string", "description": "verbatim copy of the rules (may be truncated — check complete)" },
+                "rule_text": { "type": "string", "description": "rules recorded VERBATIM as data (not a code exception)" },
+                "created_at": { "type": "integer", "description": "unix timestamp (seconds)" }
             }
         },
         "AuthorizationReview": {
             "type": "object",
             "required": ["id", "workspace", "program_name", "policy_version_id", "reason", "source_url", "status", "required_action", "created_at"],
             "properties": {
-                "id": { "type": "string", "description": "rev_ + 12 hex — satu baris per (program, alasan)" },
+                "id": { "type": "string", "description": "rev_ + 12 hex — one row per (program, reason)" },
                 "workspace": { "type": "string" },
                 "program_name": { "type": "string" },
-                "policy_version_id": { "type": "string", "description": "versi aturan yang memicu tinjauan" },
+                "policy_version_id": { "type": "string", "description": "rules version that triggered the review" },
                 "reason": { "type": "string", "enum": ["truncated", "changed", "ambiguous"] },
-                "source_url": { "type": "string", "description": "sumber asli yang harus dibaca manusia" },
-                "status": { "type": "string", "enum": ["pending", "resolved"], "description": "pending menahan ekspor report/draft" },
-                "required_action": { "type": "string", "description": "\"perlu baca sumber asli\" — bagian yang hilang TIDAK dirangkum gateway" },
-                "created_at": { "type": "integer", "description": "unix timestamp (detik)" },
-                "resolved_at": { "type": "integer", "description": "unix timestamp (detik), saat manusia menyelesaikan" },
-                "resolved_note": { "type": "string", "description": "catatan manusia saat resolve" }
+                "source_url": { "type": "string", "description": "original source that a human must read" },
+                "status": { "type": "string", "enum": ["pending", "resolved"], "description": "pending blocks report/draft export" },
+                "required_action": { "type": "string", "description": "\"perlu baca sumber asli\" — missing parts are NOT summarized by the gateway" },
+                "created_at": { "type": "integer", "description": "unix timestamp (seconds)" },
+                "resolved_at": { "type": "integer", "description": "unix timestamp (seconds), when the human resolved it" },
+                "resolved_note": { "type": "string", "description": "human note at resolution time" }
             }
         },
         "PolicyVersionResponse": {
@@ -1486,13 +1486,13 @@ fn response_schemas_research() -> serde_json::Value {
             "required": ["policy_version", "review_required", "request_id"],
             "properties": {
                 "policy_version": { "$ref": "#/components/schemas/PolicyVersion" },
-                "review_required": { "type": "boolean", "description": "true = capture ini membuka tinjauan otorisasi manusia" },
-                "review": { "$ref": "#/components/schemas/AuthorizationReview", "description": "tinjauan yang dibuka (hanya saat review_required)" },
+                "review_required": { "type": "boolean", "description": "true = this capture opens a human authorization review" },
+                "review": { "$ref": "#/components/schemas/AuthorizationReview", "description": "the review that was opened (only when review_required)" },
                 "request_id": { "type": "string", "format": "uuid" }
             }
         },
         "PolicyVersionGetResponse": {
-            "description": "Satu versi aturan + request_id (respons GET /v1/research/policy-versions/{id}).",
+            "description": "One rules version + request_id (response of GET /v1/research/policy-versions/{id}).",
             "allOf": [
                 { "$ref": "#/components/schemas/PolicyVersion" },
                 {
@@ -1508,13 +1508,13 @@ fn response_schemas_research() -> serde_json::Value {
             "properties": {
                 "workspace": { "type": "string" },
                 "total": { "type": "integer" },
-                "pending_reviews": { "type": "integer", "description": "tinjauan pending di workspace ini — non-nol menahan ekspor" },
+                "pending_reviews": { "type": "integer", "description": "pending reviews in this workspace — non-zero blocks export" },
                 "policy_versions": { "type": "array", "items": { "$ref": "#/components/schemas/PolicyVersion" } },
                 "request_id": { "type": "string", "format": "uuid" }
             }
         },
         "AuthorizationReviewResponse": {
-            "description": "Satu tinjauan otorisasi + request_id (respons GET by id dan POST resolve).",
+            "description": "One authorization review + request_id (response of GET by id and POST resolve).",
             "allOf": [
                 { "$ref": "#/components/schemas/AuthorizationReview" },
                 {
@@ -1530,7 +1530,7 @@ fn response_schemas_research() -> serde_json::Value {
             "properties": {
                 "workspace": { "type": "string" },
                 "total": { "type": "integer" },
-                "pending": { "type": "integer", "description": "tinjauan pending di workspace ini — non-nol menahan ekspor" },
+                "pending": { "type": "integer", "description": "pending reviews in this workspace — non-zero blocks export" },
                 "reviews": { "type": "array", "items": { "$ref": "#/components/schemas/AuthorizationReview" } },
                 "request_id": { "type": "string", "format": "uuid" }
             }
@@ -1553,17 +1553,17 @@ fn response_schemas_triage() -> serde_json::Value {
         },
         "ScanTemuan": {
             "type": "object",
-            "description": "Satu advisori (dimerge per advisori, satu advisori untuk banyak paket muncul SEKALI).",
+            "description": "One advisory (merged per advisory; one advisory affecting many packages appears ONCE).",
             "required": ["advisory_id", "source", "kev", "status", "packages"],
             "properties": {
-                "advisory_id": { "type": "string", "description": "id kanonis (CVE bila ada, kalau tidak GHSA/id OSV)" },
+                "advisory_id": { "type": "string", "description": "canonical id (CVE when available, otherwise GHSA/OSV id)" },
                 "cve_id": { "type": "string" },
                 "severity": { "type": "string" },
-                "cvss": { "type": "string", "description": "vektor CVSS dari detail OSV" },
+                "cvss": { "type": "string", "description": "CVSS vector from OSV details" },
                 "summary": { "type": "string" },
                 "aliases": { "type": "array", "items": { "type": "string" } },
                 "source": { "type": "string" },
-                "kev": { "type": "boolean", "description": "advisori ada di CISA KEV" },
+                "kev": { "type": "boolean", "description": "advisory is present in CISA KEV" },
                 "status": { "type": "string" },
                 "packages": { "type": "array", "items": { "$ref": "#/components/schemas/ScanPkg" } }
             }
@@ -1572,20 +1572,20 @@ fn response_schemas_triage() -> serde_json::Value {
             "type": "object",
             "required": ["name", "reason"],
             "properties": {
-                "name": { "type": "string", "description": "identifier best-effort: nama, purl, atau (tanpa nama)" },
+                "name": { "type": "string", "description": "best-effort identifier: name, purl, or (unnamed)" },
                 "reason": { "type": "string" }
             }
         },
         "PkgScanEntry": {
             "type": "object",
-            "description": "Satu paket dari upload + hasilnya — 'scanned dan bersih' bisa dibedakan dari 'tidak pernah dicek'.",
+            "description": "One uploaded package + its result — 'scanned and clean' can be distinguished from 'never checked'.",
             "required": ["name", "status", "temuan_count"],
             "properties": {
                 "name": { "type": "string", "nullable": true },
                 "version": { "type": "string" },
                 "ecosystem": { "type": "string" },
                 "status": { "type": "string", "enum": ["scanned", "unsupported", "unscannable", "failed"] },
-                "temuan_count": { "type": "integer", "nullable": true, "description": "jumlah advisori kanonis; null bila paket tidak berhasil diquery" },
+                "temuan_count": { "type": "integer", "nullable": true, "description": "number of canonical advisories; null when the package could not be queried" },
                 "reason": { "type": "string" }
             }
         },
@@ -1593,8 +1593,8 @@ fn response_schemas_triage() -> serde_json::Value {
             "type": "object",
             "required": ["status", "detail_available", "detail_missing"],
             "properties": {
-                "status": { "type": "string", "enum": ["ok", "unknown"], "description": "unknown = paket TIDAK bersih, tidak pernah dicek" },
-                "queried_at": { "type": "integer", "description": "unix timestamp (detik) querybatch sukses" },
+                "status": { "type": "string", "enum": ["ok", "unknown"], "description": "unknown = package is NOT clean; it was never checked" },
+                "queried_at": { "type": "integer", "description": "unix timestamp (seconds) of successful querybatch" },
                 "detail_available": { "type": "integer" },
                 "detail_missing": { "type": "integer" },
                 "error": { "type": "string" }
@@ -1605,9 +1605,9 @@ fn response_schemas_triage() -> serde_json::Value {
             "required": ["status", "count"],
             "properties": {
                 "status": { "type": "string", "enum": ["ok", "stale", "unknown"] },
-                "fetched_at": { "type": "integer", "description": "unix timestamp (detik)" },
-                "version": { "type": "string", "description": "catalogVersion feed KEV" },
-                "count": { "type": "integer", "description": "jumlah CVE di set yang dipakai scan ini" },
+                "fetched_at": { "type": "integer", "description": "unix timestamp (seconds)" },
+                "version": { "type": "string", "description": "KEV feed catalogVersion" },
+                "count": { "type": "integer", "description": "number of CVEs in the set used by this scan" },
                 "error": { "type": "string" }
             }
         },
@@ -1616,11 +1616,11 @@ fn response_schemas_triage() -> serde_json::Value {
             "required": ["workspace", "packages_scanned", "temuan", "unscannable", "kev_warning", "package_scan", "feeds", "note", "request_id"],
             "properties": {
                 "workspace": { "type": "string" },
-                "packages_scanned": { "type": "integer", "description": "hanya paket yang benar-benar diquery ke OSV" },
+                "packages_scanned": { "type": "integer", "description": "only packages actually queried against OSV" },
                 "temuan": { "type": "array", "items": { "$ref": "#/components/schemas/ScanTemuan" } },
                 "unscannable": { "type": "array", "items": { "$ref": "#/components/schemas/UnscannablePkg" } },
-                "kev_warning": { "type": "string", "nullable": true, "description": "peringatan feed KEV (stale/unknown), null bila sehat" },
-                "detail_warning": { "type": "string", "description": "peringatan fetch detail OSV terbatas/gagal" },
+                "kev_warning": { "type": "string", "nullable": true, "description": "KEV feed warning (stale/unknown), null when healthy" },
+                "detail_warning": { "type": "string", "description": "warning that OSV detail fetching was limited/failed" },
                 "package_scan": { "type": "array", "items": { "$ref": "#/components/schemas/PkgScanEntry" } },
                 "feeds": {
                     "type": "object",
@@ -1636,22 +1636,22 @@ fn response_schemas_triage() -> serde_json::Value {
         },
         "FindingView": {
             "type": "object",
-            "description": "Satu finding + info advisori (join) + status KEV.",
+            "description": "One finding + advisory info (join) + KEV status.",
             "required": ["id", "workspace", "package", "installed_version", "status", "evidence_ids", "created_at", "updated_at", "advisory_id", "kev"],
             "properties": {
                 "id": { "type": "string" },
                 "workspace": { "type": "string" },
                 "package": { "type": "string" },
                 "installed_version": { "type": "string" },
-                "status": { "type": "string", "description": "advisori cocok | temuan terverifikasi" },
-                "evidence_ids": { "type": "array", "items": { "type": "string" }, "description": "evidence terlink (kosong sebelum verify)" },
-                "created_at": { "type": "integer", "description": "unix timestamp (detik)" },
-                "updated_at": { "type": "integer", "description": "unix timestamp (detik)" },
-                "advisory_id": { "type": "string", "description": "id advisori OSV (mis. GHSA-...), bukan id internal" },
+                "status": { "type": "string", "description": "status values: \"advisori cocok\" | \"temuan terverifikasi\"" },
+                "evidence_ids": { "type": "array", "items": { "type": "string" }, "description": "linked evidence (empty before verification)" },
+                "created_at": { "type": "integer", "description": "unix timestamp (seconds)" },
+                "updated_at": { "type": "integer", "description": "unix timestamp (seconds)" },
+                "advisory_id": { "type": "string", "description": "OSV advisory id (e.g. GHSA-...), not an internal id" },
                 "cve_id": { "type": "string" },
                 "ecosystem": { "type": "string" },
                 "severity": { "type": "string" },
-                "cvss": { "type": "string", "description": "vektor CVSS dari detail OSV" },
+                "cvss": { "type": "string", "description": "CVSS vector from OSV details" },
                 "summary": { "type": "string" },
                 "source": { "type": "string" },
                 "aliases": { "type": "array", "items": { "type": "string" } },
@@ -1659,7 +1659,7 @@ fn response_schemas_triage() -> serde_json::Value {
             }
         },
         "FindingResponse": {
-            "description": "Finding yang baru diverifikasi + request_id (respons POST /v1/research/advisory/verify).",
+            "description": "Newly verified finding + request_id (response of POST /v1/research/advisory/verify).",
             "allOf": [
                 { "$ref": "#/components/schemas/FindingView" },
                 {
@@ -1681,14 +1681,14 @@ fn response_schemas_triage() -> serde_json::Value {
         },
         "Citation": {
             "type": "object",
-            "description": "Provenance satu evidence yang disitasi draf.",
+            "description": "Provenance of one evidence item cited by the draft.",
             "required": ["evidence_id", "url", "fetched_at", "content_hash", "truncated"],
             "properties": {
                 "evidence_id": { "type": "string" },
                 "url": { "type": "string" },
                 "final_url": { "type": "string" },
                 "provider": { "type": "string" },
-                "fetched_at": { "type": "integer", "description": "unix timestamp (detik)" },
+                "fetched_at": { "type": "integer", "description": "unix timestamp (seconds)" },
                 "content_hash": { "type": "string" },
                 "truncated": { "type": "boolean", "nullable": true }
             }
@@ -1700,19 +1700,19 @@ fn response_schemas_triage() -> serde_json::Value {
                 "draft_markdown": { "type": "string" },
                 "finding_ids": { "type": "array", "items": { "type": "string" } },
                 "evidence_ids": { "type": "array", "items": { "type": "string" } },
-                "belum_diketahui": { "type": "array", "items": { "type": "string" }, "description": "id yang tidak bisa dikonfirmasi dari evidence" },
+                "belum_diketahui": { "type": "array", "items": { "type": "string" }, "description": "ids that could not be confirmed from evidence" },
                 "citations": { "type": "array", "items": { "$ref": "#/components/schemas/Citation" } },
                 "request_id": { "type": "string", "format": "uuid" }
             }
         },
         "Claim": {
             "type": "object",
-            "description": "Satu klaim + sitasinya; evidence_id divalidasi DI KODE terhadap input.",
+            "description": "One claim + its citation; evidence_id is validated IN CODE against the input.",
             "required": ["text", "evidence_id"],
             "properties": {
                 "text": { "type": "string" },
                 "evidence_id": { "type": "string" },
-                "quote": { "type": "string", "description": "kutipan singkat dari evidence sebagai anchor" }
+                "quote": { "type": "string", "description": "short quote from the evidence as an anchor" }
             }
         },
         "SkippedSource": {
@@ -1736,12 +1736,12 @@ fn response_schemas_triage() -> serde_json::Value {
             "required": ["ringkasan", "evidence_ids", "belum_diketahui", "claims", "model", "processed", "skipped", "request_id"],
             "properties": {
                 "ringkasan": { "type": "string" },
-                "evidence_ids": { "type": "array", "items": { "type": "string" }, "description": "subset TERTERVISI dari evidence_ids request" },
+                "evidence_ids": { "type": "array", "items": { "type": "string" }, "description": "validated subset of the request's evidence_ids" },
                 "belum_diketahui": { "type": "array", "items": { "type": "string" } },
                 "claims": { "type": "array", "items": { "$ref": "#/components/schemas/Claim" } },
                 "model": { "type": "string" },
                 "usage": { "$ref": "#/components/schemas/LlmUsage" },
-                "processed": { "type": "array", "items": { "type": "string" }, "description": "id yang benar-benar dikirim ke prompt" },
+                "processed": { "type": "array", "items": { "type": "string" }, "description": "ids actually sent to the prompt" },
                 "skipped": { "type": "array", "items": { "$ref": "#/components/schemas/SkippedSource" } },
                 "request_id": { "type": "string", "format": "uuid" }
             }
@@ -1764,7 +1764,7 @@ fn response_schemas_triage() -> serde_json::Value {
             "required": ["exportable", "blockers"],
             "properties": {
                 "exportable": { "type": "boolean" },
-                "blockers": { "type": "array", "items": { "type": "string" }, "description": "alasan pemblokiran; kosong = ekspor boleh (keputusan tetap milik manusia)" }
+                "blockers": { "type": "array", "items": { "type": "string" }, "description": "blocking reasons; empty = export allowed (the decision still belongs to a human)" }
             }
         },
         "DisclosureCase": {
@@ -1782,19 +1782,19 @@ fn response_schemas_triage() -> serde_json::Value {
                 "version": { "type": "string" },
                 "consented_version": { "type": "string" },
                 "consented_by": { "type": "string" },
-                "consented_at": { "type": "integer", "description": "unix timestamp (detik)" },
-                "closed_automatically": { "type": "boolean", "description": "sticky — kasus yang ditutup otomatis tidak pernah boleh diumumkan" },
-                "policy_permits": { "type": "boolean", "description": "hasil cek kebijakan program (GitHub di HackerOne); null = belum dicek" },
+                "consented_at": { "type": "integer", "description": "unix timestamp (seconds)" },
+                "closed_automatically": { "type": "boolean", "description": "sticky — automatically closed cases may never be announced publicly" },
+                "policy_permits": { "type": "boolean", "description": "result of the program policy check (GitHub on HackerOne); null = not checked yet" },
                 "policy_note": { "type": "string" },
-                "policy_checked_at": { "type": "integer", "description": "unix timestamp (detik)" },
-                "submitted_at": { "type": "integer", "description": "unix timestamp (detik)" },
-                "created_at": { "type": "integer", "description": "unix timestamp (detik)" },
-                "updated_at": { "type": "integer", "description": "unix timestamp (detik)" },
+                "policy_checked_at": { "type": "integer", "description": "unix timestamp (seconds)" },
+                "submitted_at": { "type": "integer", "description": "unix timestamp (seconds)" },
+                "created_at": { "type": "integer", "description": "unix timestamp (seconds)" },
+                "updated_at": { "type": "integer", "description": "unix timestamp (seconds)" },
                 "export": { "$ref": "#/components/schemas/DisclosureExportGate" }
             }
         },
         "DisclosureCaseResponse": {
-            "description": "Kasus disclosure + gerbang ekspor + request_id (respons POST/PATCH/GET /v1/research/disclosure-cases/{id} dan POST .../export).",
+            "description": "Disclosure case + export gate + request_id (response of POST/PATCH/GET /v1/research/disclosure-cases/{id} and POST .../export).",
             "allOf": [
                 { "$ref": "#/components/schemas/DisclosureCase" },
                 {
@@ -1829,16 +1829,16 @@ fn response_schemas_compare() -> serde_json::Value {
                     "items": { "type": "string" },
                     "minItems": 1,
                     "maxItems": 10,
-                    "description": "URL http(s) yang diprofilkan; duplikat digabung"
+                    "description": "http(s) URLs to profile; duplicates are merged"
                 },
                 "profile": {
                     "type": "string",
                     "enum": ["hackathon", "project", "company", "custom"],
-                    "description": "preset field; wajib, kecuali caller langsung mengirim schema"
+                    "description": "field preset; required unless the caller directly sends schema"
                 },
                 "schema": {
                     "type": "object",
-                    "description": "JSON Schema root type=object (maks 20.000 karakter, maks 40 field). Tidak boleh digabung dengan preset."
+                    "description": "JSON Schema root type=object (max 20.000 characters, max 40 fields). Cannot be combined with a preset."
                 }
             }
         },
@@ -1847,15 +1847,15 @@ fn response_schemas_compare() -> serde_json::Value {
             "required": ["name", "value", "empty"],
             "properties": {
                 "name": { "type": "string", "nullable": true },
-                "value": { "description": "nilai hasil ekstraksi; null saat empty" },
+                "value": { "description": "extracted value; null when empty" },
                 "empty": {
                     "type": "boolean",
-                    "description": "true = provider tidak menemukan field ini; sel tetap ada, bukan dihilangkan"
+                    "description": "true = provider did not find this field; the cell remains present rather than being omitted"
                 },
                 "evidence_id": {
                     "type": "string",
                     "nullable": true,
-                    "description": "referensi evidence capture halaman yang dianalisis untuk nilai ini; saat empty, id ini menunjuk capture tempat extractor bekerja (bukan bukti bahwa field benar-benar tidak ada), dan null bila tidak ada capture tersimpan (misalnya URL gagal diambil atau capture gagal disimpan)"
+                    "description": "evidence reference for the page capture analyzed for this value; when empty, this id identifies the capture where the extractor worked (not proof that the field truly does not exist), and null when no capture was stored (for example the URL could not be fetched or the capture could not be saved)"
                 }
             }
         },
@@ -1866,7 +1866,7 @@ fn response_schemas_compare() -> serde_json::Value {
                 "profile_id": { "type": "string", "description": "prof_..." },
                 "url": { "type": "string" },
                 "status": { "type": "string", "enum": ["ok", "partial", "failed"] },
-                "evidence_id": { "type": "string", "nullable": true, "description": "capture halaman; null saat status=failed" },
+                "evidence_id": { "type": "string", "nullable": true, "description": "page capture; null when status=failed" },
                 "error": {
                     "type": "object",
                     "properties": {
@@ -1909,7 +1909,7 @@ fn response_schemas_compare() -> serde_json::Value {
             "required": ["profile_id", "value", "empty"],
             "properties": {
                 "profile_id": { "type": "string" },
-                "value": { "description": "null saat empty" },
+                "value": { "description": "null when empty" },
                 "empty": { "type": "boolean" },
                 "evidence_id": { "type": "string", "nullable": true }
             }
@@ -1938,7 +1938,7 @@ fn response_schemas_compare() -> serde_json::Value {
                     "type": "array",
                     "items": { "$ref": "#/components/schemas/CompareRow" }
                 },
-                "empty_cells": { "type": "integer", "description": "jumlah sel kosong: besar celah yang harus ditutup" },
+                "empty_cells": { "type": "integer", "description": "number of empty cells: size of the gap that must be closed" },
                 "request_id": { "type": "string", "format": "uuid" }
             }
         },
@@ -1947,13 +1947,13 @@ fn response_schemas_compare() -> serde_json::Value {
             "required": ["kind"],
             "properties": {
                 "kind": { "type": "string", "enum": ["page", "topic"] },
-                "url": { "type": "string", "description": "wajib untuk kind=page" },
-                "query": { "type": "string", "maxLength": 400, "description": "wajib untuk kind=topic" },
+                "url": { "type": "string", "description": "required for kind=page" },
+                "query": { "type": "string", "maxLength": 400, "description": "required for kind=topic" },
                 "domains": {
                     "type": "array",
                     "items": { "type": "string" },
                     "maxItems": 10,
-                    "description": "batasi hasil topic ke domain ini (domain polos, tanpa skema)"
+                    "description": "restrict topic results to these domains (bare domains, no scheme)"
                 },
                 "watch_for": { "type": "string", "enum": ["content", "links", "text"] },
                 "sensitivity": { "type": "string", "enum": ["meaningful", "any"], "default": "meaningful" },
@@ -1968,10 +1968,10 @@ fn response_schemas_compare() -> serde_json::Value {
             "properties": {
                 "watch_id": { "type": "string", "description": "watch_..." },
                 "kind": { "type": "string" },
-                "target": { "type": "string", "description": "URL (page) atau query (topic)" },
+                "target": { "type": "string", "description": "URL (page) or query (topic)" },
                 "name": { "type": "string", "nullable": true },
                 "interval": { "type": "string" },
-                "monitor_id": { "type": "string", "description": "id monitor di provider" },
+                "monitor_id": { "type": "string", "description": "monitor id at the provider" },
                 "status": { "type": "string", "enum": ["active", "paused", "completed", "disabled", "deleting"] },
                 "created_at": { "type": "integer" },
                 "watch_for": { "type": "string" },
@@ -2000,14 +2000,14 @@ fn response_schemas_compare() -> serde_json::Value {
             "type": "object",
             "required": ["item_id", "evidence_id"],
             "properties": {
-                "item_id": { "type": "string", "description": "id versi (page) atau url|matched_at (topic)" },
-                "evidence_id": { "type": "string", "nullable": true, "description": "evidence capture perubahan ini; null bila capture-nya sudah dipurge retention" },
+                "item_id": { "type": "string", "description": "version id (page) or url|matched_at (topic)" },
+                "evidence_id": { "type": "string", "nullable": true, "description": "evidence capture for this change; null if the capture has already been retention-purged" },
                 "version": { "type": "integer" },
                 "url": { "type": "string" },
                 "title": { "type": "string" },
                 "summary": { "type": "string" },
                 "items": { "type": "array", "items": { "type": "string" } },
-                "diff": { "description": "diff baris dari provider (page)" },
+                "diff": { "description": "line diff from the provider (page)" },
                 "fetched_at": { "type": "string" },
                 "matched_at": { "type": "string" },
                 "importance": { "type": "integer" },
@@ -2079,7 +2079,7 @@ fn path_id(what: &str, example: &str) -> serde_json::Value {
 fn std_responses(schema: &str) -> serde_json::Value {
     json!({
         "200": {
-            "description": "Sukses: field hasil + request_id",
+            "description": "Success: result fields + request_id",
             "content": {
                 "application/json": {
                     "schema": { "$ref": format!("#/components/schemas/{}", schema) }
@@ -2091,7 +2091,7 @@ fn std_responses(schema: &str) -> serde_json::Value {
         "404": error_ref("not_found"),
         "405": error_ref("method_not_allowed"),
         "409": error_ref("conflict"),
-        "429": error_ref("rate_limited (dengan retry_after_s)"),
+        "429": error_ref("rate_limited (with retry_after_s)"),
         "502": error_ref("upstream_error / llm_bad_output"),
         "503": error_ref("llm_not_configured"),
         "504": error_ref("upstream_timeout")

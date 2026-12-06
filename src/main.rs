@@ -2970,7 +2970,7 @@ mod tests {
             "50",
             "20",
             "10",
-            "5 req/detik",
+            "5 req/sec",
             "800",
             "86.400",
             // endpoint list + example flow
@@ -2991,7 +2991,7 @@ mod tests {
             "evidence_id",
             "finding_id",
             "temuan terverifikasi",
-            "Contoh alur",
+            "End-to-end example flow",
         ] {
             assert!(body.contains(keyword), "docs must mention {:?}", keyword);
         }
