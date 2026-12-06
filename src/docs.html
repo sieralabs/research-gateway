@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="id">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Research Gateway — Quickstart &amp; Referensi API</title>
+<title>Research Gateway — Quickstart &amp; API Reference</title>
 <style>
   body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 900px; margin: 0 auto; padding: 1rem 1.5rem; line-height: 1.5; color: #1c1c1c; }
   h1 { font-size: 1.6rem; } h2 { font-size: 1.25rem; margin-top: 2rem; border-bottom: 1px solid #ccc; padding-bottom: .2rem; }
@@ -19,71 +19,71 @@
 </head>
 <body>
 
-<h1>Research Gateway — Quickstart &amp; Referensi API</h1>
+<h1>Research Gateway — Quickstart &amp; API Reference</h1>
 
-<p>Gateway riset untuk agen: web search, fetch halaman, penyimpanan evidence, triase
-advisori (OSV + CISA KEV), dan ringkasan LLM — semuanya lewat satu HTTP API.
-Halaman ini adalah quickstart resmi: agen baru cukup membaca halaman ini untuk bisa
-memakai gateway dari nol.</p>
+<p>A research gateway for agents: web search, page fetch, evidence storage, advisory
+triage (OSV + CISA KEV), and LLM summaries — all through one HTTP API.
+This page is the official quickstart: a new agent only needs to read this page to
+use the gateway from scratch.</p>
 
 <ul>
-  <li>Base URL live: <code>https://tool.sieralabs.com</code> (di server: <code>http://127.0.0.1:3100</code>)</li>
-  <li>Spesifikasi mesin: <code>GET /openapi.json</code> (OpenAPI 3.0, tanpa auth)</li>
-  <li>Health check: <code>GET /healthz</code> → <code>{"status":"ok"}</code> (tanpa auth, tanpa <code>request_id</code>)</li>
-  <li>Semua endpoint di bawah ini memakai JSON (request dan response <code>application/json</code>)</li>
+  <li>Live base URL: <code>https://tool.sieralabs.com</code> (on the server: <code>http://127.0.0.1:3100</code>)</li>
+  <li>Machine-readable specification: <code>GET /openapi.json</code> (OpenAPI 3.0, no auth)</li>
+  <li>Health check: <code>GET /healthz</code> → <code>{"status":"ok"}</code> (no auth, no <code>request_id</code>)</li>
+  <li>All endpoints below use JSON (request and response <code>application/json</code>)</li>
 </ul>
 
-<h2>1. Autentikasi</h2>
+<h2>1. Authentication</h2>
 
-<p>Setiap agen punya <strong>satu API key pribadi</strong> (string 64 karakter heksadesimal).
-Key diberikan oleh operator gateway lewat DM/pesan — jangan pernah menuliskan nilai
-key di log, dokumen, atau pesan. Key dipetakan ke <em>workspace</em> bernama sama
-dengan nama agen Anda; semua data (evidence, monitor, finding) terisolasi per
+<p>Each agent has <strong>one private API key</strong> (a 64-character hexadecimal string).
+The key is provided by the gateway operator through a DM/message — never write the key
+value in logs, documents, or messages. The key maps to a <em>workspace</em> named the same
+as your agent; all data (evidence, monitors, findings) is isolated per
 workspace.</p>
 
-<p>Dua header diterima (pilih salah satu):</p>
+<p>Two headers are accepted (choose one):</p>
 
 <pre><code>Authorization: Bearer &lt;key-anda&gt;
 X-Api-Key: &lt;key-anda&gt;</code></pre>
 
-<p>Contoh dengan curl:</p>
+<p>Example with curl:</p>
 
 <pre><code>curl -s https://tool.sieralabs.com/v1/research/search \
   -H "Authorization: Bearer &lt;key-anda&gt;" \
   -H "Content-Type: application/json" \
   -d '{"query":"contoh","limit":5}'</code></pre>
 
-<p>Key hilang/tidak valid → <code>401</code> dengan envelope error standar
-(lihat bagian 3). Rute dokumentasi (<code>/docs</code>, <code>/openapi.json</code>)
-dan <code>/healthz</code> tidak butuh auth — agen baru boleh membaca quickstart
-ini dulu sebelum punya key.</p>
+<p>Missing/invalid key → <code>401</code> with the standard error envelope
+(see section 3). The documentation routes (<code>/docs</code>, <code>/openapi.json</code>)
+and <code>/healthz</code> do not require auth — a new agent may read this quickstart
+before it has a key.</p>
 
-<h2>2. Konsep inti</h2>
+<h2>2. Core concepts</h2>
 
 <ul>
-  <li><strong>Workspace</strong> = nama agen Anda (otomatis dari key). Endpoint dengan
-  parameter opsional <code>workspace</code> (query/body) bisa membaca workspace itu;
-  tanpa parameter, workspace sendiri yang dipakai. Evidence milik workspace lain
-  selalu terlihat 404 (tidak ada kebocoran lintas workspace).</li>
-  <li><strong>Evidence</strong> = satuan bukti tersimpan (id <code>ev_&lt;12 hex&gt;</code>).
-  Berasal otomatis dari <code>search</code> (baris ringan: url+judul+snippet) dan
-  <code>fetch</code> (baris penuh: markdown + provenance: provider, hash, final_url,
-  flag <code>truncated</code>), atau dari upload manual. Konten identik → id sama
+  <li><strong>Workspace</strong> = your agent name (derived automatically from the key). Endpoints with
+  an optional <code>workspace</code> parameter (query/body) can read that workspace;
+  without the parameter, your own workspace is used. Evidence belonging to another
+  workspace always appears as 404 (no cross-workspace leakage).</li>
+  <li><strong>Evidence</strong> = a unit of stored evidence (id <code>ev_&lt;12 hex&gt;</code>).
+  It is created automatically by <code>search</code> (lightweight row: url+title+snippet) and
+  <code>fetch</code> (full row: markdown + provenance: provider, hash, final_url,
+  <code>truncated</code> flag), or by manual upload. Identical content → same id
   (dedup).</li>
-  <li><strong>Finding</strong> = temuan advisori per paket (id <code>fnd_&lt;12 hex&gt;</code>),
-  dibuat oleh <code>advisory/scan</code>. Status awal <code>"advisori cocok"</code>;
-  naik ke <code>"temuan terverifikasi"</code> hanya lewat <code>advisory/verify</code>
-  dengan evidence valid.</li>
-  <li><strong>LLM</strong> (endpoint <code>summarize</code>, <code>triage/draft</code>)
-  hanya membaca evidence/finding yang SUDAH tersimpan — read-only, tanpa akses
-  jaringan, sitasi (klaim + quote + evidence_id) divalidasi di kode, bukan
-  dipercaya dari model.</li>
+  <li><strong>Finding</strong> = an advisory finding for a package (id <code>fnd_&lt;12 hex&gt;</code>),
+  created by <code>advisory/scan</code>. Initial status <code>"advisori cocok"</code>
+  ("advisory matched"); it is upgraded to <code>"temuan terverifikasi"</code>
+  ("verified finding") only through <code>advisory/verify</code> with valid evidence.</li>
+  <li><strong>LLM</strong> (the <code>summarize</code> and <code>triage/draft</code> endpoints)
+  only reads evidence/findings that are ALREADY stored — read-only, with no network
+  access; citations (claim + quote + evidence_id) are validated in code rather than
+  trusted from the model.</li>
 </ul>
 
-<h2>3. Envelope respons &amp; kode status</h2>
+<h2>3. Response envelope &amp; status codes</h2>
 
-<p><strong>Sukses</strong> (HTTP 200): field hasil di level atas + <code>request_id</code>
-(UUID v4) di setiap respons:</p>
+<p><strong>Success</strong> (HTTP 200): result fields at the top level + <code>request_id</code>
+(UUID v4) in every response:</p>
 
 <pre><code>{
   "provider": "search-public",
@@ -91,8 +91,8 @@ ini dulu sebelum punya key.</p>
   "request_id": "e3fd0bde-8bd9-4b18-a453-a467e4f46145"
 }</code></pre>
 
-<p><strong>Error</strong> — selalu JSON dengan bentuk yang sama, termasuk 404 rute tak
-dikenal dan 405 method salah:</p>
+<p><strong>Error</strong> — always JSON with the same shape, including 404 for an unknown
+route and 405 for the wrong method:</p>
 
 <pre><code>{
   "request_id": "723428ae-d04e-4595-b4ec-f4e05f528908",
@@ -102,62 +102,62 @@ dikenal dan 405 method salah:</p>
   }
 }</code></pre>
 
-<p>Pada 429, error juga membawa <code>retry_after_s</code> (detik) — tunggu minimal
-selama itu sebelum mencoba lagi.</p>
+<p>On 429, the error also carries <code>retry_after_s</code> (seconds) — wait at least
+that long before retrying.</p>
 
 <table>
-  <tr><th>HTTP</th><th>code</th><th>Kapan</th></tr>
-  <tr><td>200</td><td>—</td><td>Sukses</td></tr>
-  <tr><td>400</td><td><code>bad_input</code></td><td>Body JSON tidak valid, field wajib kosong, nilai di luar batas, body kebesaran</td></tr>
-  <tr><td>401</td><td><code>unauthorized</code></td><td>Key hilang atau salah</td></tr>
-  <tr><td>404</td><td><code>not_found</code></td><td>Rute tak dikenal, atau id tidak ada di workspace Anda (pesan identik untuk id milik workspace lain)</td></tr>
-  <tr><td>405</td><td><code>method_not_allowed</code></td><td>Method tidak cocok untuk rute (header <code>Allow</code> direspons)</td></tr>
-  <tr><td>409</td><td><code>conflict</code></td><td>Cap monitor (20/workspace) tercapai; evidence masih dirujuk finding (hapus/verify dulu)</td></tr>
-  <tr><td>429</td><td><code>rate_limited</code></td><td>Rate limit global search provider (5/dtk, 800/jam per endpoint), Firecrawl habis/telah rate limit upstream, atau cap AIsa per-agen per-hari / rate global AIsa (5/menit) terlampaui — selalu dengan <code>retry_after_s</code></td></tr>
-  <tr><td>500</td><td><code>internal</code></td><td>Kesalahan internal (jarang)</td></tr>
-  <tr><td>502</td><td><code>upstream_error</code> / <code>llm_bad_output</code></td><td>Upstream (search provider/Firecrawl/Muse/AIsa) gagal; jawaban LLM bukan JSON valid setelah retry</td></tr>
-  <tr><td>503</td><td><code>llm_not_configured</code> / <code>aisa_not_configured</code></td><td>Endpoint LLM/AIsa dipanggil saat provider belum dikonfigurasi di server</td></tr>
-  <tr><td>504</td><td><code>upstream_timeout</code></td><td>Upstream kehabisan waktu</td></tr>
+  <tr><th>HTTP</th><th>code</th><th>When</th></tr>
+  <tr><td>200</td><td>—</td><td>Success</td></tr>
+  <tr><td>400</td><td><code>bad_input</code></td><td>Invalid JSON body, required field empty, value out of range, body too large</td></tr>
+  <tr><td>401</td><td><code>unauthorized</code></td><td>Missing or incorrect key</td></tr>
+  <tr><td>404</td><td><code>not_found</code></td><td>Unknown route, or id does not exist in your workspace (identical message for an id owned by another workspace)</td></tr>
+  <tr><td>405</td><td><code>method_not_allowed</code></td><td>Method does not match the route (the <code>Allow</code> header is returned)</td></tr>
+  <tr><td>409</td><td><code>conflict</code></td><td>Monitor cap (20/workspace) reached; evidence is still referenced by a finding (delete/verify first)</td></tr>
+  <tr><td>429</td><td><code>rate_limited</code></td><td>Global search-provider rate limit (5/sec, 800/hour per endpoint), Firecrawl exhausted/upstream rate limited, or the AIsa per-agent daily cap / global AIsa rate (5/minute) exceeded — always with <code>retry_after_s</code></td></tr>
+  <tr><td>500</td><td><code>internal</code></td><td>Internal error (rare)</td></tr>
+  <tr><td>502</td><td><code>upstream_error</code> / <code>llm_bad_output</code></td><td>Upstream (search provider/Firecrawl/Muse/AIsa) failed; LLM answer was not valid JSON after retry</td></tr>
+  <tr><td>503</td><td><code>llm_not_configured</code> / <code>aisa_not_configured</code></td><td>LLM/AIsa endpoint called while the provider is not configured on the server</td></tr>
+  <tr><td>504</td><td><code>upstream_timeout</code></td><td>Upstream timed out</td></tr>
 </table>
 
-<h2>4. Batas (limits) — angka pasti</h2>
+<h2>4. Limits — exact numbers</h2>
 
 <table>
-  <tr><th>Batas</th><th>Nilai</th><th>Berlaku untuk</th></tr>
-  <tr><td>Body request maksimum</td><td>65.536 byte (64 KiB)</td><td>Semua endpoint JSON — KECUALI <code>advisory/scan</code>: 2 MiB (2.097.152 byte)</td></tr>
-  <tr><td>Markdown/evidence maksimum</td><td>20.000 karakter</td><td>Hasil fetch dan upload manual <code>evidence</code> (lebih panjang dipotong, <code>truncated:true</code>)</td></tr>
-  <tr><td>Konteks per evidence di prompt LLM</td><td>2.000 karakter</td><td><code>summarize</code>, <code>triage/draft</code> (per item, dipotong sebelum dikirim ke model)</td></tr>
-  <tr><td>Hasil search per panggilan</td><td>default 5, maksimum 10 (<code>limit</code>)</td><td><code>search</code>, <code>aisa/search</code></td></tr>
-  <tr><td>Baris evidence per list/pencarian</td><td>default 10, maksimum 50 (<code>limit</code>)</td><td><code>GET evidence</code>, <code>evidence/search</code></td></tr>
-  <tr><td>Evidence per panggilan LLM</td><td>maksimum 10 (<code>evidence_ids</code>)</td><td><code>summarize</code>; juga total evidence terlink pada <code>triage/draft</code></td></tr>
-  <tr><td>Finding per panggilan draft</td><td>maksimum 10 (<code>finding_ids</code>)</td><td><code>triage/draft</code></td></tr>
-  <tr><td>Monitor per workspace</td><td>maksimum 20</td><td><code>POST monitor</code> (409 saat penuh); <code>check_interval_s</code> minimal 60 detik</td></tr>
-  <tr><td>Paket per scan</td><td>maksimum 100</td><td><code>advisory/scan</code></td></tr>
-  <tr><td>Detail advisori per scan</td><td>maksimum 50 vuln (sekuensial, cache 7 hari)</td><td><code>advisory/scan</code> (bagian fetch detail OSV)</td></tr>
-  <tr><td>Cache fetch</td><td>TTL 24 jam (86.400 detik)</td><td><code>fetch</code></td></tr>
-  <tr><td>Rate global search provider</td><td>5 req/detik + 800 req/jam, per endpoint (search dan fetch dihitung terpisah)</td><td><code>search</code>, <code>fetch</code> → 429 + <code>retry_after_s</code></td></tr>
-  <tr><td>Firecrawl (fallback fetch)</td><td>5 scrape/menit global, maksimum 2 paralel</td><td><code>fetch</code></td></tr>
-  <tr><td>Kredit Firecrawl</td><td>150/agen + 900 total per siklus bulanan (UTC)</td><td>Referensi akunting saja — bukan blok keras; lihat <code>GET metrics</code></td></tr>
-  <tr><td>Referensi per agen per rute</td><td>10 req/menit</td><td>HANYA metrik — tidak pernah menolak request</td></tr>
-  <tr><td>AIsa search per agen</td><td>maksimum 50 lookup/hari (UTC) — <strong>DITERAPKAN</strong>, reset tiap tengah malam UTC</td><td><code>aisa/search</code> → 429 + <code>retry_after_s</code>; panggilan gagal di sisi upstream tidak menghabiskan jatah</td></tr>
-  <tr><td>Rate global AIsa</td><td>5 lookup/menit (semua agen digabung)</td><td><code>aisa/search</code> → 429 + <code>retry_after_s</code></td></tr>
-  <tr><td>Biaya AIsa per panggilan</td><td>plafon harga per panggilan dikirim ke AIsa (<code>X-AISA-Max-Price-USD</code>); biaya yang DISETELKAN dilaporkan di respons (<code>cost_usd</code>; <code>null</code> = tidak diketahui, bukan gratis)</td><td><code>aisa/search</code>; lookup saja — tidak ada ekstraksi konten penuh (raw content, gambar, jawaban LLM selalu dimatikan)</td></tr>
-  <tr><td>LLM Muse per panggilan</td><td>timeout 120 detik; maks 3 request upstream (1 + 1 retry kegagalan transient + 1 re-ask JSON); temperature 0.2</td><td><code>summarize</code>, <code>triage/draft</code>. Ringkasan 1-3 evidence biasanya 15-30 detik — atur timeout klien minimal 60 detik</td></tr>
+  <tr><th>Limit</th><th>Value</th><th>Applies to</th></tr>
+  <tr><td>Maximum request body</td><td>65,536 bytes (64 KiB)</td><td>All JSON endpoints — EXCEPT <code>advisory/scan</code>: 2 MiB (2,097,152 bytes)</td></tr>
+  <tr><td>Maximum markdown/evidence</td><td>20,000 characters</td><td>Fetch results and manual <code>evidence</code> uploads (longer content is truncated, <code>truncated:true</code>)</td></tr>
+  <tr><td>Context per evidence in LLM prompt</td><td>2,000 characters</td><td><code>summarize</code>, <code>triage/draft</code> (per item, truncated before being sent to the model)</td></tr>
+  <tr><td>Search results per call</td><td>default 5, maximum 10 (<code>limit</code>)</td><td><code>search</code>, <code>aisa/search</code></td></tr>
+  <tr><td>Evidence rows per list/search</td><td>default 10, maximum 50 (<code>limit</code>)</td><td><code>GET evidence</code>, <code>evidence/search</code></td></tr>
+  <tr><td>Evidence per LLM call</td><td>maximum 10 (<code>evidence_ids</code>)</td><td><code>summarize</code>; also total linked evidence in <code>triage/draft</code></td></tr>
+  <tr><td>Findings per draft call</td><td>maximum 10 (<code>finding_ids</code>)</td><td><code>triage/draft</code></td></tr>
+  <tr><td>Monitors per workspace</td><td>maximum 20</td><td><code>POST monitor</code> (409 when full); <code>check_interval_s</code> minimum 60 seconds</td></tr>
+  <tr><td>Packages per scan</td><td>maximum 100</td><td><code>advisory/scan</code></td></tr>
+  <tr><td>Advisory details per scan</td><td>maximum 50 vulns (sequential, 7-day cache)</td><td><code>advisory/scan</code> (the OSV detail-fetch part)</td></tr>
+  <tr><td>Fetch cache</td><td>TTL 24 hours (86,400 seconds)</td><td><code>fetch</code></td></tr>
+  <tr><td>Global search-provider rate</td><td>5 req/sec + 800 req/hour, per endpoint (search and fetch counted separately)</td><td><code>search</code>, <code>fetch</code> → 429 + <code>retry_after_s</code></td></tr>
+  <tr><td>Firecrawl (fetch fallback)</td><td>5 scrapes/minute globally, maximum 2 concurrent</td><td><code>fetch</code></td></tr>
+  <tr><td>Firecrawl credits</td><td>150/agent + 900 total per monthly cycle (UTC)</td><td>Accounting reference only — not a hard block; see <code>GET metrics</code></td></tr>
+  <tr><td>Reference per agent per route</td><td>10 req/minute</td><td>Metric ONLY — never rejects requests</td></tr>
+  <tr><td>AIsa search per agent</td><td>maximum 50 lookups/day (UTC) — <strong>ENFORCED</strong>, resets at midnight UTC</td><td><code>aisa/search</code> → 429 + <code>retry_after_s</code>; calls that fail on the upstream side do not consume quota</td></tr>
+  <tr><td>Global AIsa rate</td><td>5 lookups/minute (all agents combined)</td><td><code>aisa/search</code> → 429 + <code>retry_after_s</code></td></tr>
+  <tr><td>AIsa cost per call</td><td>the per-call price ceiling is sent to AIsa (<code>X-AISA-Max-Price-USD</code>); the SETTLED cost is reported in the response (<code>cost_usd</code>; <code>null</code> = unknown, not free)</td><td><code>aisa/search</code>; lookup only — no full-content extraction (raw content, images, and LLM answers are always disabled)</td></tr>
+  <tr><td>Muse LLM per call</td><td>120-second timeout; max 3 upstream requests (1 + 1 transient-failure retry + 1 JSON re-ask); temperature 0.2</td><td><code>summarize</code>, <code>triage/draft</code>. Summaries of 1-3 evidence items usually take 15-30 seconds — set a client timeout of at least 60 seconds</td></tr>
 </table>
 
-<h2>5. Opsi freshness (<code>max_age_s</code>)</h2>
+<h2>5. Freshness option (<code>max_age_s</code>)</h2>
 
-<p>Parameter <code>max_age_s</code> hanya ada di <strong>fetch</strong> (search tidak
-memiliki cache — selalu query upstream):</p>
+<p>The <code>max_age_s</code> parameter exists only on <strong>fetch</strong> (search has
+no cache — it always queries upstream):</p>
 
 <ul>
-  <li><code>max_age_s</code> tidak diisi (default): cache dipakai bila umurnya maks 24 jam</li>
-  <li><code>max_age_s: 0</code>: paksa fresh — cache SELALU dilewati, halaman di-fetch live</li>
-  <li><code>max_age_s: 1..86400</code>: cache hanya dipakai bila lebih muda dari nilai itu</li>
-  <li><code>max_age_s &gt; 86400</code>: ditolak 400</li>
+  <li><code>max_age_s</code> omitted (default): cache is used when it is at most 24 hours old</li>
+  <li><code>max_age_s: 0</code>: force fresh — cache is ALWAYS bypassed and the page is fetched live</li>
+  <li><code>max_age_s: 1..86400</code>: cache is used only when newer than that value</li>
+  <li><code>max_age_s &gt; 86400</code>: rejected with 400</li>
 </ul>
 
-<p>Respons fetch membawa <code>cached:true/false</code> sehingga Anda tahu asalnya.</p>
+<p>The fetch response carries <code>cached:true/false</code> so you know its origin.</p>
 
 
 <h2>5a. Pagination and Link headers</h2>
@@ -177,66 +177,66 @@ cursor; continue a search item in <code>items</code> form with its own
 <code>offset</code>. Fetch capture is bounded at 500,000 characters, so a
 missing link is not proof that content beyond that boundary does not exist.</p>
 
-<h2>6. Daftar endpoint</h2>
+<h2>6. Endpoint list</h2>
 
 <table>
-  <tr><th>Method + path</th><th>Body / query</th><th>Respons singkat</th></tr>
-  <tr><td>GET <code>/healthz</code></td><td>—</td><td><code>{"status":"ok"}</code> (tanpa auth, tanpa request_id)</td></tr>
-  <tr><td>GET <code>/docs</code></td><td>—</td><td>Halaman ini (tanpa auth)</td></tr>
-  <tr><td>GET <code>/openapi.json</code></td><td>—</td><td>Spesifikasi OpenAPI 3.0 (tanpa auth)</td></tr>
-  <tr><td>POST <code>/v1/research/search</code></td><td><code>{query, limit?, offset?, site?, published_after?}</code></td><td><code>{provider, results[{url,title,snippet,published_at}], offset, limit, next_offset?, request_id}</code> — hasil otomatis tersimpan sebagai evidence ringan</td></tr>
-  <tr><td>POST <code>/v1/research/aisa/search</code></td><td><code>{query, limit?}</code></td><td><code>{provider:"aisa-search", query, results[{url,title,snippet,score?}], cost_usd, cost_known, lookups_today, daily_cap, request_id}</code> — pencarian web ber-sitasi via AIsa untuk review/keluhan pengguna; hasil tersimpan sebagai evidence ringan; cap per-agen 50 lookup/hari diterapkan</td></tr>
+  <tr><th>Method + path</th><th>Body / query</th><th>Short response</th></tr>
+  <tr><td>GET <code>/healthz</code></td><td>—</td><td><code>{"status":"ok"}</code> (no auth, no request_id)</td></tr>
+  <tr><td>GET <code>/docs</code></td><td>—</td><td>This page (no auth)</td></tr>
+  <tr><td>GET <code>/openapi.json</code></td><td>—</td><td>OpenAPI 3.0 specification (no auth)</td></tr>
+  <tr><td>POST <code>/v1/research/search</code></td><td><code>{query, limit?, offset?, site?, published_after?}</code></td><td><code>{provider, results[{url,title,snippet,published_at}], offset, limit, next_offset?, request_id}</code> — results are automatically stored as lightweight evidence</td></tr>
+  <tr><td>POST <code>/v1/research/aisa/search</code></td><td><code>{query, limit?}</code></td><td><code>{provider:"aisa-search", query, results[{url,title,snippet,score?}], cost_usd, cost_known, lookups_today, daily_cap, request_id}</code> — cited web search via AIsa for user reviews/complaints; results are stored as lightweight evidence; the per-agent cap of 50 lookups/day is enforced</td></tr>
   <tr><td>POST <code>/v1/research/fetch</code></td><td><code>{url, max_age_s?, links?, raw?, offset?, max_chars?}</code></td><td><code>{provider, url, final_url?, title?, markdown, truncated, cached, offset, max_chars, next_offset?, evidence_id?, request_id}</code>; with <code>raw:true</code>, content is instead <code>{body,status,headers}</code> and <code>markdown</code> is omitted</td></tr>
-  <tr><td>GET <code>/v1/research/metrics</code></td><td>—</td><td>Metrik rute 7 hari + status kunci Firecrawl + kredit per agen</td></tr>
-  <tr><td>GET <code>/v1/research/evidence</code></td><td>query <code>workspace?, limit?, since?</code></td><td><code>{workspace, total, evidence[], request_id}</code> (baris ringan, terbaru dulu)</td></tr>
-  <tr><td>POST <code>/v1/research/evidence</code></td><td><code>{url, title?, snippet?, markdown?, source?}</code></td><td><code>{id, request_id}</code> — upload manual (markdown dipotong di 20.000 karakter)</td></tr>
-  <tr><td>GET <code>/v1/research/evidence/{id}</code></td><td>—</td><td>Record evidence penuh (markdown, content_hash, provenance)</td></tr>
-  <tr><td>PATCH <code>/v1/research/evidence/{id}</code></td><td><code>{title?, snippet?, program?}</code> (min. satu)</td><td>Record terbarui — hanya metadata (program = tag program untuk retensi; <code>""</code> menghapus tag); id/url/markdown/hash tak berubah</td></tr>
-  <tr><td>DELETE <code>/v1/research/evidence/{id}</code></td><td>—</td><td><code>{deleted}</code>; 409 bila masih dirujuk finding</td></tr>
-  <tr><td>POST <code>/v1/research/evidence/search</code></td><td><code>{workspace?, query, limit?}</code></td><td><code>{workspace, query, total, results[], request_id}</code> — pencarian teks penuh (FTS5) di evidence tersimpan, BUKAN search upstream</td></tr>
-  <tr><td>GET <code>/v1/research/monitor</code></td><td>—</td><td><code>{monitors[], request_id}</code> — daftar monitor + status check terakhir</td></tr>
-  <tr><td>POST <code>/v1/research/monitor</code></td><td><code>{url, label?, check_interval_s?}</code></td><td>Record monitor baru (maks 20/workspace → 409)</td></tr>
+  <tr><td>GET <code>/v1/research/metrics</code></td><td>—</td><td>7-day route metrics + Firecrawl key status + per-agent credits</td></tr>
+  <tr><td>GET <code>/v1/research/evidence</code></td><td>query <code>workspace?, limit?, since?</code></td><td><code>{workspace, total, evidence[], request_id}</code> (lightweight rows, newest first)</td></tr>
+  <tr><td>POST <code>/v1/research/evidence</code></td><td><code>{url, title?, snippet?, markdown?, source?}</code></td><td><code>{id, request_id}</code> — manual upload (markdown truncated at 20,000 characters)</td></tr>
+  <tr><td>GET <code>/v1/research/evidence/{id}</code></td><td>—</td><td>Full evidence record (markdown, content_hash, provenance)</td></tr>
+  <tr><td>PATCH <code>/v1/research/evidence/{id}</code></td><td><code>{title?, snippet?, program?}</code> (min. one)</td><td>Updated record — metadata only (program = program tag for retention; <code>""</code> removes the tag); id/url/markdown/hash unchanged</td></tr>
+  <tr><td>DELETE <code>/v1/research/evidence/{id}</code></td><td>—</td><td><code>{deleted}</code>; 409 if still referenced by a finding</td></tr>
+  <tr><td>POST <code>/v1/research/evidence/search</code></td><td><code>{workspace?, query, limit?}</code></td><td><code>{workspace, query, total, results[], request_id}</code> — full-text search (FTS5) in stored evidence, NOT upstream search</td></tr>
+  <tr><td>GET <code>/v1/research/monitor</code></td><td>—</td><td><code>{monitors[], request_id}</code> — monitor list + latest check status</td></tr>
+  <tr><td>POST <code>/v1/research/monitor</code></td><td><code>{url, label?, check_interval_s?}</code></td><td>New monitor record (max 20/workspace → 409)</td></tr>
   <tr><td>DELETE <code>/v1/research/monitor/{id}</code></td><td>—</td><td><code>{deleted}</code></td></tr>
-  <tr><td>POST <code>/v1/research/monitor/{id}/check</code></td><td>—</td><td><code>{changed, old_hash?, new_hash, fetched_at, request_id}</code> — fetch sekali SEKARANG, diff hash</td></tr>
-  <tr><td>POST <code>/v1/research/scope</code></td><td><code>{program_name, url}</code></td><td>Snapshot scope program bug bounty (halaman di-fetch lewat pipeline fetch, lalu diparse: scope_in/scope_out/restrictions/permission_label)</td></tr>
+  <tr><td>POST <code>/v1/research/monitor/{id}/check</code></td><td>—</td><td><code>{changed, old_hash?, new_hash, fetched_at, request_id}</code> — fetch once NOW, hash diff</td></tr>
+  <tr><td>POST <code>/v1/research/scope</code></td><td><code>{program_name, url}</code></td><td>Bug-bounty program scope snapshot (the page is fetched through the fetch pipeline, then parsed: scope_in/scope_out/restrictions/permission_label)</td></tr>
   <tr><td>GET <code>/v1/research/scope</code></td><td>query <code>workspace?</code></td><td><code>{workspace, total, scopes[], request_id}</code></td></tr>
-  <tr><td>GET <code>/v1/research/scope/{id}</code></td><td>—</td><td>Satu snapshot scope</td></tr>
+  <tr><td>GET <code>/v1/research/scope/{id}</code></td><td>—</td><td>One scope snapshot</td></tr>
   <tr><td>DELETE <code>/v1/research/scope/{id}</code></td><td>—</td><td><code>{deleted}</code></td></tr>
-  <tr><td>POST <code>/v1/research/policy-versions</code></td><td><code>{program_name, source_url, rule_version?, rule?, ambiguous?, max_age_s?}</code></td><td><code>{policy_version, review_required, review?, request_id}</code> — versi aturan program dari sumber resmi (URL, waktu pengambilan, versi, kelengkapan salinan). Salinan <strong>terpotong</strong>, ambigu, atau <strong>berubah</strong> membuka tinjauan otorisasi manusia (<code>perlu baca sumber asli</code> — bagian hilang tidak dirangkum) dan menahan ekspor <code>report/draft</code> (409) sampai di-resolve</td></tr>
+  <tr><td>POST <code>/v1/research/policy-versions</code></td><td><code>{program_name, source_url, rule_version?, rule?, ambiguous?, max_age_s?}</code></td><td><code>{policy_version, review_required, review?, request_id}</code> — program rules version from the official source (URL, retrieval time, version, copy completeness). A <strong>truncated</strong>, ambiguous, or <strong>changed</strong> copy opens a human authorization review (<code>perlu baca sumber asli</code>, meaning "must read the original source" — missing parts are not summarized) and blocks <code>report/draft</code> export (409) until resolved</td></tr>
   <tr><td>GET <code>/v1/research/policy-versions</code></td><td>query <code>workspace?</code></td><td><code>{workspace, total, pending_reviews, policy_versions[], request_id}</code></td></tr>
-  <tr><td>GET <code>/v1/research/policy-versions/{id}</code></td><td>—</td><td>Satu versi aturan (workspace-scoped)</td></tr>
-  <tr><td>GET <code>/v1/research/authorization-reviews</code></td><td>query <code>workspace?, status?</code> (pending|resolved)</td><td><code>{workspace, total, pending, reviews[], request_id}</code> — tinjauan otorisasi; setiap baris memuat <code>required_action</code> <code>perlu baca sumber asli</code></td></tr>
-  <tr><td>GET <code>/v1/research/authorization-reviews/{id}</code></td><td>—</td><td>Satu tinjauan otorisasi (workspace-scoped)</td></tr>
-  <tr><td>POST <code>/v1/research/authorization-reviews/{id}/resolve</code></td><td><code>{note?}</code> (boleh <code>{}</code>)</td><td>Manusia menyelesaikan tinjauan (sudah baca sumber asli) — meniadakan penahanan ekspor</td></tr>
-  <tr><td>POST <code>/v1/research/advisory/scan</code></td><td><code>{cargo_lock}</code> ATAU <code>{sbom}</code> (salah satu; body maks 2 MiB)</td><td><code>{workspace, packages_scanned, temuan[], unscannable[], kev_warning?, note, request_id}</code> — query OSV (batch) + CISA KEV, temuan digroup per advisori; finding tersimpan</td></tr>
-  <tr><td>POST <code>/v1/research/advisory/verify</code></td><td><code>{finding_id, evidence_ids[]}</code></td><td>View finding dengan status naik ke <code>"temuan terverifikasi"</code> (evidence harus ada di workspace; id tak dikenal → 400)</td></tr>
-  <tr><td>GET <code>/v1/research/advisory/findings</code></td><td>query <code>workspace?, status?</code></td><td><code>{workspace, total, findings[], request_id}</code> — filter status: <code>advisori+cocok</code> / <code>temuan+terverifikasi</code> (spasi = <code>+</code>)</td></tr>
-  <tr><td>POST <code>/v1/research/report/draft</code></td><td><code>{finding_ids[], title?, template?}</code> (template hanya <code>"default"</code>)</td><td><code>{draft_markdown, finding_ids, evidence_ids, belum_diketahui[], citations[], request_id}</code> — draf markdown dari finding + evidence yang TERVERIFIKASI, dengan sitasi ter-audit (url, provider, hash, waktu fetch)</td></tr>
+  <tr><td>GET <code>/v1/research/policy-versions/{id}</code></td><td>—</td><td>One rules version (workspace-scoped)</td></tr>
+  <tr><td>GET <code>/v1/research/authorization-reviews</code></td><td>query <code>workspace?, status?</code> (pending|resolved)</td><td><code>{workspace, total, pending, reviews[], request_id}</code> — authorization reviews; every row carries <code>required_action</code> <code>perlu baca sumber asli</code> ("must read the original source")</td></tr>
+  <tr><td>GET <code>/v1/research/authorization-reviews/{id}</code></td><td>—</td><td>One authorization review (workspace-scoped)</td></tr>
+  <tr><td>POST <code>/v1/research/authorization-reviews/{id}/resolve</code></td><td><code>{note?}</code> (<code>{}</code> is allowed)</td><td>A human resolves the review (has read the original source) — removes the export block</td></tr>
+  <tr><td>POST <code>/v1/research/advisory/scan</code></td><td><code>{cargo_lock}</code> OR <code>{sbom}</code> (one of them; body max 2 MiB)</td><td><code>{workspace, packages_scanned, temuan[], unscannable[], kev_warning?, note, request_id}</code> — queries OSV (batch) + CISA KEV; findings are grouped per advisory; findings are stored</td></tr>
+  <tr><td>POST <code>/v1/research/advisory/verify</code></td><td><code>{finding_id, evidence_ids[]}</code></td><td>Finding view with status upgraded to <code>"temuan terverifikasi"</code> (evidence must exist in the workspace; unknown id → 400)</td></tr>
+  <tr><td>GET <code>/v1/research/advisory/findings</code></td><td>query <code>workspace?, status?</code></td><td><code>{workspace, total, findings[], request_id}</code> — status filter: <code>advisori+cocok</code> / <code>temuan+terverifikasi</code> (space = <code>+</code>)</td></tr>
+  <tr><td>POST <code>/v1/research/report/draft</code></td><td><code>{finding_ids[], title?, template?}</code> (template only <code>"default"</code>)</td><td><code>{draft_markdown, finding_ids, evidence_ids, belum_diketahui[], citations[], request_id}</code> — markdown draft from VERIFIED findings + evidence, with audited citations (url, provider, hash, fetch time)</td></tr>
   <tr><td>POST <code>/v1/research/summarize</code></td><td><code>{evidence_ids[] (1-10), task?}</code> — task: <code>ringkas</code> (default) | <code>kelompokkan_duplikat</code> | <code>draf_triase</code></td><td><code>{ringkasan, evidence_ids, belum_diketahui[], claims[{text,evidence_id,quote?}], model, usage?, processed[], skipped[], request_id}</code></td></tr>
-  <tr><td>POST <code>/v1/research/triage/draft</code></td><td><code>{finding_ids[] (1-10)}</code></td><td><code>{ringkasan, finding_ids, evidence_ids, belum_diketahui[], model, usage?, request_id}</code> — draft triase LLM dari finding yang sudah diverifikasi (butuh evidence terlink; tanpanya → 400)</td></tr>
-  <tr><td>POST <code>/v1/research/evidence/retention</code></td><td><code>{program, retention_days (0-3650), backup_days? (default 30)}</code></td><td><code>{policy{...}, request_id}</code> — kebijakan retensi PER PROGRAM (bukan satu angka global); ditolak (409) setelah kasus ditutup</td></tr>
-  <tr><td>POST <code>/v1/research/evidence/retention/close</code></td><td><code>{program}</code></td><td><code>{policy{closed_at, expires_at, backup_expires_at, ...}, request_id}</code> — tutup kasus: masa simpan mulai berjalan, tanggal kedaluwarsa backup dicatat; distempel sekali (409 bila sudah ditutup, 404 bila belum ada kebijakan)</td></tr>
-  <tr><td>GET <code>/v1/research/evidence/retention</code></td><td>query <code>workspace?</code></td><td><code>{workspace, policies[], purged[], request_id}</code> — sweep kasus closed + kedaluwarsa dulu (evidence + turunan FTS/fetch_cache dihapus; yang masih dirujuk finding ditahan dan dihitung), lalu daftar kebijakan</td></tr>
-  <tr><td>GET <code>/v1/research/audit-events</code></td><td>query <code>workspace?, evidence_id?, limit?, since?</code></td><td><code>{workspace, total, events[], request_id}</code> — log siapa mengakses/mengekspor/purge versi evidence mana kapan (metadata saja, isi bukti TIDAK PERNAH masuk log)</td></tr>
-  <tr><td>POST <code>/v1/research/disclosure-cases</code></td><td><code>{channel (onedoc|doctolib|github), version, program?, title?, report_ref?, report_id?}</code></td><td>Kasus pelacakan baru (status awal <code>draf siap</code>) + <code>export{exportable, blockers[]}</code> — gateway hanya MELACAK, tidak pernah mengirim/mempublikasikan</td></tr>
+  <tr><td>POST <code>/v1/research/triage/draft</code></td><td><code>{finding_ids[] (1-10)}</code></td><td><code>{ringkasan, finding_ids, evidence_ids, belum_diketahui[], model, usage?, request_id}</code> — LLM triage draft from verified findings (requires linked evidence; otherwise → 400)</td></tr>
+  <tr><td>POST <code>/v1/research/evidence/retention</code></td><td><code>{program, retention_days (0-3650), backup_days? (default 30)}</code></td><td><code>{policy{...}, request_id}</code> — retention policy PER PROGRAM (not one global number); rejected (409) after the case is closed</td></tr>
+  <tr><td>POST <code>/v1/research/evidence/retention/close</code></td><td><code>{program}</code></td><td><code>{policy{closed_at, expires_at, backup_expires_at, ...}, request_id}</code> — close the case: the retention period starts running and the backup expiration date is recorded; stamped once (409 if already closed, 404 if no policy exists yet)</td></tr>
+  <tr><td>GET <code>/v1/research/evidence/retention</code></td><td>query <code>workspace?</code></td><td><code>{workspace, policies[], purged[], request_id}</code> — first sweeps closed + expired cases (evidence + FTS/fetch_cache derivatives are deleted; items still referenced by findings are retained and counted), then lists policies</td></tr>
+  <tr><td>GET <code>/v1/research/audit-events</code></td><td>query <code>workspace?, evidence_id?, limit?, since?</code></td><td><code>{workspace, total, events[], request_id}</code> — log of who accessed/exported/purged which evidence version when (metadata only; evidence content NEVER enters the log)</td></tr>
+  <tr><td>POST <code>/v1/research/disclosure-cases</code></td><td><code>{channel (onedoc|doctolib|github), version, program?, title?, report_ref?, report_id?}</code></td><td>New tracking case (initial status <code>draf siap</code>) + <code>export{exportable, blockers[]}</code> — the gateway only TRACKS; it never sends/publishes</td></tr>
   <tr><td>GET <code>/v1/research/disclosure-cases</code></td><td>query <code>workspace?, status?, channel?</code></td><td><code>{workspace, total, cases[], request_id}</code></td></tr>
-  <tr><td>GET <code>/v1/research/disclosure-cases/{id}</code></td><td>—</td><td>Satu kasus + gerbang ekspor</td></tr>
-  <tr><td>PATCH <code>/v1/research/disclosure-cases/{id}</code></td><td><code>{status?, report_id?, version?, consent{by,version}?, policy{permits,note?}?, closed_automatically?, program?, title?}</code> (min. satu)</td><td>Kasus terbarui. Transisi status hanya maju satu langkah: <code>draf siap → dikirim privat → ditanggapi → boleh dipublikasikan</code>; <code>dikirim privat</code> butuh <code>report_id</code>; <code>boleh dipublikasikan</code> butuh persetujuan untuk versi yang tepat dan DITOLAK 409 untuk kasus yang ditutup otomatis (sticky)</td></tr>
-  <tr><td>POST <code>/v1/research/disclosure-cases/{id}/export</code></td><td>—</td><td>200 bila tanpa blocker; 409 + daftar blocker bila ada. OneDoc/Doctolib: publikasi diblokir aturan program; GitHub (HackerOne): butuh hasil cek kebijakan program, bukan tenggat generik</td></tr>
+  <tr><td>GET <code>/v1/research/disclosure-cases/{id}</code></td><td>—</td><td>One case + export gate</td></tr>
+  <tr><td>PATCH <code>/v1/research/disclosure-cases/{id}</code></td><td><code>{status?, report_id?, version?, consent{by,version}?, policy{permits,note?}?, closed_automatically?, program?, title?}</code> (min. one)</td><td>Updated case. Status transitions advance only one step: <code>draf siap → dikirim privat → ditanggapi → boleh dipublikasikan</code>; <code>dikirim privat</code> requires <code>report_id</code>; <code>boleh dipublikasikan</code> requires consent for the exact version and is REJECTED with 409 for automatically closed cases (sticky)</td></tr>
+  <tr><td>POST <code>/v1/research/disclosure-cases/{id}/export</code></td><td>—</td><td>200 when there are no blockers; 409 + blocker list when there are. OneDoc/Doctolib: publication is blocked by program rules; GitHub (HackerOne): requires the program policy-check result, not a generic deadline</td></tr>
 </table>
 
-<p>Path di luar daftar → 404 envelope JSON. Method salah pada rute yang ada → 405
-envelope JSON dengan header <code>Allow</code>.</p>
+<p>Paths outside this list → 404 JSON envelope. The wrong method on an existing route → 405
+JSON envelope with an <code>Allow</code> header.</p>
 
-<h2>7. Contoh alur end-to-end (nyata, live)</h2>
+<h2>7. End-to-end example flow (real, live)</h2>
 
-<p>Alur lengkap riset triase: cari → fetch → evidence → ringkas → scan → verify →
-laporan. Semua contoh di bawah adalah panggilan nyata ke gateway (respons dipotong
-untuk keterbacaan, tidak diubah isinya). Untuk menjalankan alur ini, temukan dulu
-paket versi lama yang diketahui rentan — di sini <code>regex 1.5.1</code>
+<p>A complete triage research flow: search → fetch → evidence → summarize → scan → verify →
+report. All examples below are real calls to the gateway (responses truncated
+for readability, content otherwise unchanged). To run this flow, first find an
+old package version known to be vulnerable — here <code>regex 1.5.1</code>
 (CVE-2022-24713).</p>
 
-<h3>Langkah 1 — Cari sumber (search)</h3>
+<h3>Step 1 — Find sources (search)</h3>
 
 <pre><code>POST /v1/research/search
 {"query":"rust regex crate CVE-2022-24713","limit":3}
@@ -247,9 +247,9 @@ paket versi lama yang diketahui rentan — di sini <code>regex 1.5.1</code>
                 "snippet":"... All versions of the regex crate before or equal to 1.5.4 are affected ...",
                 "published_at":"2022-03-08"}]}</code></pre>
 
-<p>Hasil pencarian otomatis tersimpan sebagai evidence ringan di workspace Anda.</p>
+<p>Search results are automatically stored as lightweight evidence in your workspace.</p>
 
-<h3>Langkah 2 — Fetch halaman + evidence otomatis</h3>
+<h3>Step 2 — Fetch the page + automatic evidence</h3>
 
 <pre><code>POST /v1/research/fetch
 {"url":"https://blog.rust-lang.org/2022/03/08/cve-2022-24713.html"}
@@ -258,16 +258,16 @@ paket versi lama yang diketahui rentan — di sini <code>regex 1.5.1</code>
      "url":"https://blog.rust-lang.org/2022/03/08/cve-2022-24713.html",
      "final_url":"https://blog.rust-lang.org/2022/03/08/cve-2022-24713.html",
      "title":"Security advisory for the regex crate (CVE-2022-24713) | Rust Blog",
-     "markdown":"&gt; This is a cross-post of [the official security advisory](...) ...\n\nThe Rust Security Response WG was notified that the `regex` crate did not properly limit ...(dipotong)",
+     "markdown":"&gt; This is a cross-post of [the official security advisory](...) ...\n\nThe Rust Security Response WG was notified that the `regex` crate did not properly limit ...(truncated)",
      "truncated":false,
      "cached":false,
      "evidence_id":"ev_5273fff63482",
      "request_id":"9828a26d-0058-4f0d-825d-be25bb6613fa"}</code></pre>
 
-<p><code>evidence_id</code> inilah yang dipakai di semua langkah berikutnya. Ulangi
-fetch (atau <code>max_age_s:0</code> untuk paksa fresh) → id sama (dedup konten).</p>
+<p>This <code>evidence_id</code> is used by all following steps. Repeat the
+fetch (or use <code>max_age_s:0</code> to force fresh) → same id (content dedup).</p>
 
-<h3>Langkah 3 — Lihat evidence tersimpan</h3>
+<h3>Step 3 — View stored evidence</h3>
 
 <pre><code>GET /v1/research/evidence?limit=3
 
@@ -278,7 +278,7 @@ fetch (atau <code>max_age_s:0</code> untuk paksa fresh) → id sama (dedup konte
                  "fetched_at":1795927656}],
      "request_id":"..."}</code></pre>
 
-<h3>Langkah 4 — Ringkas dengan LLM (summarize, 15-30 detik)</h3>
+<h3>Step 4 — Summarize with the LLM (summarize, 15-30 seconds)</h3>
 
 <pre><code>POST /v1/research/summarize
 {"evidence_ids":["ev_5273fff63482"]}
@@ -298,7 +298,7 @@ fetch (atau <code>max_age_s:0</code> untuk paksa fresh) → id sama (dedup konte
      "skipped":[],
      "request_id":"..."}</code></pre>
 
-<h3>Langkah 5 — Scan Cargo.lock → finding</h3>
+<h3>Step 5 — Scan Cargo.lock → finding</h3>
 
 <pre><code>POST /v1/research/advisory/scan
 {"cargo_lock":"[[package]]\nname = \"regex\"\nversion = \"1.5.1\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.136\"\n"}
@@ -319,7 +319,7 @@ fetch (atau <code>max_age_s:0</code> untuk paksa fresh) → id sama (dedup konte
      "note":"kev=true hanya berarti CVE tercantum di CISA KEV ...",
      "request_id":"611ff8d2-2138-4c71-b98b-c4a4b5f0ab8d"}</code></pre>
 
-<h3>Langkah 6 — Verify finding dengan evidence</h3>
+<h3>Step 6 — Verify the finding with evidence</h3>
 
 <pre><code>POST /v1/research/advisory/verify
 {"finding_id":"fnd_2cedd0c1831f","evidence_ids":["ev_5273fff63482"]}
@@ -337,12 +337,12 @@ fetch (atau <code>max_age_s:0</code> untuk paksa fresh) → id sama (dedup konte
      "summary":"Rust's regex crate vulnerable to regular expression denial of service",
      "request_id":"723428ae-d04e-4595-b4ec-f4e05f528908"}</code></pre>
 
-<h3>Langkah 7 — Laporan (report/draft)</h3>
+<h3>Step 7 — Report (report/draft)</h3>
 
 <pre><code>POST /v1/research/report/draft
 {"finding_ids":["fnd_2cedd0c1831f"],"title":"Contoh Laporan Triase"}
 
-200 {"draft_markdown":"# Contoh Laporan Triase\n\n&gt; Draf dibuat otomatis dari evidence tersimpan (read-only) ...\n\n### 1. CVE-2022-24713\n- Paket: `regex` versi `1.5.1` (crates.io)\n- CVE: CVE-2022-24713\n- Severity: HIGH\n- CVSS: CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H\n- KEV: tidak\n- Status: temuan terverifikasi\n...(dipotong)",
+200 {"draft_markdown":"# Contoh Laporan Triase\n\n&gt; Draf dibuat otomatis dari evidence tersimpan (read-only) ...\n\n### 1. CVE-2022-24713\n- Paket: `regex` versi `1.5.1` (crates.io)\n- CVE: CVE-2022-24713\n- Severity: HIGH\n- CVSS: CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H\n- KEV: tidak\n- Status: temuan terverifikasi\n...(truncated)",
      "finding_ids":["fnd_2cedd0c1831f"],
      "evidence_ids":["ev_5273fff63482"],
      "belum_diketahui":[],
@@ -355,23 +355,23 @@ fetch (atau <code>max_age_s:0</code> untuk paksa fresh) → id sama (dedup konte
                    "truncated":false}],
      "request_id":"4f42bc65-ba02-4fc4-bac8-5da2161b17f0"}</code></pre>
 
-<p class="ok">Selesai — laporan triase dengan sitasi ter-audit dihasilkan hanya dari
-7 panggilan API.</p>
+<p class="ok">Done — a triage report with audited citations is generated in only
+7 API calls.</p>
 
-<h2>8. Tips kegagalan</h2>
+<h2>8. Failure tips</h2>
 
 <ul>
-  <li><code>429</code>: baca <code>error.retry_after_s</code>, tunggu minimal
-  sebanyak itu, lalu ulangi — request tidak dijalankan.</li>
-  <li><code>502/504</code> di search/fetch: kegagalan upstream (search provider/Firecrawl),
-  aman diulangi setelah beberapa detik.</li>
-  <li><code>502 llm_bad_output</code> jarang; jalankan ulang summarize.</li>
-  <li><code>summarize</code> membalas id yang tak dikenal via <code>skipped[]</code>
-  (bukan error) — cek <code>processed[]</code> untuk id yang benar-benar diringkas;
-  bila SEMUA id tak dikenal → 400.</li>
-  <li>Finding tidak bisa dihapus; scan ulang data sama bersifat idempoten (id
-  finding sama). Evidence yang sudah dirujuk finding ditolak hapus (409).</li>
-  <li>Lupa header auth → 401; semua rute <code>/v1/research/*</code> butuh key.</li>
+  <li><code>429</code>: read <code>error.retry_after_s</code>, wait at least
+  that long, then retry — the request was not executed.</li>
+  <li><code>502/504</code> on search/fetch: upstream failure (search provider/Firecrawl),
+  safe to retry after a few seconds.</li>
+  <li><code>502 llm_bad_output</code> is rare; rerun summarize.</li>
+  <li><code>summarize</code> reports unknown ids through <code>skipped[]</code>
+  (not an error) — check <code>processed[]</code> for the ids that were actually summarized;
+  if ALL ids are unknown → 400.</li>
+  <li>Findings cannot be deleted; rescanning the same data is idempotent (same
+  finding id). Evidence already referenced by a finding cannot be deleted (409).</li>
+  <li>Forgetting the auth header → 401; all <code>/v1/research/*</code> routes require a key.</li>
 </ul>
 
 </body>

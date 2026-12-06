@@ -2962,17 +2962,17 @@ mod tests {
             "retry_after_s",
             "max_age_s",
             // exact limits, straight from the code
-            "65.536",
-            "20.000",
-            "2.000",
+            "65,536",
+            "20,000",
+            "2,000",
             "2 MiB",
             "100",
             "50",
             "20",
             "10",
-            "5 req/detik",
+            "5 req/sec",
             "800",
-            "86.400",
+            "86,400",
             // endpoint list + example flow
             "/v1/research/search",
             "/v1/research/aisa/search",
@@ -2991,7 +2991,7 @@ mod tests {
             "evidence_id",
             "finding_id",
             "temuan terverifikasi",
-            "Contoh alur",
+            "End-to-end example flow",
         ] {
             assert!(body.contains(keyword), "docs must mention {:?}", keyword);
         }
