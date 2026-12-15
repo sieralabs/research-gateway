@@ -1027,6 +1027,51 @@ pub fn build_gateway_request(
     }
 }
 
+/// Format a parsed JSON gateway response value, `Link` pagination header, and
+/// status into an MCP `tools/call` result envelope while redacting all supplied secrets.
+pub fn format_gateway_json_value(
+    status_code: u16,
+    is_success: bool,
+    link_header: Option<&str>,
+    mut parsed: Value,
+    secrets: &[&str],
+) -> Value {
+    let clean_link = link_header
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| redact_secrets(s, secrets));
+
+    for &secret_str in secrets {
+        redact_json_value(&mut parsed, secret_str);
+    }
+    let formatted = if let Value::Object(map) = &mut parsed {
+        if let Some(link) = &clean_link {
+            map.entry("link_header".to_string())
+                .or_insert_with(|| Value::String(link.clone()));
+        }
+        if !is_success {
+            map.entry("http_status".to_string())
+                .or_insert_with(|| serde_json::json!(status_code));
+        }
+        serde_json::to_string_pretty(&parsed).unwrap_or_default()
+    } else {
+        let pretty = serde_json::to_string_pretty(&parsed).unwrap_or_default();
+        match (clean_link.as_deref(), is_success) {
+            (Some(link), false) => format!("HTTP {}\nLink: {}\n\n{}", status_code, link, pretty),
+            (Some(link), true) => format!("Link: {}\n\n{}", link, pretty),
+            (None, false) => format!("HTTP {}\n\n{}", status_code, pretty),
+            (None, true) => pretty,
+        }
+    };
+    let safe_text = redact_secrets(&formatted, secrets);
+
+    if is_success {
+        tool_ok_result(&safe_text)
+    } else {
+        tool_error_result(&safe_text)
+    }
+}
+
 /// Format a gateway HTTP response body, `Link` pagination header, and status
 /// into an MCP `tools/call` result envelope while redacting all supplied secrets.
 pub fn format_gateway_response(
@@ -1036,52 +1081,26 @@ pub fn format_gateway_response(
     raw_body: &str,
     secrets: &[&str],
 ) -> Value {
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw_body) {
+        return format_gateway_json_value(status_code, is_success, link_header, parsed, secrets);
+    }
+
     let clean_link = link_header
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| redact_secrets(s, secrets));
 
-    let formatted = match serde_json::from_str::<Value>(raw_body) {
-        Ok(mut parsed) => {
-            for &secret_str in secrets {
-                redact_json_value(&mut parsed, secret_str);
-            }
-            if let Value::Object(map) = &mut parsed {
-                if let Some(link) = &clean_link {
-                    map.entry("link_header".to_string())
-                        .or_insert_with(|| Value::String(link.clone()));
-                }
-                if !is_success {
-                    map.entry("http_status".to_string())
-                        .or_insert_with(|| serde_json::json!(status_code));
-                }
-                serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| raw_body.to_string())
-            } else {
-                let pretty =
-                    serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| raw_body.to_string());
-                match (clean_link.as_deref(), is_success) {
-                    (Some(link), false) => {
-                        format!("HTTP {}\nLink: {}\n\n{}", status_code, link, pretty)
-                    }
-                    (Some(link), true) => format!("Link: {}\n\n{}", link, pretty),
-                    (None, false) => format!("HTTP {}\n\n{}", status_code, pretty),
-                    (None, true) => pretty,
-                }
-            }
-        }
-        Err(_) if !raw_body.trim().is_empty() => match (clean_link.as_deref(), is_success) {
+    let formatted = if !raw_body.trim().is_empty() {
+        match (clean_link.as_deref(), is_success) {
             (Some(link), false) => format!("HTTP {}\nLink: {}\n\n{}", status_code, link, raw_body),
             (Some(link), true) => format!("Link: {}\n\n{}", link, raw_body),
             (None, false) => format!("HTTP {}\n\n{}", status_code, raw_body),
             (None, true) => raw_body.to_string(),
-        },
-        Err(_) => {
-            if let Some(link) = &clean_link {
-                format!("Link: {}\n\nHTTP {}", link, status_code)
-            } else {
-                format!("HTTP {}", status_code)
-            }
         }
+    } else if let Some(link) = &clean_link {
+        format!("Link: {}\n\nHTTP {}", link, status_code)
+    } else {
+        format!("HTTP {}", status_code)
     };
     let safe_text = redact_secrets(&formatted, secrets);
 

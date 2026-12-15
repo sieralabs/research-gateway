@@ -84,7 +84,7 @@ pub fn openapi_json() -> serde_json::Value {
                 "post": {
                     "tags": ["mcp"],
                     "summary": "Stateless Streamable HTTP MCP endpoint (JSON-RPC 2.0: initialize, ping, tools/list, notifications/*, tools/call)",
-                    "description": "Dispatches MCP protocol methods and all 55 gateway tools in-process (max 2 MiB JSON-RPC body). initialize, ping, tools/list, notifications/*, and tools/call research_health work without auth; /v1/research/* tool calls require Authorization: Bearer <key> or X-Api-Key: <key>.",
+                    "description": "Dispatches MCP protocol methods and all 55 gateway tools in-process (max 2 MiB JSON-RPC body, 16 MiB response budget with batch compaction). Supports MCP revisions 2025-06-18, 2025-03-26 (default), and 2024-11-05. initialize, ping, tools/list, notifications/*, and tools/call research_health work without auth; /v1/research/* tool calls require Authorization: Bearer <key> or X-Api-Key: <key>.",
                     "security": [ {}, { "bearerAuth": [] }, { "apiKeyHeader": [] } ],
                     "requestBody": {
                         "required": true,
@@ -92,10 +92,10 @@ pub fn openapi_json() -> serde_json::Value {
                     },
                     "responses": {
                         "200": {
-                            "description": "JSON-RPC 2.0 response (with MCP-Protocol-Version: 2024-11-05 header)",
+                            "description": "JSON-RPC 2.0 response (with MCP-Protocol-Version header, default 2025-03-26)",
                             "headers": {
                                 "MCP-Protocol-Version": {
-                                    "description": "MCP protocol version (2024-11-05)",
+                                    "description": "Negotiated or validated MCP protocol revision (2025-06-18 | 2025-03-26 | 2024-11-05)",
                                     "schema": { "type": "string" }
                                 }
                             },
@@ -106,7 +106,7 @@ pub fn openapi_json() -> serde_json::Value {
                             }
                         },
                         "202": {
-                            "description": "JSON-RPC 2.0 notification accepted (empty body, MCP-Protocol-Version: 2024-11-05 header)"
+                            "description": "JSON-RPC 2.0 notification accepted (empty body, MCP-Protocol-Version header)"
                         },
                         "400": {
                             "description": "Parse error (-32700) or Invalid Request (-32600)",

@@ -8139,7 +8139,7 @@ Both redirect destinations serve these words.",
         let client = reqwest::Client::new();
         let mcp_url = format!("{}/mcp", base);
 
-        // 1. initialize without auth -> 200 OK, Content-Type: application/json, MCP-Protocol-Version: 2024-11-05
+        // 1. initialize without auth -> 200 OK, Content-Type: application/json, MCP-Protocol-Version: 2025-03-26
         let init_resp = client
             .post(&mcp_url)
             .json(&json!({
@@ -8163,27 +8163,99 @@ Both redirect destinations serve these words.",
                 .headers()
                 .get("mcp-protocol-version")
                 .and_then(|v| v.to_str().ok()),
-            Some("2024-11-05")
+            Some("2025-03-26")
         );
         let init_json: serde_json::Value = init_resp.json().await.unwrap();
         assert_eq!(init_json["id"], json!(1));
-        assert_eq!(init_json["result"]["protocolVersion"], json!("2024-11-05"));
+        assert_eq!(init_json["result"]["protocolVersion"], json!("2025-03-26"));
         assert_eq!(
             init_json["result"]["serverInfo"]["name"],
             json!("siera-research-gateway")
         );
 
-        // 2. ping without auth -> 200 OK, {}
+        // 1b. initialize negotiates 2025-06-18 and falls back on unsupported versions
+        let init_2025_06 = client
+            .post(&mcp_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_2025_06.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            init_2025_06
+                .headers()
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2025-06-18")
+        );
+        let init_2025_06_json: serde_json::Value = init_2025_06.json().await.unwrap();
+        assert_eq!(
+            init_2025_06_json["result"]["protocolVersion"],
+            json!("2025-06-18")
+        );
+
+        let init_fallback = client
+            .post(&mcp_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "initialize",
+                "params": { "protocolVersion": "1999-01-01" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_fallback.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            init_fallback
+                .headers()
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2025-03-26")
+        );
+        let init_fallback_json: serde_json::Value = init_fallback.json().await.unwrap();
+        assert_eq!(
+            init_fallback_json["result"]["protocolVersion"],
+            json!("2025-03-26")
+        );
+
+        // 2. ping without auth (with valid MCP-Protocol-Version header) -> 200 OK, {}
         let ping_resp = client
             .post(&mcp_url)
+            .header("MCP-Protocol-Version", "2024-11-05")
             .json(&json!({ "jsonrpc": "2.0", "id": "p1", "method": "ping" }))
             .send()
             .await
             .unwrap();
         assert_eq!(ping_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            ping_resp
+                .headers()
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2024-11-05")
+        );
         let ping_json: serde_json::Value = ping_resp.json().await.unwrap();
         assert_eq!(ping_json["id"], json!("p1"));
         assert_eq!(ping_json["result"], json!({}));
+
+        // 2b. follow-up with unsupported MCP-Protocol-Version header -> 400 Bad Request (-32600)
+        let bad_ver_resp = client
+            .post(&mcp_url)
+            .header("MCP-Protocol-Version", "2024-01-01")
+            .json(&json!({ "jsonrpc": "2.0", "id": "p2", "method": "ping" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ver_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let bad_ver_json: serde_json::Value = bad_ver_resp.json().await.unwrap();
+        assert_eq!(bad_ver_json["id"], json!("p2"));
+        assert_eq!(bad_ver_json["error"]["code"], json!(-32600));
 
         // 3. tools/list without auth -> 200 OK, all 55 tools
         let list_resp = client
@@ -8210,7 +8282,7 @@ Both redirect destinations serve these words.",
                 .headers()
                 .get("mcp-protocol-version")
                 .and_then(|v| v.to_str().ok()),
-            Some("2024-11-05")
+            Some("2025-03-26")
         );
         assert!(notif_resp.bytes().await.unwrap().is_empty());
 
@@ -8349,7 +8421,7 @@ Both redirect destinations serve these words.",
                 .headers()
                 .get("mcp-protocol-version")
                 .and_then(|v| v.to_str().ok()),
-            Some("2024-11-05")
+            Some("2025-03-26")
         );
         let bad_json: serde_json::Value = bad_json_resp.json().await.unwrap();
         assert_eq!(bad_json["id"], serde_json::Value::Null);

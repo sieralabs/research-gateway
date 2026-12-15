@@ -14,9 +14,9 @@ mod tests;
 #[allow(unused_imports)]
 pub use dispatch::{
     build_gateway_request, build_query_string, encode_entity_segment, encode_path_segment,
-    execute_http_request, format_gateway_response, redact_json_value, redact_secret,
-    redact_secrets, resolve_target_base_url, tool_error_result, tool_ok_result, url_encode,
-    GatewayRequest, HttpMethod, HOSTED_GATEWAY_URL, REQUEST_TIMEOUT,
+    execute_http_request, format_gateway_json_value, format_gateway_response, redact_json_value,
+    redact_secret, redact_secrets, resolve_target_base_url, tool_error_result, tool_ok_result,
+    url_encode, GatewayRequest, HttpMethod, HOSTED_GATEWAY_URL, REQUEST_TIMEOUT,
 };
 #[allow(unused_imports)]
 pub use tools::{all_tools, find_tool, schema_for, tool_definitions, ToolKind, ToolSpec};
@@ -606,8 +606,12 @@ where
 }
 
 pub(crate) fn initialize_result() -> Value {
+    initialize_result_for(MCP_PROTOCOL_VERSION)
+}
+
+pub(crate) fn initialize_result_for(protocol_version: &str) -> Value {
     json!({
-        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "protocolVersion": protocol_version,
         "capabilities": {
             "tools": {}
         },

@@ -206,7 +206,7 @@ missing link is not proof that content beyond that boundary does not exist.</p>
   <tr><td>GET <code>/healthz</code></td><td>—</td><td><code>{"status":"ok"}</code> (no auth, no request_id)</td></tr>
   <tr><td>GET <code>/docs</code></td><td>—</td><td>This page (no auth)</td></tr>
   <tr><td>GET <code>/openapi.json</code></td><td>—</td><td>OpenAPI 3.0 specification (no auth)</td></tr>
-  <tr><td>POST <code>/mcp</code></td><td>JSON-RPC 2.0 <code>{jsonrpc:"2.0", id?, method, params?}</code> (max 2 MiB)</td><td>Stateless Streamable HTTP MCP (<code>200</code> + <code>MCP-Protocol-Version: 2024-11-05</code>, or <code>202 Accepted</code> for notifications); <code>initialize</code>, <code>ping</code>, <code>tools/list</code>, and <code>research_health</code> need no auth, <code>/v1/research/*</code> tools require <code>Bearer</code> / <code>X-Api-Key</code></td></tr>
+  <tr><td>POST <code>/mcp</code></td><td>JSON-RPC 2.0 <code>{jsonrpc:"2.0", id?, method, params?}</code> (max 2 MiB)</td><td>Stateless Streamable HTTP MCP (<code>200</code> + <code>MCP-Protocol-Version</code> default <code>2025-03-26</code>; supports <code>2025-06-18</code>, <code>2025-03-26</code>, <code>2024-11-05</code>; <code>202 Accepted</code> for notifications); <code>initialize</code>, <code>ping</code>, <code>tools/list</code>, and <code>research_health</code> need no auth, <code>/v1/research/*</code> tools require <code>Bearer</code> / <code>X-Api-Key</code></td></tr>
   <tr><td>POST <code>/v1/research/search</code></td><td><code>{query, limit?, offset?, site?, published_after?}</code></td><td><code>{provider, results[{url,title,snippet,published_at}], offset, limit, next_offset?, request_id}</code> — results are automatically stored as lightweight evidence</td></tr>
   <tr><td>POST <code>/v1/research/aisa/search</code></td><td><code>{query, limit?}</code></td><td><code>{provider:"aisa-search", query, results[{url,title,snippet,score?}], cost_usd, cost_known, lookups_today, daily_cap, request_id}</code> — cited web search via AIsa for user reviews/complaints; results are stored as lightweight evidence; the per-agent cap of 50 lookups/day is enforced</td></tr>
   <tr><td>POST <code>/v1/research/fetch</code></td><td><code>{url, max_age_s?, links?, raw?, offset?, max_chars?}</code></td><td><code>{provider, url, final_url?, title?, markdown, truncated, cached, offset, max_chars, next_offset?, evidence_id?, request_id}</code>; with <code>raw:true</code>, content is instead <code>{body,status,headers}</code> and <code>markdown</code> is omitted</td></tr>
@@ -414,7 +414,7 @@ fetch (or use <code>max_age_s:0</code> to force fresh) → same id (content dedu
 
 <h2>9. MCP server (Streamable HTTP <code>POST /mcp</code> &amp; stdio <code>research-gateway mcp</code>)</h2>
 
-<p>The gateway exposes all <strong>55 MCP tools</strong> (100% route/method parity with OpenAPI) over two transports using protocol version <code>2024-11-05</code>:</p>
+<p>The gateway exposes all <strong>55 MCP tools</strong> (100% route/method parity with OpenAPI) over two transports: Streamable HTTP defaults to <code>2025-03-26</code> (negotiating <code>2025-06-18</code>, <code>2025-03-26</code>, and <code>2024-11-05</code>), and stdio uses <code>2024-11-05</code>:</p>
 
 <h3>Option A — Remote Streamable HTTP (<code>POST /mcp</code>, zero local install)</h3>
 

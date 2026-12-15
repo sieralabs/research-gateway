@@ -35,7 +35,7 @@ under the License.
   <img src="https://img.shields.io/badge/version-0.2.0-5eead4?style=flat-square&labelColor=17120d" alt="Version 0.2.0" />
   <img src="https://img.shields.io/badge/Rust-2021_%C2%B7_Axum_0.8_%2B_Tokio-d6adf2?style=flat-square&labelColor=17120d" alt="Rust Axum 0.8 + Tokio" />
   <img src="https://img.shields.io/badge/SQLite-rusqlite_0.43_(bundled)-74b9ff?style=flat-square&labelColor=17120d" alt="SQLite rusqlite" />
-  <a href="#verify--tests"><img src="https://img.shields.io/badge/Tests-322_Passing_(1_ignored)-10b981?style=flat-square&labelColor=17120d" alt="Tests Passing" /></a>
+  <a href="#verify--tests"><img src="https://img.shields.io/badge/Tests-325_Passing_(1_ignored)-10b981?style=flat-square&labelColor=17120d" alt="Tests Passing" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-BUSL--1.1-f3f5f8?style=flat-square&labelColor=17120d" alt="License BUSL-1.1" /></a>
 </p>
 
@@ -67,7 +67,7 @@ Built in **Rust (`axum` + `tokio` + bundled `rusqlite`)** by **SIERA Labs** at [
 | **MCP Server (HTTP + Stdio)** | **`55` tools** (`POST /mcp` Streamable HTTP + `research-gateway mcp` stdio) | [`src/mcp/mod.rs`](src/mcp/mod.rs) + [`src/mcp/http.rs`](src/mcp/http.rs) |
 | **Fetch Window & Cache** | **`50,000` chars** default (`500,000` max window) · **`24h` SQLite cache** | [`src/upstream.rs`](src/upstream.rs) + [`src/store.rs`](src/store.rs) |
 | **Concurrency & Coalescing** | In-process **`Singleflight`** coalescing + up to **`20` ops/batch** | [`src/singleflight.rs`](src/singleflight.rs) + [`src/core.rs`](src/core.rs) |
-| **Automated Test Suite** | **`322 passed`** (`0` failed, `1` ignored) via `cargo test` | [`cargo test`](#verify--tests) + [CI](.github/workflows/ci.yml) |
+| **Automated Test Suite** | **`325 passed`** (`0` failed, `1` ignored) via `cargo test` | [`cargo test`](#verify--tests) + [CI](.github/workflows/ci.yml) |
 | **Secret Isolation** | `LoadCredential=gateway-env:` · `SIGHUP` key reload · **zero key forwarding** | [`src/config.rs`](src/config.rs) + [`src/auth.rs`](src/auth.rs) |
 
 ---
@@ -82,7 +82,7 @@ Built in **Rust (`axum` + `tokio` + bundled `rusqlite`)** by **SIERA Labs** at [
 | **Quickstart & Playground (`/docs`)** | [tool.sieralabs.com/docs](https://tool.sieralabs.com/docs) | None | Static quickstart guide + Interactive API Playground (in-memory key, zero storage/XSS) |
 | **OpenAPI 3.0.3 Spec (`/openapi.json`)** | [tool.sieralabs.com/openapi.json](https://tool.sieralabs.com/openapi.json) | None | Machine-readable schema (`46` paths, `115` schemas, `v0.2.0`) |
 | **Liveness Probe (`/healthz`)** | [tool.sieralabs.com/healthz](https://tool.sieralabs.com/healthz) | None | Lightweight JSON status probe (`{"status":"ok"}`) |
-| **Streamable HTTP MCP (`/mcp`)** | `https://tool.sieralabs.com/mcp` | Optional (`Bearer` / `X-Api-Key` for `/v1/*`) | Stateless Streamable HTTP MCP endpoint (`55` tools, `MCP-Protocol-Version: 2024-11-05`) |
+| **Streamable HTTP MCP (`/mcp`)** | `https://tool.sieralabs.com/mcp` | Optional (`Bearer` / `X-Api-Key` for `/v1/*`) | Stateless Streamable HTTP MCP endpoint (`55` tools, default `MCP-Protocol-Version: 2025-03-26`; supports `2025-06-18`, `2025-03-26`, `2024-11-05`) |
 | **Agent API (`/v1/research/*`)** | `https://tool.sieralabs.com/v1/research/*` | `Bearer` / `X-Api-Key` | Search, fetch, batch, evidence, profiles, watches, intel, triage & LLM summaries |
 
 ---
@@ -296,7 +296,7 @@ Presets built into [`src/compare.rs`](src/compare.rs): `hackathon`, `project`, `
 
 ## MCP Server (Streamable HTTP & Stdio)
 
-The gateway exposes all **`55` MCP tools** (100% parity with `/healthz` and all `/v1/research/*` operations, `protocolVersion: 2024-11-05`) over two transports directly from the compiled Rust binary:
+The gateway exposes all **`55` MCP tools** (100% parity with `/healthz` and all `/v1/research/*` operations; Streamable HTTP negotiates `2025-06-18`, `2025-03-26` [default], and `2024-11-05`, while stdio uses `2024-11-05`) over two transports directly from the compiled Rust binary:
 
 ### 1. Remote Streamable HTTP (`POST /mcp`)
 
@@ -497,7 +497,7 @@ cargo test
 cargo audit
 ```
 
-Latest verified test run: **`322 passed; 0 failed; 1 ignored`** (covering search/fetch cascades, singleflight coalescing, SQLite caching/quotas, SSRF blocking, intake redaction, OSV/CISA KEV triage, disclosure export gates, policy-version authorization reviews, citation-checked Muse summaries, batch pagination `Link` headers, `SIGHUP` key hot-reload, `--help`/`--version` CLI flags, `GET /` redirect, Interactive API Playground XSS/storage invariants, `46/46` OpenAPI parity, `55`-tool MCP stdio tests, and stateless Streamable HTTP `POST /mcp` integration tests).
+Latest verified test run: **`325 passed; 0 failed; 1 ignored`** (covering search/fetch cascades, singleflight coalescing, SQLite caching/quotas, SSRF blocking, intake redaction, OSV/CISA KEV triage, disclosure export gates, policy-version authorization reviews, citation-checked Muse summaries, batch pagination `Link` headers, `SIGHUP` key hot-reload, `--help`/`--version` CLI flags, `GET /` redirect, Interactive API Playground XSS/storage invariants, `46/46` OpenAPI parity, `55`-tool MCP stdio tests, and stateless Streamable HTTP `POST /mcp` integration tests).
 
 ---
 
