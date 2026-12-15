@@ -99,19 +99,36 @@ fn build_app(auth_state: Arc<auth::AuthState>, app_state: Arc<AppState>) -> Rout
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
     Serve,
-    Mcp,
-    Version,
-    Help,
-    UnknownFlag(String),
+    RunMcp,
+    PrintVersion,
+    PrintHelp,
+    UsageError(String),
 }
 
-fn parse_cli_action(arg: Option<&str>) -> CliAction {
-    match arg {
-        Some("mcp") => CliAction::Mcp,
-        Some("--version" | "-V" | "version") => CliAction::Version,
-        Some("--help" | "-h" | "help") => CliAction::Help,
-        Some(flag) if flag.starts_with('-') => CliAction::UnknownFlag(flag.to_string()),
-        _ => CliAction::Serve,
+fn parse_cli_action(args: &[String]) -> CliAction {
+    let strs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match strs.as_slice() {
+        [] => CliAction::Serve,
+        ["--version" | "-V" | "version"] => CliAction::PrintVersion,
+        ["--help" | "-h" | "help"] => CliAction::PrintHelp,
+        ["--version" | "-V" | "version", extra, ..] | ["--help" | "-h" | "help", extra, ..] => {
+            CliAction::UsageError(format!("unexpected argument: {}", extra))
+        }
+        ["mcp"] => CliAction::RunMcp,
+        ["mcp", rest @ ..] => {
+            if let Some(bad) = rest
+                .iter()
+                .find(|a| !matches!(**a, "--help" | "-h" | "help" | "--version" | "-V"))
+            {
+                return CliAction::UsageError(format!("unexpected argument for mcp: {}", bad));
+            }
+            if rest.iter().any(|a| matches!(*a, "--help" | "-h" | "help")) {
+                CliAction::PrintHelp
+            } else {
+                CliAction::PrintVersion
+            }
+        }
+        [first, ..] => CliAction::UsageError(format!("unexpected argument: {}", first)),
     }
 }
 
@@ -137,24 +154,25 @@ fn format_help() -> String {
 
 #[tokio::main]
 async fn main() {
-    match parse_cli_action(std::env::args().nth(1).as_deref()) {
-        CliAction::Mcp => {
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_cli_action(&cli_args) {
+        CliAction::RunMcp => {
             if let Err(e) = mcp::run_mcp_stdio().await {
                 eprintln!("research-gateway mcp: {}", e);
                 std::process::exit(1);
             }
             return;
         }
-        CliAction::Version => {
+        CliAction::PrintVersion => {
             println!("{}", format_version());
             return;
         }
-        CliAction::Help => {
+        CliAction::PrintHelp => {
             print!("{}", format_help());
             return;
         }
-        CliAction::UnknownFlag(flag) => {
-            eprintln!("unknown option: {}\n\n{}", flag, format_help());
+        CliAction::UsageError(msg) => {
+            eprintln!("{}\n\n{}", msg, format_help());
             std::process::exit(2);
         }
         CliAction::Serve => {}
@@ -236,6 +254,20 @@ async fn main() {
     let reload_state = auth_state.clone();
     let app = build_app(auth_state, app_state);
 
+    // Register SIGHUP before binding the listening socket so an early SIGHUP
+    // during startup never terminates the process with the default signal action.
+    #[cfg(unix)]
+    let sighup_rx = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                "failed to register SIGHUP handler for key hot-reload"
+            );
+            None
+        }
+    };
+
     let listener = match tokio::net::TcpListener::bind(&cfg.bind).await {
         Ok(l) => l,
         Err(e) => {
@@ -246,32 +278,23 @@ async fn main() {
     tracing::info!("research-gateway listening on {}", cfg.bind);
 
     #[cfg(unix)]
-    tokio::spawn(async move {
-        let mut sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-        {
-            Ok(s) => s,
-            Err(err) => {
-                tracing::error!(
-                    error = %err,
-                    "failed to register SIGHUP handler for key hot-reload"
-                );
-                return;
-            }
-        };
-        while sighup.recv().await.is_some() {
-            match reload_state.reload() {
-                Ok(count) => {
-                    tracing::info!(keys = count, "reloaded agent keys on SIGHUP");
-                }
-                Err(err) => {
-                    tracing::error!(
-                        error = %err,
-                        "failed to reload agent keys on SIGHUP; keeping previous keys"
-                    );
+    if let Some(mut sighup) = sighup_rx {
+        tokio::spawn(async move {
+            while sighup.recv().await.is_some() {
+                match reload_state.reload() {
+                    Ok(count) => {
+                        tracing::info!(keys = count, "reloaded agent keys on SIGHUP");
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            error = %err,
+                            "failed to reload agent keys on SIGHUP; keeping previous keys"
+                        );
+                    }
                 }
             }
-        }
-    });
+        });
+    }
 
     axum::serve(listener, app).await.expect("server error");
 }
@@ -7659,18 +7682,71 @@ Both redirect destinations serve these words.",
 
     #[test]
     fn cli_version_and_help_formatting_and_dispatch() {
-        assert_eq!(parse_cli_action(None), CliAction::Serve);
-        assert_eq!(parse_cli_action(Some("mcp")), CliAction::Mcp);
-        assert_eq!(parse_cli_action(Some("--version")), CliAction::Version);
-        assert_eq!(parse_cli_action(Some("-V")), CliAction::Version);
-        assert_eq!(parse_cli_action(Some("version")), CliAction::Version);
-        assert_eq!(parse_cli_action(Some("--help")), CliAction::Help);
-        assert_eq!(parse_cli_action(Some("-h")), CliAction::Help);
-        assert_eq!(parse_cli_action(Some("help")), CliAction::Help);
+        let args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(parse_cli_action(&args(&[])), CliAction::Serve);
+        assert_eq!(parse_cli_action(&args(&["mcp"])), CliAction::RunMcp);
         assert_eq!(
-            parse_cli_action(Some("--unknown")),
-            CliAction::UnknownFlag("--unknown".to_string())
+            parse_cli_action(&args(&["--version"])),
+            CliAction::PrintVersion
         );
+        assert_eq!(parse_cli_action(&args(&["-V"])), CliAction::PrintVersion);
+        assert_eq!(
+            parse_cli_action(&args(&["version"])),
+            CliAction::PrintVersion
+        );
+        assert_eq!(parse_cli_action(&args(&["--help"])), CliAction::PrintHelp);
+        assert_eq!(parse_cli_action(&args(&["-h"])), CliAction::PrintHelp);
+        assert_eq!(parse_cli_action(&args(&["help"])), CliAction::PrintHelp);
+        assert_eq!(
+            parse_cli_action(&args(&["mcp", "--help"])),
+            CliAction::PrintHelp
+        );
+        assert_eq!(
+            parse_cli_action(&args(&["mcp", "-h"])),
+            CliAction::PrintHelp
+        );
+        assert_eq!(
+            parse_cli_action(&args(&["mcp", "help"])),
+            CliAction::PrintHelp
+        );
+        assert_eq!(
+            parse_cli_action(&args(&["mcp", "--version"])),
+            CliAction::PrintVersion
+        );
+        assert_eq!(
+            parse_cli_action(&args(&["mcp", "-V"])),
+            CliAction::PrintVersion
+        );
+        assert!(matches!(
+            parse_cli_action(&args(&["mcp", "--unknown"])),
+            CliAction::UsageError(_)
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["mcp", "extra"])),
+            CliAction::UsageError(_)
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["mcp", "--help", "--unknown"])),
+            CliAction::UsageError(_)
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["--unknown"])),
+            CliAction::UsageError(_)
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["serve", "extra"])),
+            CliAction::UsageError(_)
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["--version", "extra"])),
+            CliAction::UsageError(_)
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["--help", "extra"])),
+            CliAction::UsageError(_)
+        ));
 
         let version = format_version();
         assert_eq!(
@@ -7684,5 +7760,12 @@ Both redirect destinations serve these words.",
         assert!(help.contains("SIGHUP"));
         assert!(help.contains("--version"));
         assert!(help.contains("--help"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sighup_signal_registration_succeeds_before_serve() {
+        let sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup());
+        assert!(sig.is_ok(), "SIGHUP handler registration must succeed");
     }
 }
