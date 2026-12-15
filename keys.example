@@ -1,0 +1,21 @@
+# Per-agent API keys template for research-gateway (one agent per line: name=<key>).
+#
+# Quickstart (creates a gitignored `*-keys` file with restrictive permissions):
+#   1. Generate a real key file with a random 64-hex key per agent:
+#        printf 'default-agent=%s\n' "$(openssl rand -hex 32)" > gateway-keys
+#   2. Restrict permissions so only the owner and container `gateway` user (UID/GID 10001)
+#      can read it (never use chmod 644 on real agent keys):
+#        chmod 640 gateway-keys && sudo chgrp 10001 gateway-keys
+#      (or: chmod 600 gateway-keys && sudo chown 10001:10001 gateway-keys)
+#   3. `docker-compose.yml` mounts `${GATEWAY_KEYS_HOST_FILE:-./gateway-keys}` to
+#      `/etc/research-gateway/keys:ro`.
+#
+# Note: `AuthState::load` requires at least one active `name=<key>` entry and exits
+# with an error if the file is empty or contains only comments.
+#
+# Format example (uncomment and replace with `openssl rand -hex 32` output):
+# agent1=<64-hex-key-generated-with-openssl-rand-hex-32>
+#
+# Clients authenticate with either:
+#   Authorization: Bearer <key>
+#   X-Api-Key: <key>

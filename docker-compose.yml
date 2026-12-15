@@ -1,0 +1,32 @@
+services:
+  research-gateway:
+    build: .
+    ports:
+      # Bound to loopback by default; place a TLS-terminating reverse proxy
+      # (Caddy, Nginx, or Cloudflare Tunnel) in front rather than exposing
+      # unencrypted HTTP directly on 0.0.0.0 to the internet.
+      - "${GATEWAY_HOST_BIND:-127.0.0.1}:${GATEWAY_HOST_PORT:-3100}:3100"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Pin container paths/listener to match ports, named volume, and key mount.
+      GATEWAY_BIND: 0.0.0.0:3100
+      GATEWAY_DB_PATH: /var/lib/research-gateway/${GATEWAY_DB_NAME:-gateway.db}
+      GATEWAY_KEYS_FILE: /etc/research-gateway/keys
+    volumes:
+      - gateway-data:/var/lib/research-gateway
+      # Create a gitignored key file before running `docker compose up`:
+      #   printf 'default-agent=%s\n' "$(openssl rand -hex 32)" > gateway-keys
+      #   chmod 640 gateway-keys && sudo chgrp 10001 gateway-keys
+      - ${GATEWAY_KEYS_HOST_FILE:-./gateway-keys}:/etc/research-gateway/keys:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3100/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  gateway-data:
