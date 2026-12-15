@@ -1,0 +1,13 @@
+target/
+.git/
+.env
+*.env
+*-keys
+RUNBOOK.md
+.mlai/
+BRIEF*.md
+IMPL-REPORT*.md
+SCAFFOLD-REPORT.md
+gateway-test-report-*.md
+reports/
+vibe-*-run/

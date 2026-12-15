@@ -1,0 +1,13 @@
+# Per-agent API keys for research-gateway (one agent per line: name=<key>).
+#
+# Quickstart:
+#   1. Copy this file to `gateway-keys` (files matching `*-keys` are gitignored).
+#   2. Generate a random 64-hex key per agent: `openssl rand -hex 32`
+#   3. Mount `./gateway-keys:/etc/research-gateway/keys:ro` in docker-compose.yml.
+#   4. Ensure the file is readable by the non-root `gateway` container user (e.g. chmod 644).
+#
+# Clients authenticate with either:
+#   Authorization: Bearer <key>
+#   X-Api-Key: <key>
+
+default-agent=changeme-replace-with-64-hex-chars-from-openssl-rand-hex-32

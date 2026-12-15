@@ -1,0 +1,27 @@
+services:
+  research-gateway:
+    build: .
+    ports:
+      - "3100:3100"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      GATEWAY_BIND: ${GATEWAY_BIND:-0.0.0.0:3100}
+      GATEWAY_DB_PATH: ${GATEWAY_DB_PATH:-/var/lib/research-gateway/gateway.db}
+      GATEWAY_KEYS_FILE: ${GATEWAY_KEYS_FILE:-/etc/research-gateway/keys}
+    volumes:
+      - gateway-data:/var/lib/research-gateway
+      # For production, copy keys.example to gateway-keys (gitignored via *-keys)
+      # and change the source path below to ./gateway-keys:/etc/research-gateway/keys:ro
+      - ./keys.example:/etc/research-gateway/keys:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3100/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  gateway-data:
