@@ -34,6 +34,7 @@ pub fn openapi_json() -> serde_json::Value {
             { "name": "monitor", "description": "Manual URL monitoring" },
             { "name": "profiles", "description": "Competitor profiles from typed extraction (preset/custom schema)" },
             { "name": "watch", "description": "Rival watch: provider-owned page/topic monitors, with changes stored as evidence" },
+            { "name": "intel", "description": "Coverage & intel: X/social search, Wayback history, Firecrawl site maps, and entity rollups/merges" },
             { "name": "triase", "description": "Bug bounty triage (Fable phase 2)" },
             { "name": "llm", "description": "Read-only LLM summaries (Fable phase 3)" }
         ],
@@ -137,6 +138,82 @@ pub fn openapi_json() -> serde_json::Value {
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AisaSearchRequest" } } }
                     },
                     "responses": std_responses("AisaSearchResponse")
+                }
+            },
+            "/v1/research/social/x": {
+                "post": {
+                    "tags": ["intel"],
+                    "summary": "X (Twitter) coverage search via AIsa (with engagement counts, per-agent daily cap, and explicit degraded fallback to provider search when AISA_X_PATH is unset or fails); posts are saved as lightweight evidence (source=x)",
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/XSearchRequest" } } }
+                    },
+                    "responses": std_responses("XSearchResponse")
+                }
+            },
+            "/v1/research/history": {
+                "get": {
+                    "tags": ["intel"],
+                    "summary": "Wayback CDX archive snapshots for one URL (read-only, cache-free, deduped by content digest)",
+                    "parameters": [
+                        { "name": "url", "in": "query", "required": true, "schema": { "type": "string" }, "description": "required absolute http(s) URL (max 2,048 UTF-8 bytes)" },
+                        { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 } },
+                        { "name": "from", "in": "query", "required": false, "schema": { "type": "string" }, "description": "YYYY-MM-DD or YYYYMMDD lower bound" },
+                        { "name": "to", "in": "query", "required": false, "schema": { "type": "string" }, "description": "YYYY-MM-DD or YYYYMMDD upper bound" },
+                        { "name": "collapse", "in": "query", "required": false, "schema": { "type": "string", "enum": ["digest", "urlkey", "none"], "default": "digest" } },
+                        { "name": "nearest_to", "in": "query", "required": false, "schema": { "type": "string" }, "description": "YYYY-MM-DD or YYYYMMDDHHMMSS target for nearest snapshot" }
+                    ],
+                    "responses": std_responses("HistoryResponse")
+                },
+                "post": {
+                    "tags": ["intel"],
+                    "summary": "Wayback CDX archive snapshots for one URL (JSON body variant of GET /v1/research/history)",
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HistoryRequest" } } }
+                    },
+                    "responses": std_responses("HistoryResponse")
+                }
+            },
+            "/v1/research/map": {
+                "post": {
+                    "tags": ["intel"],
+                    "summary": "Firecrawl site URL inventory grouped by first path segment (read-only; counts against Firecrawl rate/parallelism/credit ledger)",
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MapRequest" } } }
+                    },
+                    "responses": std_responses("MapResponse")
+                }
+            },
+            "/v1/research/entity/{name}": {
+                "get": {
+                    "tags": ["intel"],
+                    "summary": "Alias-resolved entity rollup: visible evidence tagged with the entity plus the caller's monitor/finding counts",
+                    "parameters": [
+                        {
+                            "name": "name",
+                            "in": "path",
+                            "required": true,
+                            "schema": { "type": "string" },
+                            "description": "entity name or alias (max 200 UTF-8 bytes)",
+                            "example": "acme.com"
+                        },
+                        { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } },
+                        { "name": "scope", "in": "query", "required": false, "schema": { "type": "string", "enum": ["all", "own", "team"], "default": "all" } }
+                    ],
+                    "responses": std_responses("EntityResponse")
+                }
+            },
+            "/v1/research/entities/merge": {
+                "post": {
+                    "tags": ["intel"],
+                    "summary": "Transactionally merge one entity into another in the caller's workspace and record the alias",
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EntityMergeRequest" } } }
+                    },
+                    "responses": std_responses("EntityMergeResponse")
                 }
             },
             "/v1/research/evidence": {
@@ -2043,6 +2120,194 @@ fn response_schemas_compare() -> serde_json::Value {
     })
 }
 
+/// components.schemas for the coverage/intel lane (social/x, history, map, entity).
+fn schemas_intel() -> serde_json::Value {
+    json!({
+        "XSearchRequest": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": { "type": "string", "description": "required, non-empty keywords, handle, or phrase (max 512 chars)" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 25, "default": 10 },
+                "since": { "type": "string", "description": "YYYY-MM-DD lower bound (inclusive)" },
+                "until": { "type": "string", "description": "YYYY-MM-DD upper bound (inclusive)" },
+                "lang": { "type": "string", "description": "2-3 ASCII letter ISO language code" },
+                "min_engagement": { "type": "integer", "minimum": 0, "description": "minimum likes + reposts + replies (posts with all three unknown are kept)" }
+            }
+        },
+        "XPost": {
+            "type": "object",
+            "required": ["url", "text"],
+            "properties": {
+                "url": { "type": "string" },
+                "id": { "type": "string" },
+                "author": { "type": "string" },
+                "text": { "type": "string", "description": "post text or snippet (max 2,000 characters)" },
+                "created_at": { "type": "string" },
+                "likes": { "type": "integer" },
+                "reposts": { "type": "integer" },
+                "replies": { "type": "integer" },
+                "views": { "type": "integer" },
+                "evidence_id": { "type": "string", "description": "id of the lightweight evidence row saved for this post (source=x)" }
+            }
+        },
+        "XFilters": {
+            "type": "object",
+            "properties": {
+                "lang": { "type": "string" },
+                "since": { "type": "string" },
+                "until": { "type": "string" },
+                "min_engagement": { "type": "integer" }
+            }
+        },
+        "XSearchResponse": {
+            "type": "object",
+            "required": ["provider", "query", "results", "degraded", "cost_known", "lookups_today", "daily_cap", "filters", "request_id"],
+            "properties": {
+                "provider": { "type": "string", "enum": ["aisa-x", "search"] },
+                "query": { "type": "string" },
+                "results": { "type": "array", "items": { "$ref": "#/components/schemas/XPost" } },
+                "degraded": { "type": "boolean" },
+                "fallback": { "type": "string", "description": "present when degraded (\"search\")" },
+                "note": { "type": "string", "description": "operator-facing reason when degraded" },
+                "cost_usd": { "type": "number", "description": "settled USD cost when reported upstream (absent when unknown)" },
+                "cost_known": { "type": "boolean" },
+                "lookups_today": { "type": "integer" },
+                "daily_cap": { "type": "integer" },
+                "filters": { "$ref": "#/components/schemas/XFilters" },
+                "request_id": { "type": "string", "format": "uuid" }
+            }
+        },
+        "HistoryRequest": {
+            "type": "object",
+            "required": ["url"],
+            "properties": {
+                "url": { "type": "string", "description": "required absolute http(s) URL (max 2,048 UTF-8 bytes)" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
+                "from": { "type": "string", "description": "YYYY-MM-DD or YYYYMMDD lower bound" },
+                "to": { "type": "string", "description": "YYYY-MM-DD or YYYYMMDD upper bound" },
+                "collapse": { "type": "string", "enum": ["digest", "urlkey", "none"], "default": "digest" },
+                "nearest_to": { "type": "string", "description": "YYYY-MM-DD or YYYYMMDDHHMMSS target for nearest snapshot" }
+            }
+        },
+        "Snapshot": {
+            "type": "object",
+            "required": ["timestamp", "iso", "url", "wayback_url"],
+            "properties": {
+                "timestamp": { "type": "string", "description": "CDX timestamp YYYYMMDDHHMMSS (UTC)" },
+                "iso": { "type": "string", "description": "ISO-8601 UTC timestamp" },
+                "url": { "type": "string", "description": "original archived URL" },
+                "status": { "type": "string", "description": "HTTP status code from CDX" },
+                "digest": { "type": "string", "description": "content digest from CDX" },
+                "mime": { "type": "string", "description": "MIME type from CDX" },
+                "wayback_url": { "type": "string", "description": "Wayback playback URL for this capture" }
+            }
+        },
+        "HistoryResponse": {
+            "type": "object",
+            "required": ["url", "snapshots", "total", "truncated", "collapse", "source", "request_id"],
+            "properties": {
+                "url": { "type": "string" },
+                "snapshots": { "type": "array", "items": { "$ref": "#/components/schemas/Snapshot" } },
+                "total": { "type": "integer" },
+                "truncated": { "type": "boolean" },
+                "nearest": { "$ref": "#/components/schemas/Snapshot", "description": "snapshot closest to nearest_to when requested and snapshots are non-empty" },
+                "collapse": { "type": "string", "enum": ["digest", "urlkey", "none"] },
+                "source": { "type": "string", "description": "always \"wayback-cdx\"" },
+                "request_id": { "type": "string", "format": "uuid" }
+            }
+        },
+        "MapRequest": {
+            "type": "object",
+            "required": ["url"],
+            "properties": {
+                "url": { "type": "string", "description": "required absolute http(s) URL (max 2,048 UTF-8 bytes)" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 },
+                "mode": { "type": "string", "enum": ["map", "sitemap"], "default": "map" }
+            }
+        },
+        "MapGroup": {
+            "type": "object",
+            "required": ["prefix", "count"],
+            "properties": {
+                "prefix": { "type": "string", "description": "first path segment (empty string for root)" },
+                "count": { "type": "integer" }
+            }
+        },
+        "MapResponse": {
+            "type": "object",
+            "required": ["url", "total", "links", "groups", "sitemap_only", "hit_limit", "source", "request_id"],
+            "properties": {
+                "url": { "type": "string" },
+                "total": { "type": "integer" },
+                "links": { "type": "array", "items": { "type": "string" } },
+                "groups": { "type": "array", "items": { "$ref": "#/components/schemas/MapGroup" } },
+                "sitemap_only": { "type": "boolean" },
+                "hit_limit": { "type": "boolean" },
+                "source": { "type": "string", "description": "always \"firecrawl-map\"" },
+                "request_id": { "type": "string", "format": "uuid" }
+            }
+        },
+        "IntelHit": {
+            "type": "object",
+            "required": ["id", "workspace", "url", "fetched_at", "visibility"],
+            "properties": {
+                "id": { "type": "string" },
+                "workspace": { "type": "string" },
+                "url": { "type": "string" },
+                "title": { "type": "string" },
+                "snippet": { "type": "string" },
+                "fetched_at": { "type": "integer", "description": "unix timestamp (seconds)" },
+                "published_at": { "type": "string" },
+                "source": { "type": "string" },
+                "visibility": { "type": "string", "enum": ["private", "team"] },
+                "entity": { "type": "string" },
+                "score": { "type": "number", "description": "relevance score (present on ranked search results)" },
+                "highlight": { "type": "string", "description": "snippet with matched words wrapped in <em>...</em> (present on ranked search results)" }
+            }
+        },
+        "EntityCounts": {
+            "type": "object",
+            "required": ["monitors", "findings"],
+            "properties": {
+                "monitors": { "type": "integer" },
+                "findings": { "type": "integer" }
+            }
+        },
+        "EntityResponse": {
+            "type": "object",
+            "required": ["entity", "scope", "total", "results", "counts", "request_id"],
+            "properties": {
+                "entity": { "type": "string", "description": "canonical entity after alias resolution" },
+                "scope": { "type": "string", "enum": ["all", "own", "team"] },
+                "total": { "type": "integer" },
+                "results": { "type": "array", "items": { "$ref": "#/components/schemas/IntelHit" } },
+                "counts": { "$ref": "#/components/schemas/EntityCounts" },
+                "request_id": { "type": "string", "format": "uuid" }
+            }
+        },
+        "EntityMergeRequest": {
+            "type": "object",
+            "required": ["from", "into"],
+            "properties": {
+                "from": { "type": "string", "description": "source entity/alias to fold (max 200 UTF-8 bytes)" },
+                "into": { "type": "string", "description": "canonical target entity (max 200 UTF-8 bytes, must differ from from)" }
+            }
+        },
+        "EntityMergeResponse": {
+            "type": "object",
+            "required": ["from", "into", "evidence_retagged", "aliases_repointed", "request_id"],
+            "properties": {
+                "from": { "type": "string" },
+                "into": { "type": "string" },
+                "evidence_retagged": { "type": "integer" },
+                "aliases_repointed": { "type": "integer" },
+                "request_id": { "type": "string", "format": "uuid" }
+            }
+        }
+    })
+}
+
 /// components.schemas: the merged request + response + Error schemas.
 /// Split across functions so each json! expansion stays small enough for
 /// the default macro recursion limit.
@@ -2052,6 +2317,7 @@ fn component_schemas() -> serde_json::Value {
         response_schemas_research(),
         response_schemas_triage(),
         response_schemas_compare(),
+        schemas_intel(),
     ] {
         if let (serde_json::Value::Object(dst), serde_json::Value::Object(src)) = (&mut out, part) {
             for (k, v) in src {

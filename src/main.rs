@@ -29,6 +29,7 @@ mod docs;
 mod history;
 mod intel;
 mod llm;
+mod mcp;
 mod metrics;
 mod singleflight;
 mod social;
@@ -83,6 +84,7 @@ fn build_app(auth_state: Arc<auth::AuthState>, app_state: Arc<AppState>) -> Rout
     // new agent must be able to read the quickstart (and this spec)
     // BEFORE it has a key. 405 on these routes keeps the JSON envelope.
     let docs_router: Router<Arc<AppState>> = Router::new()
+        .route("/", get(root_redirect))
         .route("/docs", get(docs_page))
         .route("/openapi.json", get(openapi_spec))
         .method_not_allowed_fallback(method_not_allowed);
@@ -96,6 +98,14 @@ fn build_app(auth_state: Arc<auth::AuthState>, app_state: Arc<AppState>) -> Rout
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        if let Err(e) = mcp::run_mcp_stdio().await {
+            eprintln!("research-gateway mcp: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -185,6 +195,12 @@ async fn main() {
 
 async fn healthz() -> Json<serde_json::Value> {
     Json(json!({"status": "ok"}))
+}
+
+/// GET / — redirect browsers/humans cleanly to the quickstart docs page
+/// instead of returning a bare 404.
+async fn root_redirect() -> Response {
+    (StatusCode::FOUND, [(axum::http::header::LOCATION, "/docs")]).into_response()
 }
 
 /// GET /docs — the static quickstart page (no auth; see build_app).
@@ -1046,12 +1062,14 @@ pub(crate) async fn handle_evidence_list(
     let entity = query_param_decoded(req.uri(), "entity");
     let source = query_param_decoded(req.uri(), "source");
     let scope = query_param_decoded(req.uri(), "scope");
+    let url_contains = query_param_decoded(req.uri(), "url_contains");
     if q.is_some()
         || url_q.is_some()
         || host.is_some()
         || entity.is_some()
         || source.is_some()
         || scope.is_some()
+        || url_contains.is_some()
     {
         let params = intel::IntelParams {
             limit,
@@ -1060,7 +1078,7 @@ pub(crate) async fn handle_evidence_list(
             entity,
             source,
             host,
-            url_filter: query_param_decoded(req.uri(), "url_contains"),
+            url_filter: url_contains,
             q,
             url: url_q,
         };
@@ -3169,6 +3187,11 @@ mod tests {
             "/v1/research/disclosure-cases",
             "/v1/research/disclosure-cases/{id}",
             "/v1/research/disclosure-cases/{id}/export",
+            "/v1/research/social/x",
+            "/v1/research/history",
+            "/v1/research/map",
+            "/v1/research/entity/{name}",
+            "/v1/research/entities/merge",
         ] {
             assert!(
                 spec["paths"][path].is_object(),
@@ -3176,6 +3199,11 @@ mod tests {
                 path
             );
         }
+        assert_eq!(
+            spec["paths"].as_object().map(|m| m.len()),
+            Some(45),
+            "openapi must list all 45 routes (3 public + 42 v1)"
+        );
         // Limits consistent with the code and /docs.
         assert_eq!(
             spec["components"]["schemas"]["FetchRequest"]["properties"]["max_age_s"]["maximum"],
@@ -3191,6 +3219,25 @@ mod tests {
             spec["paths"]["/docs"]["get"]["security"] == serde_json::json!([]),
             "docs route must be marked unauthenticated"
         );
+    }
+
+    #[tokio::test]
+    async fn root_redirects_to_docs_without_auth() {
+        let (base, _key) = spawn_test_app().await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let resp = client.get(format!("{}/", base)).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            resp.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/docs")
+        );
+
+        let post_resp = client.post(format!("{}/", base)).send().await.unwrap();
+        assert_eq!(post_resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
     }
 
     /// Minimal JSON Schema checker for the constructs the spec uses
@@ -3232,7 +3279,7 @@ mod tests {
                 .get("nullable")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if !type_ok && !(value.is_null() && nullable) {
+            if !(type_ok || value.is_null() && nullable) {
                 errors.push(format!(
                     "{}: expected type {}, got {}",
                     path, expected, value
@@ -7482,5 +7529,48 @@ Both redirect destinations serve these words.",
                 payload
             );
         }
+    }
+
+    #[tokio::test]
+    async fn evidence_list_url_contains_filters_via_intel_read() {
+        let (base, key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+
+        for (url, title) in [
+            ("https://example.com/docs/alpha-guide", "Alpha Guide"),
+            ("https://example.com/blog/beta-release", "Beta Release"),
+        ] {
+            let resp = client
+                .post(format!("{}/v1/research/evidence", base))
+                .bearer_auth(&key)
+                .json(&serde_json::json!({
+                    "url": url,
+                    "title": title,
+                    "markdown": format!("content for {}", title),
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        }
+
+        let resp = client
+            .get(format!(
+                "{}/v1/research/evidence?url_contains=alpha-guide",
+                base
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], serde_json::json!(1));
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0]["url"],
+            serde_json::json!("https://example.com/docs/alpha-guide")
+        );
     }
 }

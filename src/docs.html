@@ -28,9 +28,10 @@ use the gateway from scratch.</p>
 
 <ul>
   <li>Live base URL: <code>https://tool.sieralabs.com</code> (on the server: <code>http://127.0.0.1:3100</code>)</li>
+  <li>Root landing redirect: <code>GET /</code> → <code>302 Found</code> redirect to <code>/docs</code> (no auth)</li>
   <li>Machine-readable specification: <code>GET /openapi.json</code> (OpenAPI 3.0, no auth)</li>
   <li>Health check: <code>GET /healthz</code> → <code>{"status":"ok"}</code> (no auth, no <code>request_id</code>)</li>
-  <li>All endpoints below use JSON (request and response <code>application/json</code>)</li>
+  <li>All API endpoints below use JSON (request and response <code>application/json</code>); stdio MCP mode is available via <code>research-gateway mcp</code> (see section 9)</li>
 </ul>
 
 <h2>1. Authentication</h2>
@@ -54,7 +55,7 @@ X-Api-Key: &lt;key-anda&gt;</code></pre>
   -d '{"query":"contoh","limit":5}'</code></pre>
 
 <p>Missing/invalid key → <code>401</code> with the standard error envelope
-(see section 3). The documentation routes (<code>/docs</code>, <code>/openapi.json</code>)
+(see section 3). The documentation routes (<code>/</code>, <code>/docs</code>, <code>/openapi.json</code>)
 and <code>/healthz</code> do not require auth — a new agent may read this quickstart
 before it has a key.</p>
 
@@ -143,6 +144,9 @@ that long before retrying.</p>
   <tr><td>Global AIsa rate</td><td>5 lookups/minute (all agents combined)</td><td><code>aisa/search</code> → 429 + <code>retry_after_s</code></td></tr>
   <tr><td>AIsa cost per call</td><td>the per-call price ceiling is sent to AIsa (<code>X-AISA-Max-Price-USD</code>); the SETTLED cost is reported in the response (<code>cost_usd</code>; <code>null</code> = unknown, not free)</td><td><code>aisa/search</code>; lookup only — no full-content extraction (raw content, images, and LLM answers are always disabled)</td></tr>
   <tr><td>Muse LLM per call</td><td>120-second timeout; max 3 upstream requests (1 + 1 transient-failure retry + 1 JSON re-ask); temperature 0.2</td><td><code>summarize</code>, <code>triage/draft</code>. Summaries of 1-3 evidence items usually take 15-30 seconds — set a client timeout of at least 60 seconds</td></tr>
+  <tr><td>X coverage search</td><td>default 10, maximum 25 posts (<code>limit</code>); query max 512 chars</td><td><code>social/x</code> (shares AIsa daily cap and 5/min global rate; falls back to provider search when <code>AISA_X_PATH</code> is unset/fails)</td></tr>
+  <tr><td>Wayback history &amp; site map</td><td><code>history</code>: default 20, max 200 snapshots; <code>map</code>: default 100, max 1,000 links</td><td><code>history</code> (no upstream API key or credits; gateway authentication required), <code>map</code> (uses Firecrawl 5/min + max 2 parallel + credit ledger)</td></tr>
+  <tr><td>Entity rollup &amp; merge</td><td>default 20, maximum 100 rows (<code>limit</code>); entity names max 200 UTF-8 bytes</td><td><code>entity/{name}</code>, <code>entities/merge</code></td></tr>
 </table>
 
 <h2>5. Freshness option (<code>max_age_s</code>)</h2>
@@ -181,15 +185,25 @@ missing link is not proof that content beyond that boundary does not exist.</p>
 
 <table>
   <tr><th>Method + path</th><th>Body / query</th><th>Short response</th></tr>
+  <tr><td>GET <code>/</code></td><td>—</td><td><code>302 Found</code> redirect to <code>/docs</code> (no auth)</td></tr>
   <tr><td>GET <code>/healthz</code></td><td>—</td><td><code>{"status":"ok"}</code> (no auth, no request_id)</td></tr>
   <tr><td>GET <code>/docs</code></td><td>—</td><td>This page (no auth)</td></tr>
   <tr><td>GET <code>/openapi.json</code></td><td>—</td><td>OpenAPI 3.0 specification (no auth)</td></tr>
   <tr><td>POST <code>/v1/research/search</code></td><td><code>{query, limit?, offset?, site?, published_after?}</code></td><td><code>{provider, results[{url,title,snippet,published_at}], offset, limit, next_offset?, request_id}</code> — results are automatically stored as lightweight evidence</td></tr>
   <tr><td>POST <code>/v1/research/aisa/search</code></td><td><code>{query, limit?}</code></td><td><code>{provider:"aisa-search", query, results[{url,title,snippet,score?}], cost_usd, cost_known, lookups_today, daily_cap, request_id}</code> — cited web search via AIsa for user reviews/complaints; results are stored as lightweight evidence; the per-agent cap of 50 lookups/day is enforced</td></tr>
   <tr><td>POST <code>/v1/research/fetch</code></td><td><code>{url, max_age_s?, links?, raw?, offset?, max_chars?}</code></td><td><code>{provider, url, final_url?, title?, markdown, truncated, cached, offset, max_chars, next_offset?, evidence_id?, request_id}</code>; with <code>raw:true</code>, content is instead <code>{body,status,headers}</code> and <code>markdown</code> is omitted</td></tr>
+  <tr><td>POST <code>/v1/research/fetch/batch</code></td><td><code>{urls[], max_age_s?, links?, offset?, max_chars?}</code></td><td><code>{provider, results[{url,page?,error?}], request_id}</code> — fetch up to 10 URLs (20 with <code>SEARCH_API_KEY</code>) with per-URL cache reuse and error isolation</td></tr>
+  <tr><td>POST <code>/v1/research/batch</code></td><td><code>{items[]}</code> or <code>{urls[], queries[], max_age_s?, links?, raw?, offset?, max_chars?}</code></td><td><code>{results[{index,kind,url?,query?,search?,page?,error?}], request_id}</code> — run up to 20 independent search/fetch items concurrently</td></tr>
+  <tr><td>POST <code>/v1/research/social/x</code></td><td><code>{query, limit? (1-25), since?, until?, lang?, min_engagement?}</code></td><td><code>{provider, query, results[], degraded, fallback?, note?, cost_usd?, cost_known, lookups_today, daily_cap, filters, request_id}</code> — X (Twitter) coverage via AIsa with explicit search fallback; posts saved as lightweight evidence (<code>source: "x"</code>)</td></tr>
+  <tr><td>GET <code>/v1/research/history</code></td><td>query <code>url (required), limit? (1-200), from?, to?, collapse? (digest|urlkey|none), nearest_to?</code></td><td><code>{url, snapshots[], total, truncated, nearest?, collapse, source, request_id}</code> — Wayback CDX snapshots (read-only, cache-free, deduped by digest)</td></tr>
+  <tr><td>POST <code>/v1/research/history</code></td><td><code>{url, limit?, from?, to?, collapse?, nearest_to?}</code></td><td>Same response shape as <code>GET /v1/research/history</code></td></tr>
+  <tr><td>POST <code>/v1/research/map</code></td><td><code>{url, limit? (1-1000), mode? (map|sitemap)}</code></td><td><code>{url, total, links[], groups[{prefix,count}], sitemap_only, hit_limit, source, request_id}</code> — Firecrawl site URL inventory grouped by first path segment</td></tr>
+  <tr><td>GET <code>/v1/research/entity/{name}</code></td><td>query <code>limit? (1-100), scope? (all|own|team)</code></td><td><code>{entity, scope, total, results[], counts{monitors,findings}, request_id}</code> — alias-resolved entity rollup + caller's monitor/finding counts</td></tr>
+  <tr><td>POST <code>/v1/research/entities/merge</code></td><td><code>{from, into}</code></td><td><code>{from, into, evidence_retagged, aliases_repointed, request_id}</code> — transactionally fold entity <code>from</code> into <code>into</code> in caller's workspace and record alias</td></tr>
   <tr><td>GET <code>/v1/research/metrics</code></td><td>—</td><td>7-day route metrics + Firecrawl key status + per-agent credits</td></tr>
   <tr><td>GET <code>/v1/research/evidence</code></td><td>query <code>workspace?, limit?, since?</code></td><td><code>{workspace, total, evidence[], request_id}</code> (lightweight rows, newest first)</td></tr>
   <tr><td>POST <code>/v1/research/evidence</code></td><td><code>{url, title?, snippet?, markdown?, source?}</code></td><td><code>{id, request_id}</code> — manual upload (markdown truncated at 20,000 characters)</td></tr>
+  <tr><td>POST <code>/v1/research/evidence/intake-review</code></td><td><code>{url, title?, snippet?, markdown?, source?, synthetic?, contains_private_data?}</code></td><td><code>{id, decision, synthetic, synthetic_labeled, redactions, llm_forwarded, request_id}</code> — pre-storage local PII redaction &amp; private-data hold/reject (no external LLM call)</td></tr>
   <tr><td>GET <code>/v1/research/evidence/{id}</code></td><td>—</td><td>Full evidence record (markdown, content_hash, provenance)</td></tr>
   <tr><td>PATCH <code>/v1/research/evidence/{id}</code></td><td><code>{title?, snippet?, program?}</code> (min. one)</td><td>Updated record — metadata only (program = program tag for retention; <code>""</code> removes the tag); id/url/markdown/hash unchanged</td></tr>
   <tr><td>DELETE <code>/v1/research/evidence/{id}</code></td><td>—</td><td><code>{deleted}</code>; 409 if still referenced by a finding</td></tr>
@@ -198,6 +212,12 @@ missing link is not proof that content beyond that boundary does not exist.</p>
   <tr><td>POST <code>/v1/research/monitor</code></td><td><code>{url, label?, check_interval_s?}</code></td><td>New monitor record (max 20/workspace → 409)</td></tr>
   <tr><td>DELETE <code>/v1/research/monitor/{id}</code></td><td>—</td><td><code>{deleted}</code></td></tr>
   <tr><td>POST <code>/v1/research/monitor/{id}/check</code></td><td>—</td><td><code>{changed, old_hash?, new_hash, fetched_at, request_id}</code> — fetch once NOW, hash diff</td></tr>
+  <tr><td>POST <code>/v1/research/extract</code></td><td><code>{urls[] (1-10), profile? (hackathon|project|company|custom), schema?}</code></td><td><code>{profile, ok, failed, profiles[], request_id}</code> — typed competitor-profile extraction (max 40 fields, schema max 20,000 chars); each field cites its <code>evidence_id</code></td></tr>
+  <tr><td>GET <code>/v1/research/profiles/compare</code></td><td>query <code>ids</code> (2-10 comma-separated <code>prof_...</code>)</td><td><code>{profiles[], fields[], rows[], empty_cells, request_id}</code> — field-by-field comparison across stored profiles</td></tr>
+  <tr><td>GET <code>/v1/research/watch</code></td><td>—</td><td><code>{count, watches[], request_id}</code> — list rival page/topic watches (max 100/workspace)</td></tr>
+  <tr><td>POST <code>/v1/research/watch</code></td><td><code>{kind (page|topic), url?, query?, domains?, watch_for?, sensitivity?, interval?, min_importance?, name?}</code></td><td><code>{watch{...}, request_id}</code> — create a rival watch (interval <code>10m..90d</code>)</td></tr>
+  <tr><td>DELETE <code>/v1/research/watch/{id}</code></td><td>—</td><td><code>{watch_id, deleted, request_id}</code> — delete watch and provider monitor</td></tr>
+  <tr><td>GET <code>/v1/research/watch/{id}/changes</code></td><td>query <code>limit? (1-50), cursor?</code></td><td><code>{watch_id, kind, monitor_id, status, has_more, next_cursor?, changes[], request_id}</code> — changes stored once as <code>source: "watch"</code> evidence</td></tr>
   <tr><td>POST <code>/v1/research/scope</code></td><td><code>{program_name, url}</code></td><td>Bug-bounty program scope snapshot (the page is fetched through the fetch pipeline, then parsed: scope_in/scope_out/restrictions/permission_label)</td></tr>
   <tr><td>GET <code>/v1/research/scope</code></td><td>query <code>workspace?</code></td><td><code>{workspace, total, scopes[], request_id}</code></td></tr>
   <tr><td>GET <code>/v1/research/scope/{id}</code></td><td>—</td><td>One scope snapshot</td></tr>
@@ -373,6 +393,37 @@ fetch (or use <code>max_age_s:0</code> to force fresh) → same id (content dedu
   finding id). Evidence already referenced by a finding cannot be deleted (409).</li>
   <li>Forgetting the auth header → 401; all <code>/v1/research/*</code> routes require a key.</li>
 </ul>
+
+<h2>9. MCP server (<code>research-gateway mcp</code>)</h2>
+
+<p>In addition to the HTTP server, the <code>research-gateway</code> binary provides a
+<strong>stdio Model Context Protocol (MCP) server</strong> subcommand that acts as a
+standalone <strong>HTTP client</strong> to a running gateway over stdin/stdout (JSON-RPC)
+so MCP-compatible clients and local agents can call gateway capabilities without managing
+HTTP bearer headers directly:</p>
+
+<pre><code>GATEWAY_URL=http://127.0.0.1:3100 GATEWAY_API_KEY="&lt;YOUR_AGENT_KEY&gt;" research-gateway mcp</code></pre>
+
+<p>The running gateway owns the SQLite store, upstream API keys, SSRF guards, and rate
+limits; MCP mode does <strong>not</strong> open or use <code>GATEWAY_DB_PATH</code>.
+Authenticated tools require an explicit <code>GATEWAY_URL</code> (such as
+<code>http://127.0.0.1:3100</code> or <code>https://tool.sieralabs.com</code>) together
+with a credential env var: either <code>GATEWAY_API_KEY</code> or
+<code>GATEWAY_AGENT</code> + <code>GATEWAY_KEYS_FILE</code>. Example MCP client
+entry:</p>
+
+<pre><code>{
+  "mcpServers": {
+    "research-gateway": {
+      "command": "research-gateway",
+      "args": ["mcp"],
+      "env": {
+        "GATEWAY_URL": "http://127.0.0.1:3100",
+        "GATEWAY_API_KEY": "&lt;YOUR_AGENT_KEY&gt;"
+      }
+    }
+  }
+}</code></pre>
 
 </body>
 </html>
