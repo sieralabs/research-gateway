@@ -2622,6 +2622,11 @@ mod tests {
         assert!(script.contains("textContent"));
         assert!(script.contains("startsWith(\"/\")"));
         assert!(script.contains("startsWith(\"//\")"));
+        assert!(script.contains("resp.redirected"));
+        assert!(script.contains("resp.url"));
+        assert!(script.contains("Redirected to: "));
+        assert!(!script.contains("redirect: \"manual\""));
+        assert!(!script.contains("redirect:\"manual\""));
 
         for forbidden in [
             "innerHTML",

@@ -494,6 +494,7 @@ agent key.</p>
   <div class="pg-meta">
     <span id="pg-status" class="pg-badge">Status: —</span>
     <span id="pg-elapsed" class="pg-badge">Time: —</span>
+    <span id="pg-redirect" class="pg-badge" hidden></span>
     <span id="pg-headers" class="pg-badge" hidden></span>
   </div>
 
@@ -511,6 +512,7 @@ agent key.</p>
   var sendBtn = document.getElementById("pg-send");
   var statusEl = document.getElementById("pg-status");
   var elapsedEl = document.getElementById("pg-elapsed");
+  var redirectEl = document.getElementById("pg-redirect");
   var headersEl = document.getElementById("pg-headers");
   var outputEl = document.getElementById("pg-output");
   var presetBtns = document.querySelectorAll(".pg-preset");
@@ -532,6 +534,19 @@ agent key.</p>
     }
   }
 
+  function formatResolvedTarget(rawUrl) {
+    if (!rawUrl) return "(unknown)";
+    try {
+      var resolved = new URL(rawUrl, window.location.origin);
+      if (resolved.origin === window.location.origin) {
+        return resolved.pathname + resolved.search + resolved.hash;
+      }
+      return resolved.href;
+    } catch (_err) {
+      return String(rawUrl);
+    }
+  }
+
   async function runRequest() {
     var method = String(methodEl.value || "GET").toUpperCase();
     var path = String(pathEl.value || "").trim();
@@ -539,6 +554,8 @@ agent key.</p>
     if (!isSafeSameOriginPath(path)) {
       statusEl.textContent = "Status: blocked";
       elapsedEl.textContent = "Time: 0 ms";
+      redirectEl.hidden = true;
+      redirectEl.textContent = "";
       headersEl.hidden = true;
       headersEl.textContent = "";
       outputEl.textContent = "Validation error: path must be same-origin (start with '/' and not '//').";
@@ -548,6 +565,8 @@ agent key.</p>
     if (["GET", "POST", "PATCH", "DELETE"].indexOf(method) === -1) {
       statusEl.textContent = "Status: blocked";
       elapsedEl.textContent = "Time: 0 ms";
+      redirectEl.hidden = true;
+      redirectEl.textContent = "";
       headersEl.hidden = true;
       headersEl.textContent = "";
       outputEl.textContent = "Validation error: unsupported HTTP method.";
@@ -575,6 +594,8 @@ agent key.</p>
     sendBtn.disabled = true;
     statusEl.textContent = "Status: sending...";
     elapsedEl.textContent = "Time: ...";
+    redirectEl.hidden = true;
+    redirectEl.textContent = "";
     headersEl.hidden = true;
     headersEl.textContent = "";
 
@@ -584,7 +605,14 @@ agent key.</p>
       var text = await resp.text();
       var ms = Math.round(performance.now() - started);
 
-      statusEl.textContent = "Status: " + resp.status + (resp.statusText ? " " + resp.statusText : "");
+      var statusLine = "Status: " + resp.status + (resp.statusText ? " " + resp.statusText : "");
+      if (resp.redirected) {
+        var resolvedTarget = formatResolvedTarget(resp.url);
+        statusLine += " (redirected -> " + resolvedTarget + ")";
+        redirectEl.textContent = "Redirected to: " + resolvedTarget;
+        redirectEl.hidden = false;
+      }
+      statusEl.textContent = statusLine;
       elapsedEl.textContent = "Time: " + ms + " ms";
 
       var interesting = [];
