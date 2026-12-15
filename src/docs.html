@@ -15,6 +15,21 @@
   th { background: #f0f0f0; }
   .note { background: #fff8e1; border-left: 4px solid #f0a000; padding: .5rem .8rem; margin: .8rem 0; }
   .ok { color: #0a6b2d; font-weight: 600; }
+  .pg-box { background: #f8f9fa; border: 1px solid #d0d7de; border-radius: 6px; padding: 1rem; margin: 1rem 0; }
+  .pg-row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin-bottom: .65rem; }
+  .pg-presets { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: .75rem; align-items: center; }
+  .pg-label { font-size: .85rem; font-weight: 600; color: #333; margin-right: .25rem; }
+  .pg-btn { font-family: inherit; font-size: .82rem; padding: .35rem .65rem; border: 1px solid #bbb; border-radius: 5px; background: #fff; color: #1c1c1c; cursor: pointer; }
+  .pg-btn:hover { background: #eef1f4; border-color: #888; }
+  .pg-btn-primary { background: #1c1c1c; color: #fff; border-color: #1c1c1c; font-weight: 600; }
+  .pg-btn-primary:hover { background: #333; border-color: #333; }
+  .pg-input, .pg-select, .pg-textarea { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .85rem; padding: .4rem .55rem; border: 1px solid #bbb; border-radius: 5px; background: #fff; color: #1c1c1c; }
+  .pg-path { flex: 1 1 280px; min-width: 200px; }
+  .pg-key { flex: 1 1 260px; min-width: 180px; }
+  .pg-textarea { width: 100%; box-sizing: border-box; resize: vertical; }
+  .pg-meta { display: flex; flex-wrap: wrap; gap: .75rem; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .82rem; margin: .75rem 0 .4rem; color: #333; }
+  .pg-badge { background: #eaeef2; border: 1px solid #d0d7de; border-radius: 4px; padding: .15rem .45rem; }
+  .pg-out { background: #16181d; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: .8rem; max-height: 420px; overflow: auto; white-space: pre-wrap; word-break: break-word; margin: 0; }
 </style>
 </head>
 <body>
@@ -31,6 +46,7 @@ use the gateway from scratch.</p>
   <li>Root landing redirect: <code>GET /</code> → <code>302 Found</code> redirect to <code>/docs</code> (no auth)</li>
   <li>Machine-readable specification: <code>GET /openapi.json</code> (OpenAPI 3.0, no auth)</li>
   <li>Health check: <code>GET /healthz</code> → <code>{"status":"ok"}</code> (no auth, no <code>request_id</code>)</li>
+  <li>Interactive testing: <a href="#playground">Section 10 — API Playground</a> (1-click public checks + optional in-memory API key)</li>
   <li>All API endpoints below use JSON (request and response <code>application/json</code>); stdio MCP mode is available via <code>research-gateway mcp</code> (see section 9)</li>
 </ul>
 
@@ -424,6 +440,222 @@ entry:</p>
     }
   }
 }</code></pre>
+
+<h2 id="playground">10. Interactive API Playground</h2>
+
+<p>Test gateway endpoints directly from your browser. Public endpoints work immediately
+without an API key; authenticated <code>/v1/research/*</code> endpoints require your
+agent key.</p>
+
+<div class="note">
+  <strong>Security (in-memory only):</strong> Your API key stays strictly inside the
+  page&rsquo;s password input for this tab session. It is <strong>never</strong> saved to
+  <code>localStorage</code>, <code>sessionStorage</code>, or cookies, and is only sent as an
+  <code>Authorization: Bearer</code> header on same-origin <code>/v1/</code> requests.
+</div>
+
+<section class="pg-box" aria-label="Interactive API Playground">
+  <div class="pg-row">
+    <label class="pg-label" for="pg-key">API Key:</label>
+    <input id="pg-key" class="pg-input pg-key" type="password" autocomplete="off" spellcheck="false" placeholder="Optional 64-hex agent key (memory only)">
+    <button id="pg-clear-key" class="pg-btn" type="button">Clear</button>
+  </div>
+
+  <div class="pg-presets">
+    <span class="pg-label">Public (1-click):</span>
+    <button class="pg-btn pg-preset" type="button" data-method="GET" data-path="/healthz" data-body="" data-auto="1">GET /healthz</button>
+    <button class="pg-btn pg-preset" type="button" data-method="GET" data-path="/openapi.json" data-body="" data-auto="1">GET /openapi.json</button>
+  </div>
+
+  <div class="pg-presets">
+    <span class="pg-label">Auth presets:</span>
+    <button class="pg-btn pg-preset" type="button" data-method="POST" data-path="/v1/research/search" data-body='{"query":"rust async","limit":3}'>POST /v1/research/search</button>
+    <button class="pg-btn pg-preset" type="button" data-method="POST" data-path="/v1/research/fetch" data-body='{"url":"https://example.com"}'>POST /v1/research/fetch</button>
+    <button class="pg-btn pg-preset" type="button" data-method="GET" data-path="/v1/research/evidence?limit=5" data-body="">GET /v1/research/evidence?limit=5</button>
+    <button class="pg-btn pg-preset" type="button" data-method="GET" data-path="/v1/research/metrics" data-body="">GET /v1/research/metrics</button>
+  </div>
+
+  <div class="pg-row">
+    <select id="pg-method" class="pg-select" aria-label="HTTP method">
+      <option value="GET">GET</option>
+      <option value="POST">POST</option>
+      <option value="PATCH">PATCH</option>
+      <option value="DELETE">DELETE</option>
+    </select>
+    <input id="pg-path" class="pg-input pg-path" type="text" value="/healthz" autocomplete="off" spellcheck="false" aria-label="Request path" placeholder="/v1/research/...">
+    <button id="pg-send" class="pg-btn pg-btn-primary" type="button">Send</button>
+  </div>
+
+  <div>
+    <label class="pg-label" for="pg-body">JSON Body (for POST / PATCH):</label>
+    <textarea id="pg-body" class="pg-textarea" rows="4" spellcheck="false" placeholder='{"query":"example","limit":5}'></textarea>
+  </div>
+
+  <div class="pg-meta">
+    <span id="pg-status" class="pg-badge">Status: —</span>
+    <span id="pg-elapsed" class="pg-badge">Time: —</span>
+    <span id="pg-redirect" class="pg-badge" hidden></span>
+    <span id="pg-headers" class="pg-badge" hidden></span>
+  </div>
+
+  <pre id="pg-output" class="pg-out">Click a public preset above or enter a path and press Send.</pre>
+</section>
+
+<script>
+(function () {
+  "use strict";
+  var keyEl = document.getElementById("pg-key");
+  var clearBtn = document.getElementById("pg-clear-key");
+  var methodEl = document.getElementById("pg-method");
+  var pathEl = document.getElementById("pg-path");
+  var bodyEl = document.getElementById("pg-body");
+  var sendBtn = document.getElementById("pg-send");
+  var statusEl = document.getElementById("pg-status");
+  var elapsedEl = document.getElementById("pg-elapsed");
+  var redirectEl = document.getElementById("pg-redirect");
+  var headersEl = document.getElementById("pg-headers");
+  var outputEl = document.getElementById("pg-output");
+  var presetBtns = document.querySelectorAll(".pg-preset");
+
+  function isSafeSameOriginPath(raw) {
+    if (typeof raw !== "string") return false;
+    if (!raw.startsWith("/")) return false;
+    if (raw.startsWith("//") || raw.startsWith("/\\")) return false;
+    if (/[\r\n\0]/.test(raw)) return false;
+    return true;
+  }
+
+  function formatBodyText(raw) {
+    if (!raw) return "(empty body)";
+    try {
+      return JSON.stringify(JSON.parse(raw), null, 2);
+    } catch (_err) {
+      return raw;
+    }
+  }
+
+  function formatResolvedTarget(rawUrl) {
+    if (!rawUrl) return "(unknown)";
+    try {
+      var resolved = new URL(rawUrl, window.location.origin);
+      if (resolved.origin === window.location.origin) {
+        return resolved.pathname + resolved.search + resolved.hash;
+      }
+      return resolved.href;
+    } catch (_err) {
+      return String(rawUrl);
+    }
+  }
+
+  async function runRequest() {
+    var method = String(methodEl.value || "GET").toUpperCase();
+    var path = String(pathEl.value || "").trim();
+
+    if (!isSafeSameOriginPath(path)) {
+      statusEl.textContent = "Status: blocked";
+      elapsedEl.textContent = "Time: 0 ms";
+      redirectEl.hidden = true;
+      redirectEl.textContent = "";
+      headersEl.hidden = true;
+      headersEl.textContent = "";
+      outputEl.textContent = "Validation error: path must be same-origin (start with '/' and not '//').";
+      return;
+    }
+
+    if (["GET", "POST", "PATCH", "DELETE"].indexOf(method) === -1) {
+      statusEl.textContent = "Status: blocked";
+      elapsedEl.textContent = "Time: 0 ms";
+      redirectEl.hidden = true;
+      redirectEl.textContent = "";
+      headersEl.hidden = true;
+      headersEl.textContent = "";
+      outputEl.textContent = "Validation error: unsupported HTTP method.";
+      return;
+    }
+
+    var headers = {};
+    var key = String(keyEl.value || "").trim();
+    if (key.length > 0 && path.startsWith("/v1/")) {
+      headers["Authorization"] = "Bearer " + key;
+    }
+
+    var fetchOpts = {
+      method: method,
+      headers: headers,
+      credentials: "omit"
+    };
+
+    if (method === "POST" || method === "PATCH") {
+      var rawBody = String(bodyEl.value || "").trim();
+      headers["Content-Type"] = "application/json";
+      fetchOpts.body = rawBody.length > 0 ? rawBody : "{}";
+    }
+
+    sendBtn.disabled = true;
+    statusEl.textContent = "Status: sending...";
+    elapsedEl.textContent = "Time: ...";
+    redirectEl.hidden = true;
+    redirectEl.textContent = "";
+    headersEl.hidden = true;
+    headersEl.textContent = "";
+
+    var started = performance.now();
+    try {
+      var resp = await fetch(path, fetchOpts);
+      var text = await resp.text();
+      var ms = Math.round(performance.now() - started);
+
+      var statusLine = "Status: " + resp.status + (resp.statusText ? " " + resp.statusText : "");
+      if (resp.redirected) {
+        var resolvedTarget = formatResolvedTarget(resp.url);
+        statusLine += " (redirected -> " + resolvedTarget + ")";
+        redirectEl.textContent = "Redirected to: " + resolvedTarget;
+        redirectEl.hidden = false;
+      }
+      statusEl.textContent = statusLine;
+      elapsedEl.textContent = "Time: " + ms + " ms";
+
+      var interesting = [];
+      var reqId = resp.headers.get("x-request-id");
+      if (reqId) interesting.push("X-Request-Id: " + reqId);
+      var linkHdr = resp.headers.get("link");
+      if (linkHdr) interesting.push("Link: " + linkHdr);
+
+      if (interesting.length > 0) {
+        headersEl.textContent = interesting.join(" | ");
+        headersEl.hidden = false;
+      }
+
+      outputEl.textContent = formatBodyText(text);
+    } catch (err) {
+      var failMs = Math.round(performance.now() - started);
+      statusEl.textContent = "Status: network error";
+      elapsedEl.textContent = "Time: " + failMs + " ms";
+      outputEl.textContent = "Request failed: " + (err && err.message ? err.message : String(err));
+    } finally {
+      sendBtn.disabled = false;
+    }
+  }
+
+  clearBtn.addEventListener("click", function () {
+    keyEl.value = "";
+  });
+
+  sendBtn.addEventListener("click", runRequest);
+
+  for (var i = 0; i < presetBtns.length; i += 1) {
+    presetBtns[i].addEventListener("click", function (ev) {
+      var btn = ev.currentTarget;
+      methodEl.value = btn.getAttribute("data-method") || "GET";
+      pathEl.value = btn.getAttribute("data-path") || "/healthz";
+      bodyEl.value = btn.getAttribute("data-body") || "";
+      if (btn.getAttribute("data-auto") === "1") {
+        runRequest();
+      }
+    });
+  }
+})();
+</script>
 
 </body>
 </html>

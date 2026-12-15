@@ -3638,6 +3638,347 @@ mod tests {
         );
     }
 
+    /// Spawn a local-only mock provider so every `(path, method)` parity check
+    /// runs offline against `127.0.0.1` without touching external networks.
+    async fn spawn_offline_mock_provider() -> String {
+        let app = axum::Router::new()
+            .route(
+                "/v1/fetch",
+                axum::routing::post(
+                    |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        let urls = body["urls"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect::<Vec<_>>();
+                        let results = urls
+                            .into_iter()
+                            .map(|u| {
+                                json!({
+                                    "url": u,
+                                    "title": "mock page",
+                                    "content": "mock markdown body",
+                                    "truncated": false,
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        axum::Json(json!({ "results": results }))
+                    },
+                ),
+            )
+            .fallback(|| async { axum::Json(json!({ "data": [] })) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{}", addr)
+    }
+
+    /// Every `(path, method)` declared in `docs::openapi_json()` must route
+    /// cleanly on a live `build_app(...)` server and return a non-404 and
+    /// non-405 HTTP status (zero external network calls).
+    #[tokio::test]
+    async fn openapi_every_declared_route_and_method_routes_without_404_or_405() {
+        let mock_base = spawn_offline_mock_provider().await;
+        let (base, key, state) = spawn_test_app_with_provider(mock_base.clone()).await;
+
+        let ev_id = state
+            .store
+            .evidence_put(
+                "tester",
+                "mock markdown",
+                "http://127.0.0.1/ev",
+                None,
+                Some("mock"),
+                None,
+                None,
+                "manual",
+                "mock markdown",
+                Some(false),
+            )
+            .unwrap();
+        let mon = state
+            .store
+            .monitor_add(
+                "tester",
+                &format!("{}/page", mock_base),
+                Some("mock"),
+                None,
+                None,
+            )
+            .unwrap();
+        let watch = state
+            .store
+            .watch_put(
+                "tester",
+                "page",
+                &format!("{}/watch", mock_base),
+                "parity-watch-key",
+                None,
+                None,
+                Some("meaningful"),
+                "6h",
+                3,
+                "mon_mock_parity",
+                "active",
+            )
+            .unwrap();
+        let scope = state
+            .store
+            .scope_put(
+                "tester",
+                Some("prog"),
+                "https://example.org/scope",
+                None,
+                None,
+                None,
+                "raw scope",
+                "hash-scope",
+                "in-scope",
+            )
+            .unwrap();
+        let polv = state
+            .store
+            .policy_version_put(
+                "tester",
+                "prog",
+                "https://example.org/policy",
+                1_700_000_000,
+                "v1",
+                "hash-policy",
+                Some(true),
+                "current",
+                "rules",
+                None,
+            )
+            .unwrap();
+        let rev = state
+            .store
+            .authorization_review_put(
+                "tester",
+                "prog",
+                &polv.id,
+                "changed",
+                "https://example.org/policy",
+            )
+            .unwrap();
+        let dsc = state
+            .store
+            .disclosure_case_add(
+                "tester",
+                "github",
+                Some("prog"),
+                Some("title"),
+                Some("ref1"),
+                None,
+                "1.0",
+            )
+            .unwrap();
+
+        let client = reqwest::Client::new();
+        let spec: serde_json::Value = client
+            .get(format!("{}/openapi.json", base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let mut ops: Vec<(String, String)> = Vec::new();
+        for (path, item) in spec["paths"].as_object().unwrap() {
+            for method in item.as_object().unwrap().keys() {
+                if matches!(method.as_str(), "get" | "post" | "put" | "patch" | "delete") {
+                    ops.push((path.clone(), method.clone()));
+                }
+            }
+        }
+        // Run DELETE operations after GET/PATCH/POST on the same `{id}` resource.
+        ops.sort_by_key(|(p, m)| (m == "delete", p.clone(), m.clone()));
+        assert!(
+            ops.len() >= 55,
+            "expected >= 55 operations, got {}",
+            ops.len()
+        );
+
+        for (raw_path, method) in &ops {
+            let id_value = if raw_path.starts_with("/v1/research/evidence/") {
+                ev_id.as_str()
+            } else if raw_path.starts_with("/v1/research/monitor/") {
+                mon.id.as_str()
+            } else if raw_path.starts_with("/v1/research/watch/") {
+                watch.id.as_str()
+            } else if raw_path.starts_with("/v1/research/scope/") {
+                scope.id.as_str()
+            } else if raw_path.starts_with("/v1/research/policy-versions/") {
+                polv.id.as_str()
+            } else if raw_path.starts_with("/v1/research/authorization-reviews/") {
+                rev.id.as_str()
+            } else if raw_path.starts_with("/v1/research/disclosure-cases/") {
+                dsc.id.as_str()
+            } else {
+                "test-id"
+            };
+            let concrete_path = raw_path
+                .replace("{id}", id_value)
+                .replace("{name}", "test-entity");
+            let url = format!("{}{}", base, concrete_path);
+
+            let req_method = match method.as_str() {
+                "get" => reqwest::Method::GET,
+                "post" => reqwest::Method::POST,
+                "put" => reqwest::Method::PUT,
+                "patch" => reqwest::Method::PATCH,
+                "delete" => reqwest::Method::DELETE,
+                other => panic!("unexpected method {}", other),
+            };
+            let mut req = client.request(req_method, &url);
+            if raw_path.starts_with("/v1/") {
+                req = req.bearer_auth(&key);
+            }
+            if matches!(method.as_str(), "post" | "put" | "patch") {
+                req = req.json(&json!({}));
+            }
+            let resp = req.send().await.unwrap();
+            let status = resp.status();
+            assert!(
+                status != reqwest::StatusCode::NOT_FOUND
+                    && status != reqwest::StatusCode::METHOD_NOT_ALLOWED,
+                "{} {} returned {} (must not be 404 or 405)",
+                method.to_uppercase(),
+                raw_path,
+                status
+            );
+        }
+    }
+
+    /// Extract `.route("<path>", <methods>)` declarations from a router
+    /// builder snippet without brittle line-number assumptions.
+    fn extract_router_routes(
+        snippet: &str,
+    ) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+        let mut out: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+            std::collections::BTreeMap::new();
+        let bytes = snippet.as_bytes();
+        let mut idx = 0usize;
+        while let Some(rel) = snippet[idx..].find(".route(") {
+            let call_start = idx + rel + ".route(".len();
+            let mut depth = 1usize;
+            let mut in_str = false;
+            let mut escape = false;
+            let mut pos = call_start;
+            while pos < bytes.len() && depth > 0 {
+                let b = bytes[pos];
+                if in_str {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                pos += 1;
+            }
+            let inner = &snippet[call_start..pos.saturating_sub(1)];
+            let q1 = inner.find('"').expect(".route path must open quote");
+            let q2 = q1
+                + 1
+                + inner[q1 + 1..]
+                    .find('"')
+                    .expect(".route path must close quote");
+            let path = inner[q1 + 1..q2].to_string();
+            let handler_expr = &inner[q2 + 1..];
+
+            let mut methods = std::collections::BTreeSet::new();
+            for m in ["get", "post", "put", "patch", "delete"] {
+                if handler_expr.contains(&format!("{} (", m))
+                    || handler_expr.contains(&format!("{}(", m))
+                    || handler_expr.contains(&format!("::{}(", m))
+                    || handler_expr.contains(&format!(".{}(", m))
+                {
+                    methods.insert(m.to_string());
+                }
+            }
+            assert!(
+                !methods.is_empty(),
+                "could not determine HTTP methods for route {:?} ({})",
+                path,
+                handler_expr
+            );
+            out.entry(path).or_default().extend(methods);
+            idx = pos;
+        }
+        out
+    }
+
+    /// Strict bidirectional parity between `auth::v1_router` + `docs_router`
+    /// + `/healthz` and `docs::openapi_json()`.
+    #[test]
+    fn router_and_openapi_routes_are_in_strict_parity() {
+        let auth_src = include_str!("auth.rs");
+        let v1_start = auth_src
+            .find("pub fn v1_router(")
+            .expect("auth.rs must define v1_router");
+        let v1_end = v1_start
+            + auth_src[v1_start..]
+                .find(".method_not_allowed_fallback(")
+                .expect("v1_router must set method_not_allowed_fallback");
+        let mut router_routes = extract_router_routes(&auth_src[v1_start..v1_end]);
+
+        let main_src = include_str!("main.rs");
+        let app_start = main_src
+            .find("fn build_app(")
+            .expect("main.rs must define build_app");
+        let app_end = app_start
+            + main_src[app_start..]
+                .find("app.with_state(")
+                .expect("build_app must call with_state");
+        for (path, methods) in extract_router_routes(&main_src[app_start..app_end]) {
+            router_routes.entry(path).or_default().extend(methods);
+        }
+
+        // `/` is the browser redirect to `/docs` (verified by root_redirects_to_docs_without_auth),
+        // intentionally omitted from the 45-path OpenAPI document.
+        let root_methods = router_routes
+            .remove("/")
+            .expect("docs_router must register GET / redirect");
+        assert_eq!(
+            root_methods,
+            std::collections::BTreeSet::from(["get".to_string()])
+        );
+
+        let spec = docs::openapi_json();
+        let mut spec_routes: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeSet<String>,
+        > = std::collections::BTreeMap::new();
+        for (path, item) in spec["paths"].as_object().unwrap() {
+            let mut methods = std::collections::BTreeSet::new();
+            for m in item.as_object().unwrap().keys() {
+                if matches!(m.as_str(), "get" | "post" | "put" | "patch" | "delete") {
+                    methods.insert(m.clone());
+                }
+            }
+            spec_routes.insert(path.clone(), methods);
+        }
+
+        assert_eq!(
+            router_routes, spec_routes,
+            "router routes (v1_router + docs_router + /healthz) and OpenAPI paths/methods must match"
+        );
+    }
+
     // -------------------------------------------------------------------
     // AIsa search provider (/v1/research/aisa/search)
     // -------------------------------------------------------------------

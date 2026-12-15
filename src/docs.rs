@@ -36,6 +36,7 @@ pub fn openapi_json() -> serde_json::Value {
             { "name": "watch", "description": "Rival watch: provider-owned page/topic monitors, with changes stored as evidence" },
             { "name": "intel", "description": "Coverage & intel: X/social search, Wayback history, Firecrawl site maps, and entity rollups/merges" },
             { "name": "triase", "description": "Bug bounty triage (Fable phase 2)" },
+            { "name": "disclosure", "description": "Coordinated vulnerability disclosure tracking and export gate" },
             { "name": "llm", "description": "Read-only LLM summaries (Fable phase 3)" }
         ],
         "paths": {
@@ -2386,4 +2387,262 @@ fn error_ref(description: &str) -> serde_json::Value {
             "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn collect_refs(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::String(r)) = map.get("$ref") {
+                    out.push(r.clone());
+                }
+                for child in map.values() {
+                    collect_refs(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    collect_refs(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn openapi_all_refs_resolve_to_component_schemas() {
+        let spec = openapi_json();
+        let schemas = spec["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas must be an object");
+
+        let mut refs = Vec::new();
+        collect_refs(&spec, &mut refs);
+        assert!(!refs.is_empty(), "OpenAPI spec must contain $ref entries");
+
+        for r in refs {
+            let name = r
+                .strip_prefix("#/components/schemas/")
+                .unwrap_or_else(|| panic!("$ref {:?} must target #/components/schemas/<Name>", r));
+            let target = schemas
+                .get(name)
+                .unwrap_or_else(|| panic!("unresolved $ref {:?}: schema {:?} missing", r, name));
+            assert!(
+                target.is_object(),
+                "schema {:?} referenced by {:?} must be an object",
+                name,
+                r
+            );
+        }
+    }
+
+    #[test]
+    fn openapi_every_operation_has_valid_response_schemas_and_consistent_tags() {
+        let spec = openapi_json();
+        let schemas = spec["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas must be an object");
+
+        let declared_tags_arr = spec["tags"]
+            .as_array()
+            .expect("top-level tags must be an array");
+        let mut declared_tags = BTreeSet::new();
+        for tag in declared_tags_arr {
+            let name = tag["name"]
+                .as_str()
+                .expect("each top-level tag must have a string name");
+            assert!(
+                declared_tags.insert(name.to_string()),
+                "duplicate top-level tag {:?}",
+                name
+            );
+        }
+
+        let mut used_tags = BTreeSet::new();
+        let paths = spec["paths"].as_object().expect("paths must be an object");
+        assert!(!paths.is_empty());
+
+        for (path, item) in paths {
+            let item_obj = item
+                .as_object()
+                .unwrap_or_else(|| panic!("path {:?} must be an object", path));
+            let mut op_count = 0usize;
+            for (method, op) in item_obj {
+                if !matches!(method.as_str(), "get" | "post" | "put" | "patch" | "delete") {
+                    continue;
+                }
+                op_count += 1;
+
+                let op_tags = op["tags"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{} {} must declare tags", method, path));
+                assert!(
+                    !op_tags.is_empty(),
+                    "{} {} tags must not be empty",
+                    method,
+                    path
+                );
+                for t in op_tags {
+                    let t_name = t
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{} {} tag must be a string", method, path));
+                    assert!(
+                        declared_tags.contains(t_name),
+                        "{} {} uses undeclared tag {:?}",
+                        method,
+                        path,
+                        t_name
+                    );
+                    used_tags.insert(t_name.to_string());
+                }
+
+                if let Some(req_body) = op.get("requestBody") {
+                    let schema = &req_body["content"]["application/json"]["schema"];
+                    if let Some(r) = schema["$ref"].as_str() {
+                        let name = r.strip_prefix("#/components/schemas/").unwrap_or_else(|| {
+                            panic!("{} {} requestBody $ref {:?} invalid", method, path, r)
+                        });
+                        assert!(
+                            schemas.contains_key(name),
+                            "{} {} requestBody $ref {:?} missing",
+                            method,
+                            path,
+                            name
+                        );
+                    } else {
+                        assert!(
+                            schema.is_object(),
+                            "{} {} requestBody must specify a JSON schema",
+                            method,
+                            path
+                        );
+                    }
+                }
+
+                let responses = op["responses"]
+                    .as_object()
+                    .unwrap_or_else(|| panic!("{} {} must define responses", method, path));
+                let ok_resp = responses
+                    .get("200")
+                    .unwrap_or_else(|| panic!("{} {} must define 200 response", method, path));
+
+                if path.starts_with("/v1/") {
+                    let ref_str = ok_resp["content"]["application/json"]["schema"]["$ref"]
+                        .as_str()
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{} {} 200 response must reference a schema via $ref",
+                                method, path
+                            )
+                        });
+                    let schema_name = ref_str
+                        .strip_prefix("#/components/schemas/")
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{} {} 200 $ref {:?} must be local schema",
+                                method, path, ref_str
+                            )
+                        });
+                    assert!(
+                        schemas.contains_key(schema_name),
+                        "{} {} 200 schema {:?} missing",
+                        method,
+                        path,
+                        schema_name
+                    );
+
+                    for err_code in [
+                        "400", "401", "404", "405", "409", "429", "502", "503", "504",
+                    ] {
+                        let err_ref = responses.get(err_code).and_then(|r| {
+                            r["content"]["application/json"]["schema"]["$ref"].as_str()
+                        });
+                        assert_eq!(
+                            err_ref,
+                            Some("#/components/schemas/Error"),
+                            "{} {} must document {} Error schema",
+                            method,
+                            path,
+                            err_code
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        op["security"],
+                        json!([]),
+                        "public {} {} must declare security: []",
+                        method,
+                        path
+                    );
+                    assert!(
+                        ok_resp["content"].is_object(),
+                        "public {} {} must define 200 content",
+                        method,
+                        path
+                    );
+                }
+            }
+            assert!(
+                op_count > 0,
+                "path {:?} must declare at least one HTTP operation",
+                path
+            );
+        }
+
+        assert_eq!(
+            declared_tags, used_tags,
+            "declared top-level tags must match tags used on operations"
+        );
+    }
+
+    #[test]
+    fn docs_html_playground_enforces_xss_and_storage_invariants() {
+        assert!(DOCS_HTML.contains("Interactive API Playground"));
+        assert!(DOCS_HTML.contains("type=\"password\""));
+        assert!(DOCS_HTML.contains("autocomplete=\"off\""));
+        assert!(DOCS_HTML.contains("GET /healthz"));
+        assert!(DOCS_HTML.contains("GET /openapi.json"));
+        assert!(DOCS_HTML.contains("POST /v1/research/search"));
+        assert!(DOCS_HTML.contains("POST /v1/research/fetch"));
+        assert!(DOCS_HTML.contains("GET /v1/research/evidence?limit=5"));
+        assert!(DOCS_HTML.contains("GET /v1/research/metrics"));
+
+        let script_start = DOCS_HTML
+            .find("<script>")
+            .expect("docs.html must contain playground <script>");
+        let script_end = DOCS_HTML[script_start..]
+            .find("</script>")
+            .expect("docs.html <script> must close");
+        let script = &DOCS_HTML[script_start..script_start + script_end];
+
+        assert!(script.contains("textContent"));
+        assert!(script.contains("startsWith(\"/\")"));
+        assert!(script.contains("startsWith(\"//\")"));
+        assert!(script.contains("resp.redirected"));
+        assert!(script.contains("resp.url"));
+        assert!(script.contains("Redirected to: "));
+        assert!(!script.contains("redirect: \"manual\""));
+        assert!(!script.contains("redirect:\"manual\""));
+
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+            "localStorage",
+            "sessionStorage",
+            "document.cookie",
+        ] {
+            assert!(
+                !script.contains(forbidden),
+                "playground script must never use {:?}",
+                forbidden
+            );
+        }
+    }
 }
