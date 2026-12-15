@@ -35,7 +35,7 @@ under the License.
   <img src="https://img.shields.io/badge/version-0.2.0-5eead4?style=flat-square&labelColor=17120d" alt="Version 0.2.0" />
   <img src="https://img.shields.io/badge/Rust-2021_%C2%B7_Axum_0.8_%2B_Tokio-d6adf2?style=flat-square&labelColor=17120d" alt="Rust Axum 0.8 + Tokio" />
   <img src="https://img.shields.io/badge/SQLite-rusqlite_0.43_(bundled)-74b9ff?style=flat-square&labelColor=17120d" alt="SQLite rusqlite" />
-  <a href="#verify--tests"><img src="https://img.shields.io/badge/Tests-306_Passing_(1_ignored)-10b981?style=flat-square&labelColor=17120d" alt="Tests Passing" /></a>
+  <a href="#verify--tests"><img src="https://img.shields.io/badge/Tests-325_Passing_(1_ignored)-10b981?style=flat-square&labelColor=17120d" alt="Tests Passing" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-BUSL--1.1-f3f5f8?style=flat-square&labelColor=17120d" alt="License BUSL-1.1" /></a>
 </p>
 
@@ -45,7 +45,7 @@ under the License.
   <a href="#core-capabilities">Capabilities</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#endpoints">Endpoints</a> ·
-  <a href="#mcp-server-stdio">MCP Server</a> ·
+  <a href="#mcp-server-streamable-http--stdio">MCP Server</a> ·
   <a href="#configuration">Configuration</a> ·
   <a href="#limits--security-boundaries">Limits &amp; Security</a> ·
   <a href="#setup-from-zero">Setup from Zero</a> ·
@@ -62,13 +62,13 @@ Built in **Rust (`axum` + `tokio` + bundled `rusqlite`)** by **SIERA Labs** at [
 
 | Runtime & Architecture Metric | Code-Verified Value | Source in Repository |
 | :--- | :--- | :--- |
-| **Registered HTTP Routes** | **`46` routes** (`GET /` redirect + `3` public API + `42` `/v1/research/*`) | [`src/main.rs`](src/main.rs) + [`src/auth.rs`](src/auth.rs) |
-| **OpenAPI 3.0.3 Coverage** | **`45` paths · `113` schemas** (`100%` parity across all `/v1/*` routes) | [`GET /openapi.json`](https://tool.sieralabs.com/openapi.json) ([`src/docs.rs`](src/docs.rs)) |
-| **Native Stdio MCP Server** | **`19` tools** via `research-gateway mcp` (zero extra crates) | [`src/mcp.rs`](src/mcp.rs) |
+| **Registered HTTP Routes** | **`47` routes** (`GET /` redirect + `3` public API + `POST /mcp` + `42` `/v1/research/*`) | [`src/main.rs`](src/main.rs) + [`src/auth.rs`](src/auth.rs) |
+| **OpenAPI 3.0.3 Coverage** | **`46` paths · `115` schemas** (`100%` parity across all routes) | [`GET /openapi.json`](https://tool.sieralabs.com/openapi.json) ([`src/docs.rs`](src/docs.rs)) |
+| **MCP Server (HTTP + Stdio)** | **`55` tools** (`POST /mcp` Streamable HTTP + `research-gateway mcp` stdio) | [`src/mcp/mod.rs`](src/mcp/mod.rs) + [`src/mcp/http.rs`](src/mcp/http.rs) |
 | **Fetch Window & Cache** | **`50,000` chars** default (`500,000` max window) · **`24h` SQLite cache** | [`src/upstream.rs`](src/upstream.rs) + [`src/store.rs`](src/store.rs) |
 | **Concurrency & Coalescing** | In-process **`Singleflight`** coalescing + up to **`20` ops/batch** | [`src/singleflight.rs`](src/singleflight.rs) + [`src/core.rs`](src/core.rs) |
-| **Automated Test Suite** | **`306 passed`** (`0` failed, `1` ignored) via `cargo test` | [`cargo test`](#verify--tests) + [CI](.github/workflows/ci.yml) |
-| **Secret Isolation** | `LoadCredential=gateway-env:` + mode-`600` key file; **zero key forwarding** | [`src/config.rs`](src/config.rs) + [`scripts/gateway`](scripts/gateway) |
+| **Automated Test Suite** | **`325 passed`** (`0` failed, `1` ignored) via `cargo test` | [`cargo test`](#verify--tests) + [CI](.github/workflows/ci.yml) |
+| **Secret Isolation** | `LoadCredential=gateway-env:` · `SIGHUP` key reload · **zero key forwarding** | [`src/config.rs`](src/config.rs) + [`src/auth.rs`](src/auth.rs) |
 
 ---
 
@@ -79,9 +79,10 @@ Built in **Rust (`axum` + `tokio` + bundled `rusqlite`)** by **SIERA Labs** at [
 | Surface | URL | Auth | Purpose |
 | :--- | :--- | :--- | :--- |
 | **Root Entrypoint (`/`)** | [tool.sieralabs.com](https://tool.sieralabs.com/) | None | Redirects (`302 Found`) directly to `/docs` quickstart |
-| **Quickstart & Reference (`/docs`)** | [tool.sieralabs.com/docs](https://tool.sieralabs.com/docs) | None | Static quickstart guide so agents can inspect endpoints before obtaining a key |
-| **OpenAPI 3.0.3 Spec (`/openapi.json`)** | [tool.sieralabs.com/openapi.json](https://tool.sieralabs.com/openapi.json) | None | Machine-readable schema (`45` paths, `113` schemas, `v0.2.0`) |
+| **Quickstart & Playground (`/docs`)** | [tool.sieralabs.com/docs](https://tool.sieralabs.com/docs) | None | Static quickstart guide + Interactive API Playground (in-memory key, zero storage/XSS) |
+| **OpenAPI 3.0.3 Spec (`/openapi.json`)** | [tool.sieralabs.com/openapi.json](https://tool.sieralabs.com/openapi.json) | None | Machine-readable schema (`46` paths, `115` schemas, `v0.2.0`) |
 | **Liveness Probe (`/healthz`)** | [tool.sieralabs.com/healthz](https://tool.sieralabs.com/healthz) | None | Lightweight JSON status probe (`{"status":"ok"}`) |
+| **Streamable HTTP MCP (`/mcp`)** | `https://tool.sieralabs.com/mcp` | Optional (`Bearer` / `X-Api-Key` for `/v1/*`) | Stateless Streamable HTTP MCP endpoint (`55` tools, default `MCP-Protocol-Version: 2025-03-26`; supports `2025-06-18`, `2025-03-26`, `2024-11-05`) |
 | **Agent API (`/v1/research/*`)** | `https://tool.sieralabs.com/v1/research/*` | `Bearer` / `X-Api-Key` | Search, fetch, batch, evidence, profiles, watches, intel, triage & LLM summaries |
 
 ---
@@ -139,8 +140,9 @@ Built in **Rust (`axum` + `tokio` + bundled `rusqlite`)** by **SIERA Labs** at [
          ▼
   ┌──────────────────────────────────────────────────────────────────────────────┐
   │  Axum 0.8 HTTP Layer (src/main.rs) + Auth & Rate-Limit Layer (src/auth.rs)  │
-  │   • Unauthenticated: GET /healthz · GET /docs · GET /openapi.json            │
-  │   • 42 /v1/research/* routes · request_id (UUID v4) · metrics accounting     │
+  │   • Public: GET / (302) · GET /healthz · GET /docs (+playground) · /openapi  │
+  │   • MCP: POST /mcp (stateless Streamable HTTP, in-process tower oneshot)     │
+  │   • 42 /v1/research/* routes · request_id (UUID v4) · SIGHUP key hot-reload  │
   └──────────────────────────────────┬───────────────────────────────────────────┘
                                      ▼
   ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -174,8 +176,9 @@ All `/v1/research/*` routes require `Authorization: Bearer <KEY>` (canonical) or
 | :--- | :--- | :--- |
 | `/` | `GET` | Redirects (`302 Found`) to `/docs` |
 | `/healthz` | `GET` | Liveness check (`{"status":"ok"}`) |
-| `/docs` | `GET` | Static HTML quickstart & API reference page |
-| `/openapi.json` | `GET` | OpenAPI `3.0.3` JSON specification (`45` paths, `113` schemas) |
+| `/docs` | `GET` | Static HTML quickstart, API reference & Interactive API Playground |
+| `/openapi.json` | `GET` | OpenAPI `3.0.3` JSON specification (`46` paths, `115` schemas) |
+| `/mcp` | `POST` | Stateless Streamable HTTP MCP JSON-RPC 2.0 endpoint (`55` tools; handshake/`research_health` unauthenticated, `/v1/*` tools require key) |
 
 ### Search, Fetch, Batch & Intel (`/v1/research/*`)
 
@@ -291,9 +294,31 @@ Presets built into [`src/compare.rs`](src/compare.rs): `hackathon`, `project`, `
 
 ---
 
-## MCP Server (Stdio)
+## MCP Server (Streamable HTTP & Stdio)
 
-Run the built-in Model Context Protocol server (`protocolVersion: 2024-11-05`) directly from the same compiled Rust binary — zero Node.js runtime or extra Cargo dependencies required:
+The gateway exposes all **`55` MCP tools** (100% parity with `/healthz` and all `/v1/research/*` operations; Streamable HTTP negotiates `2025-06-18`, `2025-03-26` [default], and `2024-11-05`, while stdio uses `2024-11-05`) over two transports directly from the compiled Rust binary:
+
+### 1. Remote Streamable HTTP (`POST /mcp`)
+
+Point any Streamable HTTP MCP client directly at `https://tool.sieralabs.com/mcp` (or `http://127.0.0.1:3100/mcp`). Protocol handshake/discovery (`initialize`, `ping`, `tools/list`, `notifications/*` → `202 Accepted`) and `tools/call research_health` require no key; `/v1/research/*` tool calls authenticate with `Authorization: Bearer <YOUR_AGENT_KEY>` or `X-Api-Key: <YOUR_AGENT_KEY>` and dispatch in-process via `tower::ServiceExt::oneshot` (zero loopback hop, zero recursion, `2 MiB` JSON-RPC body cap, full secret redaction, and `Link` pagination header preservation):
+
+```json
+{
+  "mcpServers": {
+    "siera-research-gateway": {
+      "type": "http",
+      "url": "https://tool.sieralabs.com/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_AGENT_KEY>"
+      }
+    }
+  }
+}
+```
+
+### 2. Local Stdio (`research-gateway mcp`)
+
+For local subprocess MCP clients, run `research-gateway mcp` as a standalone HTTP client to a running gateway (`180s` request timeout, preserving RFC 8288 `Link` continuation headers in `link_header`, and handling `ping` / `notifications/cancelled` while calls are in flight) — it does not open `GATEWAY_DB_PATH`:
 
 ```bash
 # With explicit API key (targeting live or local gateway)
@@ -307,9 +332,9 @@ GATEWAY_AGENT=mlai \
 ./target/release/research-gateway mcp
 ```
 
-`research-gateway mcp` runs as a standalone HTTP client to a running gateway (`180s` request timeout, preserving RFC 8288 `Link` continuation headers in `link_header`, and handling `ping` / `notifications/cancelled` while calls are in flight) — it does not open `GATEWAY_DB_PATH`. For any authenticated tool, `GATEWAY_URL` **must** be set explicitly before sending credentials (`GATEWAY_API_KEY`, or `GATEWAY_AGENT` with `GATEWAY_KEYS_FILE`), so local keys or keyfiles are never probed blindly against loopback or sent to `https://tool.sieralabs.com` by accident; only unauthenticated `research_health` defaults to `https://tool.sieralabs.com` when `GATEWAY_URL` is unset. In `GATEWAY_AGENT` mode, `GATEWAY_KEYS_FILE` is reloaded on each call so key rotations take effect without restarting long-lived MCP sessions, and API keys are always redacted from debug output and error messages.
+For any authenticated tool, `GATEWAY_URL` **must** be set explicitly before sending credentials (`GATEWAY_API_KEY`, or `GATEWAY_AGENT` with `GATEWAY_KEYS_FILE`), so local keys or keyfiles are never probed blindly against loopback or sent to `https://tool.sieralabs.com` by accident; only unauthenticated `research_health` defaults to `https://tool.sieralabs.com` when `GATEWAY_URL` is unset. In `GATEWAY_AGENT` mode, `GATEWAY_KEYS_FILE` is reloaded on each call so key rotations take effect without restarting long-lived MCP sessions, and API keys are always redacted from debug output and error messages.
 
-Example MCP client config (`Claude Code`, `Cursor`, etc.):
+Example stdio MCP client config (`Claude Code`, `Cursor`, etc.):
 
 ```json
 {
@@ -326,15 +351,17 @@ Example MCP client config (`Claude Code`, `Cursor`, etc.):
 }
 ```
 
-### Exposed MCP Tools (`19` Tools)
+### Exposed MCP Tools (`55` Tools — Full Route/Method Parity)
 
 | Category | Tools |
 | :--- | :--- |
-| **Health & Telemetry** | `research_health`, `research_metrics` |
-| **Search, Fetch & Batch** | `research_search`, `research_fetch`, `research_batch` |
-| **Evidence & Summaries** | `research_evidence_list`, `research_evidence_create`, `research_evidence_search`, `research_summarize` |
-| **Profiles & Watches** | `research_extract`, `research_profiles_compare`, `research_watch_list`, `research_watch_create`, `research_watch_changes` |
-| **Coverage, Intel & Triage** | `research_social_x`, `research_history`, `research_map`, `research_entity_get`, `research_advisory_scan` |
+| **Health & Telemetry (`2`)** | `research_health`, `research_metrics` |
+| **Search, Fetch & Batch (`5`)** | `research_search`, `research_fetch`, `research_fetch_batch`, `research_batch`, `research_aisa_search` |
+| **Evidence, Retention & Audit (`11`)** | `research_evidence_list`, `research_evidence_create`, `research_evidence_search`, `research_evidence_intake_review`, `research_evidence_get`, `research_evidence_update`, `research_evidence_delete`, `research_evidence_retention_list`, `research_evidence_retention_set`, `research_evidence_retention_close`, `research_audit_events_list` |
+| **Monitors, Profiles & Watches (`10`)** | `research_monitor_list`, `research_monitor_create`, `research_monitor_delete`, `research_monitor_check`, `research_extract`, `research_profiles_compare`, `research_watch_list`, `research_watch_create`, `research_watch_delete`, `research_watch_changes` |
+| **Coverage & Intel (`6`)** | `research_social_x`, `research_history`, `research_history_get`, `research_map`, `research_entity_get`, `research_entities_merge` |
+| **Scopes, Policies & Triage (`14`)** | `research_scope_list`, `research_scope_create`, `research_scope_get`, `research_scope_delete`, `research_policy_versions_list`, `research_policy_version_create`, `research_policy_version_get`, `research_auth_reviews_list`, `research_auth_review_get`, `research_auth_review_resolve`, `research_advisory_scan`, `research_advisory_verify`, `research_advisory_findings`, `research_report_draft` |
+| **LLM & Disclosures (`7`)** | `research_summarize`, `research_triage_draft`, `research_disclosure_list`, `research_disclosure_create`, `research_disclosure_get`, `research_disclosure_update`, `research_disclosure_export` |
 
 ---
 
@@ -373,7 +400,7 @@ Settings load from exported environment variables first, falling back to `$CREDE
 
 | Control / Resource | Enforced Limit / Behavior | Source |
 | :--- | :--- | :--- |
-| **JSON Request Body** | **`64 KiB`** default · **`2 MiB`** on `/advisory/scan` (`100` packages max) | [`src/main.rs`](src/main.rs), [`src/triage.rs`](src/triage.rs) |
+| **JSON Request Body** | **`64 KiB`** default · **`2 MiB`** on `/advisory/scan` (`100` packages max) and `POST /mcp` | [`src/main.rs`](src/main.rs), [`src/mcp/http.rs`](src/mcp/http.rs) |
 | **Per-Agent Rate Accounting** | **`10 req/min`** fixed-60s reference threshold logged as `over_rate` metric (**never rejects requests**) | [`src/auth.rs`](src/auth.rs) |
 | **Search Provider Global Cap** | **`5 req/sec` + `800/hour`** per endpoint (`search` and `fetch` separate; excess → `429`) | [`src/auth.rs`](src/auth.rs) |
 | **Firecrawl Fallback** | **`5 req/min`**, max **`2`** parallel scrapes, keys rotate on `402`/`429`, accounting `150/agent` & `900/cycle` | [`src/auth.rs`](src/auth.rs), [`src/store.rs`](src/store.rs) |
@@ -388,17 +415,29 @@ Settings load from exported environment variables first, falling back to `$CREDE
 
 ## Setup from Zero
 
-### 1. Prerequisites & Build
+### 1. Choose an Installation Method
 
-Requires Rust stable (`2021` edition; C toolchain for bundled SQLite via `rusqlite`).
+- **Docker Compose (Self-Hosting):** Use [`Dockerfile`](Dockerfile), [`docker-compose.yml`](docker-compose.yml), [`.env.example`](.env.example), and [`keys.example`](keys.example) (binds loopback `127.0.0.1:3100` by default, non-root `gateway` UID/GID `10001`, persistent `gateway-data` volume, and `/healthz` healthcheck):
+
+  ```bash
+  cp .env.example .env
+  printf 'default-agent=%s\n' "$(openssl rand -hex 32)" > gateway-keys
+  chmod 640 gateway-keys && sudo chgrp 10001 gateway-keys
+  docker compose up -d --build
+  ```
+
+- **Prebuilt Release Binaries:** Tag pushes (`v*`) build tarballs + `SHA256SUMS.txt` on GitHub Releases for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin` via [`.github/workflows/release.yml`](.github/workflows/release.yml).
+- **Build from Source:** Requires Rust stable (`2021` edition; C toolchain for bundled SQLite via `rusqlite`):
 
 ```bash
 git clone https://github.com/sieralabs/research-gateway.git
 cd research-gateway
 cargo build --release
+./target/release/research-gateway --help      # CLI usage & SIGHUP reference
+./target/release/research-gateway --version   # Print binary version
 ```
 
-### 2. Configure Keys & Environment
+### 2. Configure Keys & Hot-Reload (`SIGHUP`)
 
 Create a mode-`600` per-agent keys file outside the repository (default `/root/research-gateway-keys`) with `name=<64 hex>` entries and configure environment variables (or `/root/research-gateway.env`):
 
@@ -414,6 +453,8 @@ export GATEWAY_DB_PATH="$HOME/.local/share/research-gateway/gateway.db"
 export SEARCH_API_BASE_URL="https://api.example.com"
 ./target/release/research-gateway
 ```
+
+On Unix, send `SIGHUP` (`kill -HUP <pid>`) after editing `GATEWAY_KEYS_FILE` for **zero-downtime key hot-reload**; malformed non-comment lines reject the reload cleanly while preserving active keys and rate counters.
 
 ### 3. Quick Start (`curl` & Keyless `scripts/gateway` CLI)
 
@@ -456,7 +497,7 @@ cargo test
 cargo audit
 ```
 
-Latest verified test run: **`306 passed; 0 failed; 1 ignored`** (covering search/fetch cascades, singleflight coalescing, SQLite caching/quotas, SSRF blocking, intake redaction, OSV/CISA KEV triage, disclosure export gates, policy-version authorization reviews, citation-checked Muse summaries, batch pagination `Link` headers, `GET /` redirect, 45/45 OpenAPI parity, and the 18 native MCP stdio tests).
+Latest verified test run: **`325 passed; 0 failed; 1 ignored`** (covering search/fetch cascades, singleflight coalescing, SQLite caching/quotas, SSRF blocking, intake redaction, OSV/CISA KEV triage, disclosure export gates, policy-version authorization reviews, citation-checked Muse summaries, batch pagination `Link` headers, `SIGHUP` key hot-reload, `--help`/`--version` CLI flags, `GET /` redirect, Interactive API Playground XSS/storage invariants, `46/46` OpenAPI parity, `55`-tool MCP stdio tests, and stateless Streamable HTTP `POST /mcp` integration tests).
 
 ---
 
@@ -464,14 +505,20 @@ Latest verified test run: **`306 passed; 0 failed; 1 ignored`** (covering search
 
 ```text
 research-gateway/
-├── .github/workflows/ci.yml   # rustfmt, clippy (-D warnings), cargo test, cargo audit
+├── .github/workflows/
+│   ├── ci.yml                 # rustfmt, clippy (-D warnings), cargo test, cargo audit
+│   └── release.yml            # Multi-platform release tarballs & SHA256SUMS.txt
+├── Dockerfile                 # Multi-stage Debian bookworm-slim image (non-root gateway user)
+├── docker-compose.yml         # Self-hosting stack with loopback bind & persistent volume
+├── .env.example               # Documented runtime/upstream environment template
+├── keys.example               # Example name=<64-hex> agent keys template
 ├── docs/
 │   └── banner.png             # Repository hero banner (2240x1120)
 ├── scripts/
 │   └── gateway                # Keyless local CLI wrapper (search, fetch, metrics, health, whoami, agents)
 ├── src/
-│   ├── main.rs                # Axum 0.8 router setup, body caps, error mapping & HTTP handlers
-│   ├── auth.rs                # v1_router (42 routes), Bearer/X-Api-Key auth, rate caps & logging
+│   ├── main.rs                # Axum 0.8 router setup, CLI flags, SIGHUP reload, body caps & handlers
+│   ├── auth.rs                # v1_router (42 routes), Bearer/X-Api-Key auth, hot-reload, rate caps & logging
 │   ├── core.rs                # Transport-agnostic search/fetch logic, validation, SSRF & intake review
 │   ├── singleflight.rs        # In-process concurrent fetch deduplication
 │   ├── upstream.rs            # Search provider, direct raw fetch & rotated Firecrawl clients
@@ -483,11 +530,16 @@ research-gateway/
 │   ├── aisa.rs                # Cited-lookup client with USD ceiling & daily agent cap
 │   ├── triage.rs              # OSV + CISA KEV vulnerability scan, findings & disclosure workflows
 │   ├── llm.rs                 # Meta Muse read-only summarizer with strict code citation checks
-│   ├── mcp.rs                 # Zero-dependency stdio MCP server exposing 19 gateway tools
+│   ├── mcp/
+│   │   ├── mod.rs             # MCP JSON-RPC 2.0 stdio server & shared protocol helpers
+│   │   ├── tools.rs           # 55 MCP tool definitions & schemas (100% OpenAPI route parity)
+│   │   ├── dispatch.rs        # Request builder, URL encoding, secret redaction & Link formatting
+│   │   ├── http.rs            # Stateless Streamable HTTP POST /mcp handler (tower oneshot)
+│   │   └── tests.rs           # Unit, stdio loop, and OpenAPI parity tests
 │   ├── metrics.rs             # Per-route latency, provider & rate counters
 │   ├── config.rs              # Env & LoadCredential configuration loader
-│   ├── docs.rs                # OpenAPI 3.0.3 builder & static /docs handler
-│   └── docs.html              # Embedded static /docs HTML page
+│   ├── docs.rs                # OpenAPI 3.0.3 builder (46 paths, 115 schemas) & static /docs handler
+│   └── docs.html              # Embedded static /docs quickstart + Interactive API Playground
 ├── Cargo.toml
 └── LICENSE
 ```

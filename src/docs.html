@@ -47,7 +47,8 @@ use the gateway from scratch.</p>
   <li>Machine-readable specification: <code>GET /openapi.json</code> (OpenAPI 3.0, no auth)</li>
   <li>Health check: <code>GET /healthz</code> → <code>{"status":"ok"}</code> (no auth, no <code>request_id</code>)</li>
   <li>Interactive testing: <a href="#playground">Section 10 — API Playground</a> (1-click public checks + optional in-memory API key)</li>
-  <li>All API endpoints below use JSON (request and response <code>application/json</code>); stdio MCP mode is available via <code>research-gateway mcp</code> (see section 9)</li>
+  <li>Remote &amp; local MCP: stateless Streamable HTTP <code>POST /mcp</code> (<code>https://tool.sieralabs.com/mcp</code>) and stdio <code>research-gateway mcp</code> — all 55 tools (see section 9)</li>
+  <li>All API endpoints below use JSON (request and response <code>application/json</code>)</li>
 </ul>
 
 <h2>1. Authentication</h2>
@@ -205,6 +206,7 @@ missing link is not proof that content beyond that boundary does not exist.</p>
   <tr><td>GET <code>/healthz</code></td><td>—</td><td><code>{"status":"ok"}</code> (no auth, no request_id)</td></tr>
   <tr><td>GET <code>/docs</code></td><td>—</td><td>This page (no auth)</td></tr>
   <tr><td>GET <code>/openapi.json</code></td><td>—</td><td>OpenAPI 3.0 specification (no auth)</td></tr>
+  <tr><td>POST <code>/mcp</code></td><td>JSON-RPC 2.0 <code>{jsonrpc:"2.0", id?, method, params?}</code> (max 2 MiB)</td><td>Stateless Streamable HTTP MCP (<code>200</code> + <code>MCP-Protocol-Version</code> default <code>2025-03-26</code>; supports <code>2025-06-18</code>, <code>2025-03-26</code>, <code>2024-11-05</code>; <code>202 Accepted</code> for notifications); <code>initialize</code>, <code>ping</code>, <code>tools/list</code>, and <code>research_health</code> need no auth, <code>/v1/research/*</code> tools require <code>Bearer</code> / <code>X-Api-Key</code></td></tr>
   <tr><td>POST <code>/v1/research/search</code></td><td><code>{query, limit?, offset?, site?, published_after?}</code></td><td><code>{provider, results[{url,title,snippet,published_at}], offset, limit, next_offset?, request_id}</code> — results are automatically stored as lightweight evidence</td></tr>
   <tr><td>POST <code>/v1/research/aisa/search</code></td><td><code>{query, limit?}</code></td><td><code>{provider:"aisa-search", query, results[{url,title,snippet,score?}], cost_usd, cost_known, lookups_today, daily_cap, request_id}</code> — cited web search via AIsa for user reviews/complaints; results are stored as lightweight evidence; the per-agent cap of 50 lookups/day is enforced</td></tr>
   <tr><td>POST <code>/v1/research/fetch</code></td><td><code>{url, max_age_s?, links?, raw?, offset?, max_chars?}</code></td><td><code>{provider, url, final_url?, title?, markdown, truncated, cached, offset, max_chars, next_offset?, evidence_id?, request_id}</code>; with <code>raw:true</code>, content is instead <code>{body,status,headers}</code> and <code>markdown</code> is omitted</td></tr>
@@ -410,13 +412,32 @@ fetch (or use <code>max_age_s:0</code> to force fresh) → same id (content dedu
   <li>Forgetting the auth header → 401; all <code>/v1/research/*</code> routes require a key.</li>
 </ul>
 
-<h2>9. MCP server (<code>research-gateway mcp</code>)</h2>
+<h2>9. MCP server (Streamable HTTP <code>POST /mcp</code> &amp; stdio <code>research-gateway mcp</code>)</h2>
 
-<p>In addition to the HTTP server, the <code>research-gateway</code> binary provides a
+<p>The gateway exposes all <strong>55 MCP tools</strong> (100% route/method parity with OpenAPI) over two transports: Streamable HTTP defaults to <code>2025-03-26</code> (negotiating <code>2025-06-18</code>, <code>2025-03-26</code>, and <code>2024-11-05</code>), and stdio uses <code>2024-11-05</code>:</p>
+
+<h3>Option A — Remote Streamable HTTP (<code>POST /mcp</code>, zero local install)</h3>
+
+<p>Point any Streamable HTTP MCP client directly at <code>https://tool.sieralabs.com/mcp</code> (or <code>http://127.0.0.1:3100/mcp</code>). Protocol handshake/discovery (<code>initialize</code>, <code>ping</code>, <code>tools/list</code>, <code>notifications/*</code>) and <code>tools/call research_health</code> work without a key; <code>/v1/research/*</code> tool calls authenticate via <code>Authorization: Bearer &lt;YOUR_AGENT_KEY&gt;</code> or <code>X-Api-Key: &lt;YOUR_AGENT_KEY&gt;</code> and dispatch in-process with zero extra network hop:</p>
+
+<pre><code>{
+  "mcpServers": {
+    "siera-research-gateway": {
+      "type": "http",
+      "url": "https://tool.sieralabs.com/mcp",
+      "headers": {
+        "Authorization": "Bearer &lt;YOUR_AGENT_KEY&gt;"
+      }
+    }
+  }
+}</code></pre>
+
+<h3>Option B — Local Stdio (<code>research-gateway mcp</code>)</h3>
+
+<p>For local subprocess MCP clients, the <code>research-gateway</code> binary also provides a
 <strong>stdio Model Context Protocol (MCP) server</strong> subcommand that acts as a
 standalone <strong>HTTP client</strong> to a running gateway over stdin/stdout (JSON-RPC)
-so MCP-compatible clients and local agents can call gateway capabilities without managing
-HTTP bearer headers directly:</p>
+so local agents can call gateway capabilities without managing HTTP bearer headers directly:</p>
 
 <pre><code>GATEWAY_URL=http://127.0.0.1:3100 GATEWAY_API_KEY="&lt;YOUR_AGENT_KEY&gt;" research-gateway mcp</code></pre>
 
@@ -425,7 +446,7 @@ limits; MCP mode does <strong>not</strong> open or use <code>GATEWAY_DB_PATH</co
 Authenticated tools require an explicit <code>GATEWAY_URL</code> (such as
 <code>http://127.0.0.1:3100</code> or <code>https://tool.sieralabs.com</code>) together
 with a credential env var: either <code>GATEWAY_API_KEY</code> or
-<code>GATEWAY_AGENT</code> + <code>GATEWAY_KEYS_FILE</code>. Example MCP client
+<code>GATEWAY_AGENT</code> + <code>GATEWAY_KEYS_FILE</code>. Example stdio MCP client
 entry:</p>
 
 <pre><code>{
@@ -451,7 +472,7 @@ agent key.</p>
   <strong>Security (in-memory only):</strong> Your API key stays strictly inside the
   page&rsquo;s password input for this tab session. It is <strong>never</strong> saved to
   <code>localStorage</code>, <code>sessionStorage</code>, or cookies, and is only sent as an
-  <code>Authorization: Bearer</code> header on same-origin <code>/v1/</code> requests.
+  <code>Authorization: Bearer</code> header on same-origin <code>/v1/</code> and <code>/mcp</code> requests.
 </div>
 
 <section class="pg-box" aria-label="Interactive API Playground">
@@ -465,6 +486,7 @@ agent key.</p>
     <span class="pg-label">Public (1-click):</span>
     <button class="pg-btn pg-preset" type="button" data-method="GET" data-path="/healthz" data-body="" data-auto="1">GET /healthz</button>
     <button class="pg-btn pg-preset" type="button" data-method="GET" data-path="/openapi.json" data-body="" data-auto="1">GET /openapi.json</button>
+    <button class="pg-btn pg-preset" type="button" data-method="POST" data-path="/mcp" data-body='{"jsonrpc":"2.0","id":1,"method":"tools/list"}' data-auto="1">POST /mcp (tools/list)</button>
   </div>
 
   <div class="pg-presets">
@@ -575,7 +597,7 @@ agent key.</p>
 
     var headers = {};
     var key = String(keyEl.value || "").trim();
-    if (key.length > 0 && path.startsWith("/v1/")) {
+    if (key.length > 0 && (path.startsWith("/v1/") || path === "/mcp" || path.startsWith("/mcp?"))) {
       headers["Authorization"] = "Bearer " + key;
     }
 

@@ -88,9 +88,22 @@ fn build_app(auth_state: Arc<auth::AuthState>, app_state: Arc<AppState>) -> Rout
         .route("/docs", get(docs_page))
         .route("/openapi.json", get(openapi_spec))
         .method_not_allowed_fallback(method_not_allowed);
+    // Internal sub-router for in-process Streamable HTTP MCP dispatch: never
+    // mounts /mcp so there is zero possibility of recursion or SSRF.
+    let internal_router: Router = Router::new()
+        .route("/healthz", get(healthz))
+        .merge(auth::v1_router(auth_state.clone()))
+        .fallback(not_found)
+        .with_state(app_state.clone());
+    let mcp_state = Arc::new(mcp::http::McpHttpState::new(internal_router));
+    let mcp_router: Router<Arc<AppState>> = Router::new()
+        .route("/mcp", axum::routing::post(mcp::http::handle_mcp))
+        .layer(axum::Extension(mcp_state))
+        .method_not_allowed_fallback(method_not_allowed);
     let app: Router<Arc<AppState>> = Router::new()
         .route("/healthz", get(healthz))
         .merge(docs_router)
+        .merge(mcp_router)
         .merge(auth::v1_router(auth_state))
         .fallback(not_found);
     app.with_state(app_state)
@@ -3194,11 +3207,20 @@ mod tests {
                 .is_object(),
             "/openapi.json 200 must be application/json"
         );
+        assert_eq!(
+            spec["paths"]["/mcp"]["post"]["responses"]["200"]["content"]["application/json"]
+                ["schema"]["$ref"],
+            serde_json::json!("#/components/schemas/McpJsonRpcResponse"),
+            "/mcp 200 must reference McpJsonRpcResponse"
+        );
 
         // Every documented operation 200 under /v1/ references a
         // response schema that exists and requires request_id.
         for (path, item) in spec["paths"].as_object().unwrap() {
-            if matches!(path.as_str(), "/healthz" | "/docs" | "/openapi.json") {
+            if matches!(
+                path.as_str(),
+                "/healthz" | "/docs" | "/openapi.json" | "/mcp"
+            ) {
                 continue;
             }
             for (method, op) in item.as_object().unwrap() {
@@ -3271,6 +3293,7 @@ mod tests {
             "/healthz",
             "/docs",
             "/openapi.json",
+            "/mcp",
             "/v1/research/search",
             "/v1/research/aisa/search",
             "/v1/research/fetch",
@@ -3307,8 +3330,8 @@ mod tests {
         }
         assert_eq!(
             spec["paths"].as_object().map(|m| m.len()),
-            Some(45),
-            "openapi must list all 45 routes (3 public + 42 v1)"
+            Some(46),
+            "openapi must list all 46 routes (3 public + 1 mcp + 42 v1)"
         );
         // Limits consistent with the code and /docs.
         assert_eq!(
@@ -3949,7 +3972,7 @@ mod tests {
         }
 
         // `/` is the browser redirect to `/docs` (verified by root_redirects_to_docs_without_auth),
-        // intentionally omitted from the 45-path OpenAPI document.
+        // intentionally omitted from the 46-path OpenAPI document.
         let root_methods = router_routes
             .remove("/")
             .expect("docs_router must register GET / redirect");
@@ -8108,5 +8131,313 @@ Both redirect destinations serve these words.",
     async fn sighup_signal_registration_succeeds_before_serve() {
         let sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup());
         assert!(sig.is_ok(), "SIGHUP handler registration must succeed");
+    }
+
+    #[tokio::test]
+    async fn streamable_http_mcp_protocol_auth_metrics_and_errors() {
+        let (base, key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+        let mcp_url = format!("{}/mcp", base);
+
+        // 1. initialize without auth -> 200 OK, Content-Type: application/json, MCP-Protocol-Version: 2025-03-26
+        let init_resp = client
+            .post(&mcp_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), reqwest::StatusCode::OK);
+        assert!(init_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("application/json"));
+        assert_eq!(
+            init_resp
+                .headers()
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2025-03-26")
+        );
+        let init_json: serde_json::Value = init_resp.json().await.unwrap();
+        assert_eq!(init_json["id"], json!(1));
+        assert_eq!(init_json["result"]["protocolVersion"], json!("2025-03-26"));
+        assert_eq!(
+            init_json["result"]["serverInfo"]["name"],
+            json!("siera-research-gateway")
+        );
+
+        // 1b. initialize negotiates 2025-06-18 and falls back on unsupported versions
+        let init_2025_06 = client
+            .post(&mcp_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_2025_06.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            init_2025_06
+                .headers()
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2025-06-18")
+        );
+        let init_2025_06_json: serde_json::Value = init_2025_06.json().await.unwrap();
+        assert_eq!(
+            init_2025_06_json["result"]["protocolVersion"],
+            json!("2025-06-18")
+        );
+
+        let init_fallback = client
+            .post(&mcp_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "initialize",
+                "params": { "protocolVersion": "1999-01-01" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_fallback.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            init_fallback
+                .headers()
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2025-03-26")
+        );
+        let init_fallback_json: serde_json::Value = init_fallback.json().await.unwrap();
+        assert_eq!(
+            init_fallback_json["result"]["protocolVersion"],
+            json!("2025-03-26")
+        );
+
+        // 2. ping without auth (with valid MCP-Protocol-Version header) -> 200 OK, {}
+        let ping_resp = client
+            .post(&mcp_url)
+            .header("MCP-Protocol-Version", "2024-11-05")
+            .json(&json!({ "jsonrpc": "2.0", "id": "p1", "method": "ping" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ping_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            ping_resp
+                .headers()
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2024-11-05")
+        );
+        let ping_json: serde_json::Value = ping_resp.json().await.unwrap();
+        assert_eq!(ping_json["id"], json!("p1"));
+        assert_eq!(ping_json["result"], json!({}));
+
+        // 2b. follow-up with unsupported MCP-Protocol-Version header -> 400 Bad Request (-32600)
+        let bad_ver_resp = client
+            .post(&mcp_url)
+            .header("MCP-Protocol-Version", "2024-01-01")
+            .json(&json!({ "jsonrpc": "2.0", "id": "p2", "method": "ping" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ver_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let bad_ver_json: serde_json::Value = bad_ver_resp.json().await.unwrap();
+        assert_eq!(bad_ver_json["id"], json!("p2"));
+        assert_eq!(bad_ver_json["error"]["code"], json!(-32600));
+
+        // 3. tools/list without auth -> 200 OK, all 55 tools
+        let list_resp = client
+            .post(&mcp_url)
+            .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), reqwest::StatusCode::OK);
+        let list_json: serde_json::Value = list_resp.json().await.unwrap();
+        let tools = list_json["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 55);
+
+        // 4. notifications/initialized -> 202 Accepted, empty body
+        let notif_resp = client
+            .post(&mcp_url)
+            .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(notif_resp.status(), reqwest::StatusCode::ACCEPTED);
+        assert_eq!(
+            notif_resp
+                .headers()
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2025-03-26")
+        );
+        assert!(notif_resp.bytes().await.unwrap().is_empty());
+
+        // 5. unauthenticated tools/call research_health -> 200, isError: false, {"status":"ok"}
+        let health_resp = client
+            .post(&mcp_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "research_health", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), reqwest::StatusCode::OK);
+        let health_json: serde_json::Value = health_resp.json().await.unwrap();
+        assert_eq!(health_json["result"]["isError"], json!(false));
+        let health_text = health_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let health_body: serde_json::Value = serde_json::from_str(health_text).unwrap();
+        assert_eq!(health_body, json!({ "status": "ok" }));
+
+        // 6. unauthenticated tools/call research_metrics -> 200, isError: true, mentions 401
+        let unauth_metrics = client
+            .post(&mcp_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "research_metrics", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_metrics.status(), reqwest::StatusCode::OK);
+        let unauth_json: serde_json::Value = unauth_metrics.json().await.unwrap();
+        assert_eq!(unauth_json["result"]["isError"], json!(true));
+        let unauth_text = unauth_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(unauth_text.contains("401"), "got: {}", unauth_text);
+        assert!(unauth_text.contains("unauthorized"));
+
+        // 7. authenticated tools/call research_metrics -> 200, isError: false, increments metrics
+        let auth_metrics = client
+            .post(&mcp_url)
+            .bearer_auth(&key)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "research_metrics", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auth_metrics.status(), reqwest::StatusCode::OK);
+        let auth_json: serde_json::Value = auth_metrics.json().await.unwrap();
+        assert_eq!(auth_json["result"]["isError"], json!(false));
+        let auth_text = auth_json["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!auth_text.contains(&key));
+        let metrics_body: serde_json::Value = serde_json::from_str(auth_text).unwrap();
+        assert_eq!(
+            metrics_body["metrics"]["days"][0]["routes"]["/v1/research/metrics"]["requests"],
+            json!(1)
+        );
+        assert_eq!(
+            metrics_body["metrics"]["days"][0]["agents"]["tester"]["requests"],
+            json!(1)
+        );
+
+        let auth_metrics_2 = client
+            .post(&mcp_url)
+            .bearer_auth(&key)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 50,
+                "method": "tools/call",
+                "params": { "name": "research_metrics", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let auth_json_2: serde_json::Value = auth_metrics_2.json().await.unwrap();
+        let metrics_body_2: serde_json::Value = serde_json::from_str(
+            auth_json_2["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            metrics_body_2["metrics"]["days"][0]["routes"]["/v1/research/metrics"]["requests"],
+            json!(2)
+        );
+
+        // 8. authenticated via X-Api-Key tools/call research_evidence_create + research_evidence_list
+        let ev_create = client
+            .post(&mcp_url)
+            .header("X-Api-Key", &key)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "research_evidence_create",
+                    "arguments": {
+                        "url": "https://example.org/mcp-test",
+                        "title": "MCP Test Evidence",
+                        "markdown": "Stored via Streamable HTTP MCP"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ev_create.status(), reqwest::StatusCode::OK);
+        let ev_create_json: serde_json::Value = ev_create.json().await.unwrap();
+        assert_eq!(ev_create_json["result"]["isError"], json!(false));
+        assert!(!ev_create_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&key));
+
+        // 9. invalid JSON -> -32700 Parse error
+        let bad_json_resp = client
+            .post(&mcp_url)
+            .header("Content-Type", "application/json")
+            .body("{not valid json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_json_resp
+                .headers()
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2025-03-26")
+        );
+        let bad_json: serde_json::Value = bad_json_resp.json().await.unwrap();
+        assert_eq!(bad_json["id"], serde_json::Value::Null);
+        assert_eq!(bad_json["error"]["code"], json!(-32700));
+
+        // 10. GET /mcp -> 405 Method Not Allowed with Allow: POST and gateway error envelope
+        let get_resp = client.get(&mcp_url).send().await.unwrap();
+        assert_eq!(get_resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            get_resp
+                .headers()
+                .get("allow")
+                .and_then(|v| v.to_str().ok()),
+            Some("POST")
+        );
+        let get_body: serde_json::Value = get_resp.json().await.unwrap();
+        assert_eq!(get_body["error"]["code"], json!("method_not_allowed"));
     }
 }

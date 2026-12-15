@@ -5,6 +5,7 @@
 //! workspace dependencies (`tokio`, `reqwest`, `serde`, `serde_json`, `tracing`).
 
 pub mod dispatch;
+pub mod http;
 pub mod tools;
 
 #[cfg(test)]
@@ -13,9 +14,9 @@ mod tests;
 #[allow(unused_imports)]
 pub use dispatch::{
     build_gateway_request, build_query_string, encode_entity_segment, encode_path_segment,
-    execute_http_request, redact_json_value, redact_secret, resolve_target_base_url,
-    tool_error_result, tool_ok_result, url_encode, GatewayRequest, HttpMethod, HOSTED_GATEWAY_URL,
-    REQUEST_TIMEOUT,
+    execute_http_request, format_gateway_json_value, format_gateway_response, redact_json_value,
+    redact_secret, redact_secrets, resolve_target_base_url, tool_error_result, tool_ok_result,
+    url_encode, GatewayRequest, HttpMethod, HOSTED_GATEWAY_URL, REQUEST_TIMEOUT,
 };
 #[allow(unused_imports)]
 pub use tools::{all_tools, find_tool, schema_for, tool_definitions, ToolKind, ToolSpec};
@@ -28,14 +29,14 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex as AsyncMutex;
 
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+pub(crate) const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "siera-research-gateway";
 const DEFAULT_KEYS_FILE: &str = "/root/research-gateway-keys";
 
-const JSONRPC_PARSE_ERROR: i64 = -32700;
-const JSONRPC_INVALID_REQUEST: i64 = -32600;
-const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
-const JSONRPC_INVALID_PARAMS: i64 = -32602;
+pub(crate) const JSONRPC_PARSE_ERROR: i64 = -32700;
+pub(crate) const JSONRPC_INVALID_REQUEST: i64 = -32600;
+pub(crate) const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
+pub(crate) const JSONRPC_INVALID_PARAMS: i64 = -32602;
 
 /// Credential source for authenticated `/v1/research/*` calls.
 #[derive(Clone, PartialEq, Eq)]
@@ -240,7 +241,7 @@ pub fn resolve_auth_source(
     AuthSource::None
 }
 
-enum EnvelopeOutcome {
+pub(crate) enum EnvelopeOutcome {
     Request {
         id: Value,
         method: String,
@@ -268,7 +269,7 @@ fn canonical_id_key(id: &Value) -> Option<String> {
     }
 }
 
-fn validate_envelope(mut value: Value) -> Result<EnvelopeOutcome, Value> {
+pub(crate) fn validate_envelope(mut value: Value) -> Result<EnvelopeOutcome, Value> {
     let Some(obj) = value.as_object_mut() else {
         return Err(jsonrpc_error(
             Value::Null,
@@ -390,19 +391,7 @@ impl McpServer {
 
     async fn dispatch_request(&self, req_id: Value, method: &str, params: Option<&Value>) -> Value {
         match method {
-            "initialize" => jsonrpc_ok_resp(
-                req_id,
-                json!({
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {
-                        "tools": {}
-                    },
-                    "serverInfo": {
-                        "name": SERVER_NAME,
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                }),
-            ),
+            "initialize" => jsonrpc_ok_resp(req_id, initialize_result()),
             "ping" => jsonrpc_ok_resp(req_id, json!({})),
             "tools/list" => jsonrpc_ok_resp(
                 req_id,
@@ -420,52 +409,9 @@ impl McpServer {
     }
 
     async fn handle_tools_call(&self, req_id: Value, params: Option<&Value>) -> Value {
-        let Some(params_obj) = params.and_then(Value::as_object) else {
-            return jsonrpc_error(
-                req_id,
-                JSONRPC_INVALID_PARAMS,
-                "Invalid params: expected JSON object",
-            );
-        };
-
-        let Some(tool_name) = params_obj
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return jsonrpc_error(
-                req_id,
-                JSONRPC_INVALID_PARAMS,
-                "Invalid params: missing non-empty tool 'name'",
-            );
-        };
-
-        let args_obj: Map<String, Value> = match params_obj.get("arguments") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(map)) => map.clone(),
-            Some(_) => {
-                return jsonrpc_error(
-                    req_id,
-                    JSONRPC_INVALID_PARAMS,
-                    "Invalid params: 'arguments' must be an object",
-                );
-            }
-        };
-
-        let Some(spec) = find_tool(tool_name) else {
-            return jsonrpc_error(
-                req_id,
-                JSONRPC_INVALID_PARAMS,
-                format!("Unknown tool: {}", tool_name),
-            );
-        };
-
-        let dispatch = match build_gateway_request(spec, &args_obj) {
+        let dispatch = match prepare_tool_call(params) {
             Ok(req) => req,
-            Err(msg) => {
-                return jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, msg);
-            }
+            Err((code, msg)) => return jsonrpc_error(req_id, code, msg),
         };
 
         let result = self.execute_gateway_request(dispatch).await;
@@ -659,7 +605,65 @@ where
     Ok(())
 }
 
-fn jsonrpc_ok_resp(id: Value, result: Value) -> Value {
+pub(crate) fn initialize_result() -> Value {
+    initialize_result_for(MCP_PROTOCOL_VERSION)
+}
+
+pub(crate) fn initialize_result_for(protocol_version: &str) -> Value {
+    json!({
+        "protocolVersion": protocol_version,
+        "capabilities": {
+            "tools": {}
+        },
+        "serverInfo": {
+            "name": SERVER_NAME,
+            "version": env!("CARGO_PKG_VERSION")
+        }
+    })
+}
+
+pub(crate) fn prepare_tool_call(params: Option<&Value>) -> Result<GatewayRequest, (i64, String)> {
+    let Some(params_obj) = params.and_then(Value::as_object) else {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            "Invalid params: expected JSON object".to_string(),
+        ));
+    };
+
+    let Some(tool_name) = params_obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            "Invalid params: missing non-empty tool 'name'".to_string(),
+        ));
+    };
+
+    let args_obj: Map<String, Value> = match params_obj.get("arguments") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return Err((
+                JSONRPC_INVALID_PARAMS,
+                "Invalid params: 'arguments' must be an object".to_string(),
+            ));
+        }
+    };
+
+    let Some(spec) = find_tool(tool_name) else {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            format!("Unknown tool: {}", tool_name),
+        ));
+    };
+
+    build_gateway_request(spec, &args_obj).map_err(|msg| (JSONRPC_INVALID_PARAMS, msg))
+}
+
+pub(crate) fn jsonrpc_ok_resp(id: Value, result: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -667,7 +671,7 @@ fn jsonrpc_ok_resp(id: Value, result: Value) -> Value {
     })
 }
 
-fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+pub(crate) fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
