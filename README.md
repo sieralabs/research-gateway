@@ -349,13 +349,17 @@ cargo build --release
 
 ### 2. Configure Keys & Environment
 
-Create a mode-`600` per-agent keys file (default `/root/research-gateway-keys`) with `name=<64 hex>` entries and configure environment variables (or `/root/research-gateway.env`):
+Create a mode-`600` per-agent keys file outside the repository (default `/root/research-gateway-keys`) with `name=<64 hex>` entries and configure environment variables (or `/root/research-gateway.env`):
 
 ```bash
-# Example local run (never put real keys in git or logs)
+# Store keys and SQLite state outside the repository clone (never put real keys in git or logs)
+mkdir -p "$HOME/.config/research-gateway" "$HOME/.local/share/research-gateway"
+touch "$HOME/.config/research-gateway/keys"
+chmod 600 "$HOME/.config/research-gateway/keys"
+
 export GATEWAY_BIND="127.0.0.1:3100"
-export GATEWAY_KEYS_FILE="./gateway-keys.local"
-export GATEWAY_DB_PATH="./gateway.db"
+export GATEWAY_KEYS_FILE="$HOME/.config/research-gateway/keys"
+export GATEWAY_DB_PATH="$HOME/.local/share/research-gateway/gateway.db"
 export SEARCH_API_BASE_URL="https://api.example.com"
 ./target/release/research-gateway
 ```
