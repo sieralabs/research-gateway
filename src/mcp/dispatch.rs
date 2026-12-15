@@ -136,6 +136,18 @@ pub fn redact_secret(text: &str, secret: Option<&str>) -> String {
     }
 }
 
+/// Replace any occurrence of every non-empty secret in `secrets` inside `text`
+/// with `[REDACTED]`.
+pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_string();
+    for &secret in secrets {
+        if !secret.is_empty() && out.contains(secret) {
+            out = out.replace(secret, "[REDACTED]");
+        }
+    }
+    out
+}
+
 /// Recursively redact `secret` inside JSON string values and object keys
 /// before `serde_json` serializes/escapes them.
 pub fn redact_json_value(val: &mut Value, secret: &str) {
@@ -1015,6 +1027,71 @@ pub fn build_gateway_request(
     }
 }
 
+/// Format a gateway HTTP response body, `Link` pagination header, and status
+/// into an MCP `tools/call` result envelope while redacting all supplied secrets.
+pub fn format_gateway_response(
+    status_code: u16,
+    is_success: bool,
+    link_header: Option<&str>,
+    raw_body: &str,
+    secrets: &[&str],
+) -> Value {
+    let clean_link = link_header
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| redact_secrets(s, secrets));
+
+    let formatted = match serde_json::from_str::<Value>(raw_body) {
+        Ok(mut parsed) => {
+            for &secret_str in secrets {
+                redact_json_value(&mut parsed, secret_str);
+            }
+            if let Value::Object(map) = &mut parsed {
+                if let Some(link) = &clean_link {
+                    map.entry("link_header".to_string())
+                        .or_insert_with(|| Value::String(link.clone()));
+                }
+                if !is_success {
+                    map.entry("http_status".to_string())
+                        .or_insert_with(|| serde_json::json!(status_code));
+                }
+                serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| raw_body.to_string())
+            } else {
+                let pretty =
+                    serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| raw_body.to_string());
+                match (clean_link.as_deref(), is_success) {
+                    (Some(link), false) => {
+                        format!("HTTP {}\nLink: {}\n\n{}", status_code, link, pretty)
+                    }
+                    (Some(link), true) => format!("Link: {}\n\n{}", link, pretty),
+                    (None, false) => format!("HTTP {}\n\n{}", status_code, pretty),
+                    (None, true) => pretty,
+                }
+            }
+        }
+        Err(_) if !raw_body.trim().is_empty() => match (clean_link.as_deref(), is_success) {
+            (Some(link), false) => format!("HTTP {}\nLink: {}\n\n{}", status_code, link, raw_body),
+            (Some(link), true) => format!("Link: {}\n\n{}", link, raw_body),
+            (None, false) => format!("HTTP {}\n\n{}", status_code, raw_body),
+            (None, true) => raw_body.to_string(),
+        },
+        Err(_) => {
+            if let Some(link) = &clean_link {
+                format!("Link: {}\n\nHTTP {}", link, status_code)
+            } else {
+                format!("HTTP {}", status_code)
+            }
+        }
+    };
+    let safe_text = redact_secrets(&formatted, secrets);
+
+    if is_success {
+        tool_ok_result(&safe_text)
+    } else {
+        tool_error_result(&safe_text)
+    }
+}
+
 /// Execute a built [`GatewayRequest`] against the configured gateway URL and
 /// return an MCP `tools/call` result object with secret redaction and `Link`
 /// pagination header preservation.
@@ -1067,9 +1144,7 @@ pub async fn execute_http_request(
         .headers()
         .get(reqwest::header::LINK)
         .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| redact_secret(s, secret));
+        .map(ToString::to_string);
 
     let raw_body = match resp.text().await {
         Ok(t) => t,
@@ -1086,44 +1161,12 @@ pub async fn execute_http_request(
         }
     };
 
-    let formatted = match serde_json::from_str::<Value>(&raw_body) {
-        Ok(mut parsed) => {
-            if let Some(secret_str) = secret {
-                redact_json_value(&mut parsed, secret_str);
-            }
-            if let Some(link) = &link_header {
-                if let Value::Object(map) = &mut parsed {
-                    map.entry("link_header".to_string())
-                        .or_insert_with(|| Value::String(link.clone()));
-                    serde_json::to_string_pretty(&parsed).unwrap_or(raw_body)
-                } else {
-                    let pretty = serde_json::to_string_pretty(&parsed).unwrap_or(raw_body);
-                    format!("Link: {}\n\n{}", link, pretty)
-                }
-            } else {
-                serde_json::to_string_pretty(&parsed).unwrap_or(raw_body)
-            }
-        }
-        Err(_) if !raw_body.trim().is_empty() => {
-            if let Some(link) = &link_header {
-                format!("Link: {}\n\n{}", link, raw_body)
-            } else {
-                raw_body
-            }
-        }
-        Err(_) => {
-            if let Some(link) = &link_header {
-                format!("Link: {}\n\nHTTP {}", link, status.as_u16())
-            } else {
-                format!("HTTP {}", status.as_u16())
-            }
-        }
-    };
-    let safe_text = redact_secret(&formatted, secret);
-
-    if status.is_success() {
-        tool_ok_result(&safe_text)
-    } else {
-        tool_error_result(&safe_text)
-    }
+    let secrets: Vec<&str> = secret.into_iter().collect();
+    format_gateway_response(
+        status.as_u16(),
+        status.is_success(),
+        link_header.as_deref(),
+        &raw_body,
+        &secrets,
+    )
 }

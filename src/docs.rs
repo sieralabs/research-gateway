@@ -29,6 +29,7 @@ pub fn openapi_json() -> serde_json::Value {
         "security": [ { "bearerAuth": [] }, { "apiKeyHeader": [] } ],
         "tags": [
             { "name": "public", "description": "No auth" },
+            { "name": "mcp", "description": "Stateless Streamable HTTP Model Context Protocol (MCP) JSON-RPC 2.0 endpoint" },
             { "name": "research", "description": "Search + fetch + metrics" },
             { "name": "evidence", "description": "Evidence storage (Fable phase 1)" },
             { "name": "monitor", "description": "Manual URL monitoring" },
@@ -75,6 +76,54 @@ pub fn openapi_json() -> serde_json::Value {
                         "200": {
                             "description": "OpenAPI 3.0.3 document (JSON)",
                             "content": { "application/json": {} }
+                        }
+                    }
+                }
+            },
+            "/mcp": {
+                "post": {
+                    "tags": ["mcp"],
+                    "summary": "Stateless Streamable HTTP MCP endpoint (JSON-RPC 2.0: initialize, ping, tools/list, notifications/*, tools/call)",
+                    "description": "Dispatches MCP protocol methods and all 55 gateway tools in-process (max 2 MiB JSON-RPC body). initialize, ping, tools/list, notifications/*, and tools/call research_health work without auth; /v1/research/* tool calls require Authorization: Bearer <key> or X-Api-Key: <key>.",
+                    "security": [ {}, { "bearerAuth": [] }, { "apiKeyHeader": [] } ],
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/McpJsonRpcRequest" } } }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "JSON-RPC 2.0 response (with MCP-Protocol-Version: 2024-11-05 header)",
+                            "headers": {
+                                "MCP-Protocol-Version": {
+                                    "description": "MCP protocol version (2024-11-05)",
+                                    "schema": { "type": "string" }
+                                }
+                            },
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": "#/components/schemas/McpJsonRpcResponse" }
+                                }
+                            }
+                        },
+                        "202": {
+                            "description": "JSON-RPC 2.0 notification accepted (empty body, MCP-Protocol-Version: 2024-11-05 header)"
+                        },
+                        "400": {
+                            "description": "Parse error (-32700) or Invalid Request (-32600)",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": "#/components/schemas/McpJsonRpcResponse" }
+                                }
+                            }
+                        },
+                        "405": error_ref("method_not_allowed (Allow: POST)"),
+                        "413": {
+                            "description": "Payload too large (max 2 MiB)",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": "#/components/schemas/McpJsonRpcResponse" }
+                                }
+                            }
                         }
                     }
                 }
@@ -2309,6 +2358,38 @@ fn schemas_intel() -> serde_json::Value {
     })
 }
 
+fn schemas_mcp() -> serde_json::Value {
+    json!({
+        "McpJsonRpcRequest": {
+            "type": "object",
+            "required": ["jsonrpc", "method"],
+            "properties": {
+                "jsonrpc": { "type": "string", "enum": ["2.0"] },
+                "id": { "description": "JSON-RPC request id (string or integer; omit for notifications)" },
+                "method": { "type": "string", "description": "initialize | ping | tools/list | tools/call | notifications/*" },
+                "params": { "type": "object" }
+            }
+        },
+        "McpJsonRpcResponse": {
+            "type": "object",
+            "required": ["jsonrpc", "id"],
+            "properties": {
+                "jsonrpc": { "type": "string", "enum": ["2.0"] },
+                "id": { "nullable": true, "description": "matching request id (null on parse/envelope error)" },
+                "result": { "type": "object" },
+                "error": {
+                    "type": "object",
+                    "required": ["code", "message"],
+                    "properties": {
+                        "code": { "type": "integer" },
+                        "message": { "type": "string" }
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// components.schemas: the merged request + response + Error schemas.
 /// Split across functions so each json! expansion stays small enough for
 /// the default macro recursion limit.
@@ -2319,6 +2400,7 @@ fn component_schemas() -> serde_json::Value {
         response_schemas_triage(),
         response_schemas_compare(),
         schemas_intel(),
+        schemas_mcp(),
     ] {
         if let (serde_json::Value::Object(dst), serde_json::Value::Object(src)) = (&mut out, part) {
             for (k, v) in src {
@@ -2570,6 +2652,21 @@ mod tests {
                             err_code
                         );
                     }
+                } else if path == "/mcp" {
+                    assert_eq!(
+                        op["security"],
+                        json!([{}, { "bearerAuth": [] }, { "apiKeyHeader": [] }]),
+                        "MCP {} {} must declare optional auth",
+                        method,
+                        path
+                    );
+                    assert_eq!(
+                        ok_resp["content"]["application/json"]["schema"]["$ref"].as_str(),
+                        Some("#/components/schemas/McpJsonRpcResponse"),
+                        "MCP {} {} 200 must reference McpJsonRpcResponse",
+                        method,
+                        path
+                    );
                 } else {
                     assert_eq!(
                         op["security"],
