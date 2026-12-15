@@ -35,7 +35,7 @@ under the License.
   <img src="https://img.shields.io/badge/version-0.2.0-5eead4?style=flat-square&labelColor=17120d" alt="Version 0.2.0" />
   <img src="https://img.shields.io/badge/Rust-2021_%C2%B7_Axum_0.8_%2B_Tokio-d6adf2?style=flat-square&labelColor=17120d" alt="Rust Axum 0.8 + Tokio" />
   <img src="https://img.shields.io/badge/SQLite-rusqlite_0.43_(bundled)-74b9ff?style=flat-square&labelColor=17120d" alt="SQLite rusqlite" />
-  <a href="#verify--tests"><img src="https://img.shields.io/badge/Tests-299_Passing_(1_ignored)-10b981?style=flat-square&labelColor=17120d" alt="Tests Passing" /></a>
+  <a href="#verify--tests"><img src="https://img.shields.io/badge/Tests-306_Passing_(1_ignored)-10b981?style=flat-square&labelColor=17120d" alt="Tests Passing" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-BUSL--1.1-f3f5f8?style=flat-square&labelColor=17120d" alt="License BUSL-1.1" /></a>
 </p>
 
@@ -67,7 +67,7 @@ Built in **Rust (`axum` + `tokio` + bundled `rusqlite`)** by **SIERA Labs** at [
 | **Native Stdio MCP Server** | **`19` tools** via `research-gateway mcp` (zero extra crates) | [`src/mcp.rs`](src/mcp.rs) |
 | **Fetch Window & Cache** | **`50,000` chars** default (`500,000` max window) · **`24h` SQLite cache** | [`src/upstream.rs`](src/upstream.rs) + [`src/store.rs`](src/store.rs) |
 | **Concurrency & Coalescing** | In-process **`Singleflight`** coalescing + up to **`20` ops/batch** | [`src/singleflight.rs`](src/singleflight.rs) + [`src/core.rs`](src/core.rs) |
-| **Automated Test Suite** | **`299 passed`** (`0` failed, `1` ignored) via `cargo test` | [`cargo test`](#verify--tests) + [CI](.github/workflows/ci.yml) |
+| **Automated Test Suite** | **`306 passed`** (`0` failed, `1` ignored) via `cargo test` | [`cargo test`](#verify--tests) + [CI](.github/workflows/ci.yml) |
 | **Secret Isolation** | `LoadCredential=gateway-env:` + mode-`600` key file; **zero key forwarding** | [`src/config.rs`](src/config.rs) + [`scripts/gateway`](scripts/gateway) |
 
 ---
@@ -302,10 +302,12 @@ GATEWAY_API_KEY="<YOUR_AGENT_KEY>" \
 ./target/release/research-gateway mcp
 
 # Or host-side using an agent name from the mode-600 keys file
-GATEWAY_AGENT=mlai ./target/release/research-gateway mcp
+GATEWAY_URL=http://127.0.0.1:3100 \
+GATEWAY_AGENT=mlai \
+./target/release/research-gateway mcp
 ```
 
-When `GATEWAY_URL` is unset, `research-gateway mcp` probes `http://127.0.0.1:3100/healthz` (`1s` timeout) and falls back cleanly to `https://tool.sieralabs.com`. Unauthenticated `research_health` works with no key configured; API keys are redacted from debug output and error messages.
+`research-gateway mcp` runs as a standalone HTTP client to a running gateway (`180s` request timeout, preserving RFC 8288 `Link` continuation headers in `link_header`, and handling `ping` / `notifications/cancelled` while calls are in flight) — it does not open `GATEWAY_DB_PATH`. For any authenticated tool, `GATEWAY_URL` **must** be set explicitly before sending credentials (`GATEWAY_API_KEY`, or `GATEWAY_AGENT` with `GATEWAY_KEYS_FILE`), so local keys or keyfiles are never probed blindly against loopback or sent to `https://tool.sieralabs.com` by accident; only unauthenticated `research_health` defaults to `https://tool.sieralabs.com` when `GATEWAY_URL` is unset. In `GATEWAY_AGENT` mode, `GATEWAY_KEYS_FILE` is reloaded on each call so key rotations take effect without restarting long-lived MCP sessions, and API keys are always redacted from debug output and error messages.
 
 Example MCP client config (`Claude Code`, `Cursor`, etc.):
 
@@ -456,7 +458,7 @@ cargo test
 cargo audit
 ```
 
-Latest verified test run: **`299 passed; 0 failed; 1 ignored`** (covering search/fetch cascades, singleflight coalescing, SQLite caching/quotas, SSRF blocking, intake redaction, OSV/CISA KEV triage, disclosure export gates, policy-version authorization reviews, citation-checked Muse summaries, batch pagination `Link` headers, `GET /` redirect, 45/45 OpenAPI parity, and the 12 native MCP stdio tests).
+Latest verified test run: **`306 passed; 0 failed; 1 ignored`** (covering search/fetch cascades, singleflight coalescing, SQLite caching/quotas, SSRF blocking, intake redaction, OSV/CISA KEV triage, disclosure export gates, policy-version authorization reviews, citation-checked Muse summaries, batch pagination `Link` headers, `GET /` redirect, 45/45 OpenAPI parity, and the 18 native MCP stdio tests).
 
 ---
 

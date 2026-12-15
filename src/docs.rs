@@ -156,7 +156,7 @@ pub fn openapi_json() -> serde_json::Value {
                     "tags": ["intel"],
                     "summary": "Wayback CDX archive snapshots for one URL (read-only, cache-free, deduped by content digest)",
                     "parameters": [
-                        { "name": "url", "in": "query", "required": true, "schema": { "type": "string" }, "description": "required absolute http(s) URL (max 2048 chars)" },
+                        { "name": "url", "in": "query", "required": true, "schema": { "type": "string" }, "description": "required absolute http(s) URL (max 2,048 UTF-8 bytes)" },
                         { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 } },
                         { "name": "from", "in": "query", "required": false, "schema": { "type": "string" }, "description": "YYYY-MM-DD or YYYYMMDD lower bound" },
                         { "name": "to", "in": "query", "required": false, "schema": { "type": "string" }, "description": "YYYY-MM-DD or YYYYMMDD upper bound" },
@@ -196,7 +196,7 @@ pub fn openapi_json() -> serde_json::Value {
                             "in": "path",
                             "required": true,
                             "schema": { "type": "string" },
-                            "description": "entity name or alias (max 200 chars)",
+                            "description": "entity name or alias (max 200 UTF-8 bytes)",
                             "example": "acme.com"
                         },
                         { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } },
@@ -2182,7 +2182,7 @@ fn schemas_intel() -> serde_json::Value {
             "type": "object",
             "required": ["url"],
             "properties": {
-                "url": { "type": "string", "description": "required absolute http(s) URL (max 2048 chars)" },
+                "url": { "type": "string", "description": "required absolute http(s) URL (max 2,048 UTF-8 bytes)" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
                 "from": { "type": "string", "description": "YYYY-MM-DD or YYYYMMDD lower bound" },
                 "to": { "type": "string", "description": "YYYY-MM-DD or YYYYMMDD upper bound" },
@@ -2221,7 +2221,7 @@ fn schemas_intel() -> serde_json::Value {
             "type": "object",
             "required": ["url"],
             "properties": {
-                "url": { "type": "string", "description": "required absolute http(s) URL (max 2048 chars)" },
+                "url": { "type": "string", "description": "required absolute http(s) URL (max 2,048 UTF-8 bytes)" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 },
                 "mode": { "type": "string", "enum": ["map", "sitemap"], "default": "map" }
             }
@@ -2290,8 +2290,8 @@ fn schemas_intel() -> serde_json::Value {
             "type": "object",
             "required": ["from", "into"],
             "properties": {
-                "from": { "type": "string", "description": "source entity/alias to fold (max 200 chars)" },
-                "into": { "type": "string", "description": "canonical target entity (max 200 chars, must differ from from)" }
+                "from": { "type": "string", "description": "source entity/alias to fold (max 200 UTF-8 bytes)" },
+                "into": { "type": "string", "description": "canonical target entity (max 200 UTF-8 bytes, must differ from from)" }
             }
         },
         "EntityMergeResponse": {

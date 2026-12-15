@@ -145,8 +145,8 @@ that long before retrying.</p>
   <tr><td>AIsa cost per call</td><td>the per-call price ceiling is sent to AIsa (<code>X-AISA-Max-Price-USD</code>); the SETTLED cost is reported in the response (<code>cost_usd</code>; <code>null</code> = unknown, not free)</td><td><code>aisa/search</code>; lookup only — no full-content extraction (raw content, images, and LLM answers are always disabled)</td></tr>
   <tr><td>Muse LLM per call</td><td>120-second timeout; max 3 upstream requests (1 + 1 transient-failure retry + 1 JSON re-ask); temperature 0.2</td><td><code>summarize</code>, <code>triage/draft</code>. Summaries of 1-3 evidence items usually take 15-30 seconds — set a client timeout of at least 60 seconds</td></tr>
   <tr><td>X coverage search</td><td>default 10, maximum 25 posts (<code>limit</code>); query max 512 chars</td><td><code>social/x</code> (shares AIsa daily cap and 5/min global rate; falls back to provider search when <code>AISA_X_PATH</code> is unset/fails)</td></tr>
-  <tr><td>Wayback history &amp; site map</td><td><code>history</code>: default 20, max 200 snapshots; <code>map</code>: default 100, max 1,000 links</td><td><code>history</code> (no auth/credit cost), <code>map</code> (uses Firecrawl 5/min + max 2 parallel + credit ledger)</td></tr>
-  <tr><td>Entity rollup &amp; merge</td><td>default 20, maximum 100 rows (<code>limit</code>); entity names max 200 chars</td><td><code>entity/{name}</code>, <code>entities/merge</code></td></tr>
+  <tr><td>Wayback history &amp; site map</td><td><code>history</code>: default 20, max 200 snapshots; <code>map</code>: default 100, max 1,000 links</td><td><code>history</code> (no upstream API key or credits; gateway authentication required), <code>map</code> (uses Firecrawl 5/min + max 2 parallel + credit ledger)</td></tr>
+  <tr><td>Entity rollup &amp; merge</td><td>default 20, maximum 100 rows (<code>limit</code>); entity names max 200 UTF-8 bytes</td><td><code>entity/{name}</code>, <code>entities/merge</code></td></tr>
 </table>
 
 <h2>5. Freshness option (<code>max_age_s</code>)</h2>
@@ -397,21 +397,30 @@ fetch (or use <code>max_age_s:0</code> to force fresh) → same id (content dedu
 <h2>9. MCP server (<code>research-gateway mcp</code>)</h2>
 
 <p>In addition to the HTTP server, the <code>research-gateway</code> binary provides a
-<strong>stdio Model Context Protocol (MCP) server</strong> subcommand so MCP-compatible
-clients and local agents can call gateway capabilities directly over stdin/stdout
-(JSON-RPC) without managing HTTP bearer headers:</p>
+<strong>stdio Model Context Protocol (MCP) server</strong> subcommand that acts as a
+standalone <strong>HTTP client</strong> to a running gateway over stdin/stdout (JSON-RPC)
+so MCP-compatible clients and local agents can call gateway capabilities without managing
+HTTP bearer headers directly:</p>
 
-<pre><code>research-gateway mcp</code></pre>
+<pre><code>GATEWAY_URL=http://127.0.0.1:3100 GATEWAY_API_KEY="&lt;YOUR_AGENT_KEY&gt;" research-gateway mcp</code></pre>
 
-<p>It uses the same runtime configuration, upstream providers, SSRF guards, rate limits,
-and SQLite store (<code>GATEWAY_DB_PATH</code>) as the HTTP server. Example MCP client
+<p>The running gateway owns the SQLite store, upstream API keys, SSRF guards, and rate
+limits; MCP mode does <strong>not</strong> open or use <code>GATEWAY_DB_PATH</code>.
+Authenticated tools require an explicit <code>GATEWAY_URL</code> (such as
+<code>http://127.0.0.1:3100</code> or <code>https://tool.sieralabs.com</code>) together
+with a credential env var: either <code>GATEWAY_API_KEY</code> or
+<code>GATEWAY_AGENT</code> + <code>GATEWAY_KEYS_FILE</code>. Example MCP client
 entry:</p>
 
 <pre><code>{
   "mcpServers": {
     "research-gateway": {
       "command": "research-gateway",
-      "args": ["mcp"]
+      "args": ["mcp"],
+      "env": {
+        "GATEWAY_URL": "http://127.0.0.1:3100",
+        "GATEWAY_API_KEY": "&lt;YOUR_AGENT_KEY&gt;"
+      }
     }
   }
 }</code></pre>

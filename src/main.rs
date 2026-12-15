@@ -99,7 +99,10 @@ fn build_app(auth_state: Arc<auth::AuthState>, app_state: Arc<AppState>) -> Rout
 #[tokio::main]
 async fn main() {
     if std::env::args().nth(1).as_deref() == Some("mcp") {
-        mcp::run_mcp_stdio().await;
+        if let Err(e) = mcp::run_mcp_stdio().await {
+            eprintln!("research-gateway mcp: {}", e);
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -1059,12 +1062,14 @@ pub(crate) async fn handle_evidence_list(
     let entity = query_param_decoded(req.uri(), "entity");
     let source = query_param_decoded(req.uri(), "source");
     let scope = query_param_decoded(req.uri(), "scope");
+    let url_contains = query_param_decoded(req.uri(), "url_contains");
     if q.is_some()
         || url_q.is_some()
         || host.is_some()
         || entity.is_some()
         || source.is_some()
         || scope.is_some()
+        || url_contains.is_some()
     {
         let params = intel::IntelParams {
             limit,
@@ -1073,7 +1078,7 @@ pub(crate) async fn handle_evidence_list(
             entity,
             source,
             host,
-            url_filter: query_param_decoded(req.uri(), "url_contains"),
+            url_filter: url_contains,
             q,
             url: url_q,
         };
@@ -7524,5 +7529,48 @@ Both redirect destinations serve these words.",
                 payload
             );
         }
+    }
+
+    #[tokio::test]
+    async fn evidence_list_url_contains_filters_via_intel_read() {
+        let (base, key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+
+        for (url, title) in [
+            ("https://example.com/docs/alpha-guide", "Alpha Guide"),
+            ("https://example.com/blog/beta-release", "Beta Release"),
+        ] {
+            let resp = client
+                .post(format!("{}/v1/research/evidence", base))
+                .bearer_auth(&key)
+                .json(&serde_json::json!({
+                    "url": url,
+                    "title": title,
+                    "markdown": format!("content for {}", title),
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        }
+
+        let resp = client
+            .get(format!(
+                "{}/v1/research/evidence?url_contains=alpha-guide",
+                base
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], serde_json::json!(1));
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0]["url"],
+            serde_json::json!("https://example.com/docs/alpha-guide")
+        );
     }
 }
