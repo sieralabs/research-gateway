@@ -96,14 +96,86 @@ fn build_app(auth_state: Arc<auth::AuthState>, app_state: Arc<AppState>) -> Rout
     app.with_state(app_state)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Serve,
+    RunMcp,
+    PrintVersion,
+    PrintHelp,
+    UsageError(String),
+}
+
+fn parse_cli_action(args: &[String]) -> CliAction {
+    let strs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match strs.as_slice() {
+        [] => CliAction::Serve,
+        ["--version" | "-V" | "version"] => CliAction::PrintVersion,
+        ["--help" | "-h" | "help"] => CliAction::PrintHelp,
+        ["--version" | "-V" | "version", extra, ..] | ["--help" | "-h" | "help", extra, ..] => {
+            CliAction::UsageError(format!("unexpected argument: {}", extra))
+        }
+        ["mcp"] => CliAction::RunMcp,
+        ["mcp", rest @ ..] => {
+            if let Some(bad) = rest
+                .iter()
+                .find(|a| !matches!(**a, "--help" | "-h" | "help" | "--version" | "-V"))
+            {
+                return CliAction::UsageError(format!("unexpected argument for mcp: {}", bad));
+            }
+            if rest.iter().any(|a| matches!(*a, "--help" | "-h" | "help")) {
+                CliAction::PrintHelp
+            } else {
+                CliAction::PrintVersion
+            }
+        }
+        [first, ..] => CliAction::UsageError(format!("unexpected argument: {}", first)),
+    }
+}
+
+fn format_version() -> String {
+    format!("research-gateway {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn format_help() -> String {
+    format!(
+        "research-gateway {ver}\n\
+         \n\
+         USAGE:\n\
+         \x20 research-gateway             Start the HTTP gateway server (configured via env)\n\
+         \x20 research-gateway mcp         Run the stdio MCP server\n\
+         \x20 research-gateway --version   Print version and exit\n\
+         \x20 research-gateway --help      Print this help message and exit\n\
+         \n\
+         SIGNALS (Unix):\n\
+         \x20 SIGHUP                       Hot-reload agent keys from GATEWAY_KEYS_FILE\n",
+        ver = env!("CARGO_PKG_VERSION")
+    )
+}
+
 #[tokio::main]
 async fn main() {
-    if std::env::args().nth(1).as_deref() == Some("mcp") {
-        if let Err(e) = mcp::run_mcp_stdio().await {
-            eprintln!("research-gateway mcp: {}", e);
-            std::process::exit(1);
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_cli_action(&cli_args) {
+        CliAction::RunMcp => {
+            if let Err(e) = mcp::run_mcp_stdio().await {
+                eprintln!("research-gateway mcp: {}", e);
+                std::process::exit(1);
+            }
+            return;
         }
-        return;
+        CliAction::PrintVersion => {
+            println!("{}", format_version());
+            return;
+        }
+        CliAction::PrintHelp => {
+            print!("{}", format_help());
+            return;
+        }
+        CliAction::UsageError(msg) => {
+            eprintln!("{}\n\n{}", msg, format_help());
+            std::process::exit(2);
+        }
+        CliAction::Serve => {}
     }
 
     tracing_subscriber::fmt()
@@ -179,7 +251,22 @@ async fn main() {
         }
     });
 
+    let reload_state = auth_state.clone();
     let app = build_app(auth_state, app_state);
+
+    // Register SIGHUP before binding the listening socket so an early SIGHUP
+    // during startup never terminates the process with the default signal action.
+    #[cfg(unix)]
+    let sighup_rx = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                "failed to register SIGHUP handler for key hot-reload"
+            );
+            None
+        }
+    };
 
     let listener = match tokio::net::TcpListener::bind(&cfg.bind).await {
         Ok(l) => l,
@@ -189,6 +276,25 @@ async fn main() {
         }
     };
     tracing::info!("research-gateway listening on {}", cfg.bind);
+
+    #[cfg(unix)]
+    if let Some(mut sighup) = sighup_rx {
+        tokio::spawn(async move {
+            while sighup.recv().await.is_some() {
+                match reload_state.reload() {
+                    Ok(count) => {
+                        tracing::info!(keys = count, "reloaded agent keys on SIGHUP");
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            error = %err,
+                            "failed to reload agent keys on SIGHUP; keeping previous keys"
+                        );
+                    }
+                }
+            }
+        });
+    }
 
     axum::serve(listener, app).await.expect("server error");
 }
@@ -7572,5 +7678,94 @@ Both redirect destinations serve these words.",
             results[0]["url"],
             serde_json::json!("https://example.com/docs/alpha-guide")
         );
+    }
+
+    #[test]
+    fn cli_version_and_help_formatting_and_dispatch() {
+        let args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(parse_cli_action(&args(&[])), CliAction::Serve);
+        assert_eq!(parse_cli_action(&args(&["mcp"])), CliAction::RunMcp);
+        assert_eq!(
+            parse_cli_action(&args(&["--version"])),
+            CliAction::PrintVersion
+        );
+        assert_eq!(parse_cli_action(&args(&["-V"])), CliAction::PrintVersion);
+        assert_eq!(
+            parse_cli_action(&args(&["version"])),
+            CliAction::PrintVersion
+        );
+        assert_eq!(parse_cli_action(&args(&["--help"])), CliAction::PrintHelp);
+        assert_eq!(parse_cli_action(&args(&["-h"])), CliAction::PrintHelp);
+        assert_eq!(parse_cli_action(&args(&["help"])), CliAction::PrintHelp);
+        assert_eq!(
+            parse_cli_action(&args(&["mcp", "--help"])),
+            CliAction::PrintHelp
+        );
+        assert_eq!(
+            parse_cli_action(&args(&["mcp", "-h"])),
+            CliAction::PrintHelp
+        );
+        assert_eq!(
+            parse_cli_action(&args(&["mcp", "help"])),
+            CliAction::PrintHelp
+        );
+        assert_eq!(
+            parse_cli_action(&args(&["mcp", "--version"])),
+            CliAction::PrintVersion
+        );
+        assert_eq!(
+            parse_cli_action(&args(&["mcp", "-V"])),
+            CliAction::PrintVersion
+        );
+        assert!(matches!(
+            parse_cli_action(&args(&["mcp", "--unknown"])),
+            CliAction::UsageError(_)
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["mcp", "extra"])),
+            CliAction::UsageError(_)
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["mcp", "--help", "--unknown"])),
+            CliAction::UsageError(_)
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["--unknown"])),
+            CliAction::UsageError(_)
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["serve", "extra"])),
+            CliAction::UsageError(_)
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["--version", "extra"])),
+            CliAction::UsageError(_)
+        ));
+        assert!(matches!(
+            parse_cli_action(&args(&["--help", "extra"])),
+            CliAction::UsageError(_)
+        ));
+
+        let version = format_version();
+        assert_eq!(
+            version,
+            format!("research-gateway {}", env!("CARGO_PKG_VERSION"))
+        );
+
+        let help = format_help();
+        assert!(help.contains("research-gateway"));
+        assert!(help.contains("mcp"));
+        assert!(help.contains("SIGHUP"));
+        assert!(help.contains("--version"));
+        assert!(help.contains("--help"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sighup_signal_registration_succeeds_before_serve() {
+        let sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup());
+        assert!(sig.is_ok(), "SIGHUP handler registration must succeed");
     }
 }

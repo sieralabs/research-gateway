@@ -31,7 +31,7 @@ use axum::{
 };
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 
@@ -69,12 +69,54 @@ fn now_secs() -> u64 {
 
 pub struct AuthState {
     /// API key -> agent name. Secrets; never log values.
-    keys: HashMap<String, String>,
+    keys: RwLock<HashMap<String, String>>,
+    /// Path to the keys file for SIGHUP hot-reload (`None` for in-memory test instances).
+    keys_file: Option<String>,
     /// "agent|route|window_start" -> count in that 60s window.
     per_route_min: Mutex<HashMap<String, u32>>,
     /// Shared in-memory metrics (requests + per-agent 429s are recorded
     /// here in the middleware; core records the rest).
     metrics: Arc<crate::metrics::Metrics>,
+}
+
+fn parse_keys_content(
+    content: &str,
+    keys_file: &str,
+    strict: bool,
+) -> Result<HashMap<String, String>, String> {
+    let mut keys = HashMap::new();
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, key)) = line.split_once('=') else {
+            if strict {
+                return Err(format!(
+                    "malformed line {} in {}: expected name=key",
+                    line_no, keys_file
+                ));
+            }
+            continue;
+        };
+        let name = name.trim();
+        let key = key.trim();
+        if name.is_empty() || key.is_empty() {
+            if strict {
+                return Err(format!(
+                    "malformed line {} in {}: empty agent name or key",
+                    line_no, keys_file
+                ));
+            }
+            continue;
+        }
+        keys.insert(key.to_string(), name.to_string());
+    }
+    if keys.is_empty() {
+        return Err(format!("no keys found in {}", keys_file));
+    }
+    Ok(keys)
 }
 
 /// Extract the presented credential from a request:
@@ -111,36 +153,58 @@ impl AuthState {
     ) -> Result<AuthState, String> {
         let content = std::fs::read_to_string(keys_file)
             .map_err(|e| format!("cannot read keys file {}: {}", keys_file, e))?;
-        let mut keys = HashMap::new();
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some((name, key)) = line.split_once('=') else {
-                continue;
-            };
-            let name = name.trim();
-            let key = key.trim();
-            if name.is_empty() || key.is_empty() {
-                continue;
-            }
-            keys.insert(key.to_string(), name.to_string());
-        }
-        if keys.is_empty() {
-            return Err(format!("no keys found in {}", keys_file));
-        }
+        let keys = parse_keys_content(&content, keys_file, false)?;
         Ok(AuthState {
-            keys,
+            keys: RwLock::new(keys),
+            keys_file: Some(keys_file.to_string()),
             per_route_min: Mutex::new(HashMap::new()),
             metrics,
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_keys_in_memory(
+        keys: HashMap<String, String>,
+        metrics: Arc<crate::metrics::Metrics>,
+    ) -> Self {
+        AuthState {
+            keys: RwLock::new(keys),
+            keys_file: None,
+            per_route_min: Mutex::new(HashMap::new()),
+            metrics,
+        }
+    }
+
+    /// Reload keys from the configured `keys_file`. Uses strict line
+    /// validation so any malformed non-comment line rejects the reload and
+    /// leaves existing keys and in-memory rate counters untouched.
+    pub fn reload(&self) -> Result<usize, String> {
+        let Some(keys_file) = self.keys_file.as_deref() else {
+            return Err("no keys file configured for reload".to_string());
+        };
+        let content = std::fs::read_to_string(keys_file)
+            .map_err(|e| format!("cannot read keys file {}: {}", keys_file, e))?;
+        let parsed = parse_keys_content(&content, keys_file, true)?;
+        let len = parsed.len();
+        let mut guard = self.keys.write().unwrap_or_else(|e| e.into_inner());
+        *guard = parsed;
+        Ok(len)
+    }
+
+    /// Return the number of active keys currently loaded.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn key_count(&self) -> usize {
+        self.keys.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Validate a presented key. Returns the agent name. The key value
     /// itself is never persisted outside the lookup.
-    pub fn authenticate(&self, presented: &str) -> Option<&str> {
-        self.keys.get(presented).map(|s| s.as_str())
+    pub fn authenticate(&self, presented: &str) -> Option<String> {
+        self.keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(presented)
+            .cloned()
     }
 
     /// Count one request in the per-agent per-route fixed 60s window and
@@ -551,7 +615,6 @@ async fn auth_middleware(
             None,
         );
     };
-    let agent = agent.to_string();
 
     // Metrics: one request per (authenticated) route, and per agent
     // (revised #2: per-agent usage is accounting, not a gate).
@@ -709,5 +772,155 @@ mod tests {
             let over = state.count_route_rate("tester", "/v1/research/search");
             assert_eq!(over, i >= AGENT_ROUTE_PER_MIN, "call {}", i);
         }
+    }
+
+    #[test]
+    fn reload_updates_added_and_removed_keys() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "rgw-keys-reload-update-{}-{}.txt",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, "alice=key_alice_1\nbob=key_bob_1\n").unwrap();
+        let state = AuthState::load(
+            path.to_str().unwrap(),
+            Arc::new(crate::metrics::Metrics::new()),
+        )
+        .unwrap();
+        assert_eq!(state.key_count(), 2);
+        assert_eq!(state.authenticate("key_alice_1").as_deref(), Some("alice"));
+        assert_eq!(state.authenticate("key_bob_1").as_deref(), Some("bob"));
+
+        std::fs::write(
+            &path,
+            "# rotated keys\nalice = key_alice_2\ncarol=key_carol_1\n",
+        )
+        .unwrap();
+        let count = state.reload().unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(state.key_count(), 2);
+        assert_eq!(state.authenticate("key_alice_1"), None);
+        assert_eq!(state.authenticate("key_bob_1"), None);
+        assert_eq!(state.authenticate("key_alice_2").as_deref(), Some("alice"));
+        assert_eq!(state.authenticate("key_carol_1").as_deref(), Some("carol"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reload_keeps_previous_keys_on_empty_or_missing_file() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "rgw-keys-reload-err-{}-{}.txt",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, "alice=key_alice_1\n").unwrap();
+        let state = AuthState::load(
+            path.to_str().unwrap(),
+            Arc::new(crate::metrics::Metrics::new()),
+        )
+        .unwrap();
+
+        // Empty / comment-only / malformed file fails reload and preserves existing keys.
+        std::fs::write(&path, "# comment only\n\n=missing_name\nmissing_key=\n").unwrap();
+        assert!(state.reload().is_err());
+        assert_eq!(state.key_count(), 1);
+        assert_eq!(state.authenticate("key_alice_1").as_deref(), Some("alice"));
+
+        // Missing file fails reload and preserves existing keys.
+        std::fs::remove_file(&path).unwrap();
+        assert!(state.reload().is_err());
+        assert_eq!(state.key_count(), 1);
+        assert_eq!(state.authenticate("key_alice_1").as_deref(), Some("alice"));
+
+        // In-memory instance without keys_file fails reload cleanly.
+        let mem = AuthState::from_keys_in_memory(
+            HashMap::from([("k1".to_string(), "mem".to_string())]),
+            Arc::new(crate::metrics::Metrics::new()),
+        );
+        assert!(mem.reload().is_err());
+        assert_eq!(mem.authenticate("k1").as_deref(), Some("mem"));
+    }
+
+    #[test]
+    fn reload_preserves_in_memory_rate_counters() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "rgw-keys-reload-rate-{}-{}.txt",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, "alice=key_alice_1\n").unwrap();
+        let state = AuthState::load(
+            path.to_str().unwrap(),
+            Arc::new(crate::metrics::Metrics::new()),
+        )
+        .unwrap();
+
+        for i in 0..AGENT_ROUTE_PER_MIN {
+            assert!(
+                !state.count_route_rate("alice", "/v1/research/search"),
+                "call {}",
+                i
+            );
+        }
+
+        std::fs::write(&path, "alice=key_alice_2\nbob=key_bob_1\n").unwrap();
+        assert_eq!(state.reload().unwrap(), 2);
+        assert_eq!(state.authenticate("key_alice_1"), None);
+        assert_eq!(state.authenticate("key_alice_2").as_deref(), Some("alice"));
+
+        // The next request for alice in the same 60s window must trip the over-rate flag.
+        assert!(state.count_route_rate("alice", "/v1/research/search"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reload_rejects_partial_file_with_malformed_line_and_keeps_all_previous_keys() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "rgw-keys-reload-strict-{}-{}.txt",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, "alice=key_alice_1\nbob=key_bob_1\n").unwrap();
+        let state = AuthState::load(
+            path.to_str().unwrap(),
+            Arc::new(crate::metrics::Metrics::new()),
+        )
+        .unwrap();
+
+        // Reload is strict (unlike startup load compatibility): a partial file
+        // with one valid key and one empty-key line must fail and keep both
+        // original keys intact.
+        std::fs::write(&path, "alice=key_alice_2\nbob=\n").unwrap();
+        let err = state.reload().unwrap_err();
+        assert!(err.contains("line 2"), "unexpected error: {}", err);
+        assert_eq!(state.key_count(), 2);
+        assert_eq!(state.authenticate("key_alice_1").as_deref(), Some("alice"));
+        assert_eq!(state.authenticate("key_bob_1").as_deref(), Some("bob"));
+        assert_eq!(state.authenticate("key_alice_2"), None);
+
+        // Missing '=' on line 2 must also reject the reload and keep previous keys.
+        std::fs::write(&path, "alice=key_alice_2\nbadline\n").unwrap();
+        let err = state.reload().unwrap_err();
+        assert!(err.contains("line 2"), "unexpected error: {}", err);
+        assert_eq!(state.key_count(), 2);
+        assert_eq!(state.authenticate("key_alice_1").as_deref(), Some("alice"));
+        assert_eq!(state.authenticate("key_bob_1").as_deref(), Some("bob"));
+        assert_eq!(state.authenticate("key_alice_2"), None);
+
+        // Empty agent name must fail without leaking the key value in the error.
+        std::fs::write(&path, "alice=key_alice_2\n=secret_value_do_not_log\n").unwrap();
+        let err = state.reload().unwrap_err();
+        assert!(err.contains("line 2"), "unexpected error: {}", err);
+        assert!(!err.contains("secret_value_do_not_log"));
+        assert_eq!(state.authenticate("key_alice_1").as_deref(), Some("alice"));
+        assert_eq!(state.authenticate("key_bob_1").as_deref(), Some("bob"));
+
+        let _ = std::fs::remove_file(&path);
     }
 }
