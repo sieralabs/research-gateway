@@ -415,8 +415,6 @@ export SEARCH_API_BASE_URL="https://api.example.com"
 ./target/release/research-gateway
 ```
 
-For production systemd operation and key rotation steps, see [`docs/restart-runbook.md`](docs/restart-runbook.md).
-
 ### 3. Quick Start (`curl` & Keyless `scripts/gateway` CLI)
 
 ```bash
@@ -468,11 +466,9 @@ Latest verified test run: **`306 passed; 0 failed; 1 ignored`** (covering search
 research-gateway/
 ├── .github/workflows/ci.yml   # rustfmt, clippy (-D warnings), cargo test, cargo audit
 ├── docs/
-│   ├── banner.png             # Repository hero banner (2240x1120)
-│   └── restart-runbook.md     # Systemd reload, health checks & key rotation runbook
+│   └── banner.png             # Repository hero banner (2240x1120)
 ├── scripts/
-│   ├── gateway                # Keyless local CLI wrapper (search, fetch, metrics, health, whoami, agents)
-│   └── send-keys-dm.py        # Operator key provisioning DM helper
+│   └── gateway                # Keyless local CLI wrapper (search, fetch, metrics, health, whoami, agents)
 ├── src/
 │   ├── main.rs                # Axum 0.8 router setup, body caps, error mapping & HTTP handlers
 │   ├── auth.rs                # v1_router (42 routes), Bearer/X-Api-Key auth, rate caps & logging
