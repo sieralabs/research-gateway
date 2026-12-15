@@ -96,14 +96,68 @@ fn build_app(auth_state: Arc<auth::AuthState>, app_state: Arc<AppState>) -> Rout
     app.with_state(app_state)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Serve,
+    Mcp,
+    Version,
+    Help,
+    UnknownFlag(String),
+}
+
+fn parse_cli_action(arg: Option<&str>) -> CliAction {
+    match arg {
+        Some("mcp") => CliAction::Mcp,
+        Some("--version" | "-V" | "version") => CliAction::Version,
+        Some("--help" | "-h" | "help") => CliAction::Help,
+        Some(flag) if flag.starts_with('-') => CliAction::UnknownFlag(flag.to_string()),
+        _ => CliAction::Serve,
+    }
+}
+
+fn format_version() -> String {
+    format!("research-gateway {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn format_help() -> String {
+    format!(
+        "research-gateway {ver}\n\
+         \n\
+         USAGE:\n\
+         \x20 research-gateway             Start the HTTP gateway server (configured via env)\n\
+         \x20 research-gateway mcp         Run the stdio MCP server\n\
+         \x20 research-gateway --version   Print version and exit\n\
+         \x20 research-gateway --help      Print this help message and exit\n\
+         \n\
+         SIGNALS (Unix):\n\
+         \x20 SIGHUP                       Hot-reload agent keys from GATEWAY_KEYS_FILE\n",
+        ver = env!("CARGO_PKG_VERSION")
+    )
+}
+
 #[tokio::main]
 async fn main() {
-    if std::env::args().nth(1).as_deref() == Some("mcp") {
-        if let Err(e) = mcp::run_mcp_stdio().await {
-            eprintln!("research-gateway mcp: {}", e);
-            std::process::exit(1);
+    match parse_cli_action(std::env::args().nth(1).as_deref()) {
+        CliAction::Mcp => {
+            if let Err(e) = mcp::run_mcp_stdio().await {
+                eprintln!("research-gateway mcp: {}", e);
+                std::process::exit(1);
+            }
+            return;
         }
-        return;
+        CliAction::Version => {
+            println!("{}", format_version());
+            return;
+        }
+        CliAction::Help => {
+            print!("{}", format_help());
+            return;
+        }
+        CliAction::UnknownFlag(flag) => {
+            eprintln!("unknown option: {}\n\n{}", flag, format_help());
+            std::process::exit(2);
+        }
+        CliAction::Serve => {}
     }
 
     tracing_subscriber::fmt()
@@ -179,6 +233,7 @@ async fn main() {
         }
     });
 
+    let reload_state = auth_state.clone();
     let app = build_app(auth_state, app_state);
 
     let listener = match tokio::net::TcpListener::bind(&cfg.bind).await {
@@ -189,6 +244,34 @@ async fn main() {
         }
     };
     tracing::info!("research-gateway listening on {}", cfg.bind);
+
+    #[cfg(unix)]
+    tokio::spawn(async move {
+        let mut sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "failed to register SIGHUP handler for key hot-reload"
+                );
+                return;
+            }
+        };
+        while sighup.recv().await.is_some() {
+            match reload_state.reload() {
+                Ok(count) => {
+                    tracing::info!(keys = count, "reloaded agent keys on SIGHUP");
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "failed to reload agent keys on SIGHUP; keeping previous keys"
+                    );
+                }
+            }
+        }
+    });
 
     axum::serve(listener, app).await.expect("server error");
 }
@@ -7572,5 +7655,34 @@ Both redirect destinations serve these words.",
             results[0]["url"],
             serde_json::json!("https://example.com/docs/alpha-guide")
         );
+    }
+
+    #[test]
+    fn cli_version_and_help_formatting_and_dispatch() {
+        assert_eq!(parse_cli_action(None), CliAction::Serve);
+        assert_eq!(parse_cli_action(Some("mcp")), CliAction::Mcp);
+        assert_eq!(parse_cli_action(Some("--version")), CliAction::Version);
+        assert_eq!(parse_cli_action(Some("-V")), CliAction::Version);
+        assert_eq!(parse_cli_action(Some("version")), CliAction::Version);
+        assert_eq!(parse_cli_action(Some("--help")), CliAction::Help);
+        assert_eq!(parse_cli_action(Some("-h")), CliAction::Help);
+        assert_eq!(parse_cli_action(Some("help")), CliAction::Help);
+        assert_eq!(
+            parse_cli_action(Some("--unknown")),
+            CliAction::UnknownFlag("--unknown".to_string())
+        );
+
+        let version = format_version();
+        assert_eq!(
+            version,
+            format!("research-gateway {}", env!("CARGO_PKG_VERSION"))
+        );
+
+        let help = format_help();
+        assert!(help.contains("research-gateway"));
+        assert!(help.contains("mcp"));
+        assert!(help.contains("SIGHUP"));
+        assert!(help.contains("--version"));
+        assert!(help.contains("--help"));
     }
 }
