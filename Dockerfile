@@ -23,8 +23,8 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/* && \
-    groupadd --system gateway && \
-    useradd --system --gid gateway --no-create-home --home-dir /var/lib/research-gateway --shell /usr/sbin/nologin gateway && \
+    groupadd --system --gid 10001 gateway && \
+    useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /var/lib/research-gateway --shell /usr/sbin/nologin gateway && \
     mkdir -p /var/lib/research-gateway /etc/research-gateway && \
     chown -R gateway:gateway /var/lib/research-gateway /etc/research-gateway
 
@@ -40,6 +40,6 @@ VOLUME ["/var/lib/research-gateway"]
 EXPOSE 3100
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:3100/healthz || exit 1
+    CMD ["sh", "-c", "PORT=${GATEWAY_BIND##*:}; curl -fsS \"http://127.0.0.1:${PORT:-3100}/healthz\" || exit 1"]
 
 ENTRYPOINT ["/usr/local/bin/research-gateway"]
