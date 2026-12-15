@@ -1196,6 +1196,7 @@ async fn jsonrpc_error_codes_and_required_param_validation() {
         ("research_fetch", json!({"url": "   "})),
         ("research_fetch_batch", json!({})),
         ("research_fetch_batch", json!({"urls": []})),
+        ("research_fetch_batch", json!({"urls": [123]})),
         ("research_fetch_batch", json!({"urls": twenty_one_urls})),
         ("research_aisa_search", json!({})),
         ("research_watch_changes", json!({})),
@@ -2002,5 +2003,20 @@ async fn roundtrip_patch_delete_and_new_route_groups_over_http() {
     assert_eq!(
         capture.lock().unwrap().last_path.as_deref(),
         Some("/v1/research/aisa/search")
+    );
+}
+
+#[test]
+fn fetch_batch_forwards_blank_url_entries_for_per_item_backend_handling() {
+    let spec = find_tool("research_fetch_batch").unwrap();
+    let args = json!({ "urls": ["https://example.com", ""] });
+    let req = build_gateway_request(spec, args.as_object().unwrap())
+        .expect("blank URL entry in batch must be forwarded to backend");
+    assert_eq!(req.method, HttpMethod::Post);
+    assert_eq!(req.path_and_query, "/v1/research/fetch/batch");
+    assert!(req.requires_auth);
+    assert_eq!(
+        req.json_body,
+        Some(json!({ "urls": ["https://example.com", ""] }))
     );
 }

@@ -380,7 +380,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "research_auth_review_resolve",
-        description: "Mark an authorization review resolved after human inspection (POST /v1/research/authorization-reviews/{id}/resolve).",
+        description: "Permanently resolve a pending authorization review (unlocking report/draft export); requires explicit operator authorization when invoked by an AI agent (POST /v1/research/authorization-reviews/{id}/resolve).",
         method: HttpMethod::Post,
         route_template: "/v1/research/authorization-reviews/{id}/resolve",
         kind: ToolKind::AuthReviewResolve,

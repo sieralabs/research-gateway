@@ -469,7 +469,17 @@ pub fn build_gateway_request(
         }
 
         ToolKind::FetchBatch => {
-            let urls = require_non_empty_string_array(args, "urls")?;
+            let Some(urls) = args.get("urls").and_then(Value::as_array) else {
+                return Err(
+                    "Invalid params: 'urls' must be a non-empty array of strings".to_string(),
+                );
+            };
+            if urls.is_empty() {
+                return Err("Invalid params: 'urls' must contain at least one item".to_string());
+            }
+            if !urls.iter().all(Value::is_string) {
+                return Err("Invalid params: every item in 'urls' must be a string".to_string());
+            }
             if urls.len() > 20 {
                 return Err(format!(
                     "Invalid params: 'urls' accepts at most 20 URLs (got {})",
