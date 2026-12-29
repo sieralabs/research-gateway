@@ -527,9 +527,31 @@ pub struct SearchProviderClient {
     /// endpoints (SEARCH_API_TITLE_HEADER; operator set). Empty = the
     /// header is not sent. Not a secret.
     title_header: String,
-    /// Secret; never log. Empty = keyed endpoints unavailable.
-    api_key: String,
+    /// Secrets; never log. Rotation order: primary SEARCH_API_KEY, then
+    /// fallback keys from SEARCH_API_KEY_2_FILE / SEARCH_API_KEY_3_FILE.
+    /// Empty = keyed endpoints unavailable.
+    api_keys: Vec<String>,
+    /// Rotation state, mirroring FirecrawlClient: which key is active
+    /// and which keys are cooling down after a 402. Unlike Firecrawl's
+    /// monthly credits, search-provider credit can be topped up at any
+    /// time, so exhaustion is bounded: a 402 key is skipped for
+    /// SEARCH_KEY_EXHAUSTED_COOLDOWN_SECS, then probed again. Keeping
+    /// the active key sticky also helps organization-scoped monitors:
+    /// after rotating, later monitor calls start from the same key.
+    state: std::sync::Mutex<SearchKeyState>,
 }
+
+struct SearchKeyState {
+    cycle: String,
+    active: usize,
+    /// Per-key instant until which a 402-exhausted key is skipped.
+    exhausted_until: Vec<Option<std::time::Instant>>,
+}
+
+/// How long a 402-exhausted search key is skipped before it is probed
+/// again (credit may have been topped up meanwhile). One wasted 402
+/// per cooldown per key is the cost of automatic recovery.
+pub const SEARCH_KEY_EXHAUSTED_COOLDOWN_SECS: u64 = 900;
 
 impl SearchProviderClient {
     fn cleartext_key_forbidden(base_url: &str) -> bool {
@@ -551,14 +573,31 @@ impl SearchProviderClient {
         !loopback
     }
 
+    /// Single-key convenience constructor (tests / call-site compat).
+    #[cfg(test)]
     pub fn new(base_url: String, title_header: String, api_key: String) -> Self {
+        Self::new_with_keys(base_url, title_header, vec![api_key])
+    }
+
+    /// `api_keys` is in rotation order (primary first, then fallbacks).
+    /// Empty entries and duplicates are dropped; a key is never sent
+    /// over cleartext HTTP to a non-loopback host (all keys disabled).
+    pub fn new_with_keys(base_url: String, title_header: String, api_keys: Vec<String>) -> Self {
         let base_url = base_url.trim().trim_end_matches('/').to_string();
-        let api_key = if Self::cleartext_key_forbidden(&base_url) {
-            tracing::warn!(event = "search_provider_insecure_key_transport", "upstream");
-            String::new()
+        let mut keys: Vec<String> = Vec::new();
+        if Self::cleartext_key_forbidden(&base_url) {
+            if api_keys.iter().any(|k| !k.trim().is_empty()) {
+                tracing::warn!(event = "search_provider_insecure_key_transport", "upstream");
+            }
         } else {
-            api_key
-        };
+            for key in api_keys {
+                let key = key.trim().to_string();
+                if !key.is_empty() && !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        let n = keys.len();
         Self {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
@@ -571,13 +610,174 @@ impl SearchProviderClient {
                 .expect("reqwest keyed client"),
             base_url,
             title_header: title_header.trim().to_string(),
-            api_key,
+            api_keys: keys,
+            state: std::sync::Mutex::new(SearchKeyState {
+                cycle: String::new(),
+                active: 0,
+                exhausted_until: vec![None; n],
+            }),
         }
     }
 
     /// True when the keyed retry path is available.
     pub fn has_key(&self) -> bool {
-        !self.api_key.is_empty()
+        !self.api_keys.is_empty()
+    }
+
+    /// Number of configured keys (primary + fallbacks). Count only;
+    /// key values never leave this client.
+    #[cfg(test)]
+    pub fn key_count(&self) -> usize {
+        self.api_keys.len()
+    }
+
+    fn with_key_state<R>(&self, f: impl FnOnce(&mut SearchKeyState) -> R) -> R {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let cycle = crate::auth::utc_year_month();
+        if st.cycle != cycle {
+            st.cycle = cycle;
+            for e in st.exhausted_until.iter_mut() {
+                *e = None;
+            }
+        }
+        f(&mut st)
+    }
+
+    /// Next untried, non-cooling-down key, starting from the active
+    /// key; makes it the active key. Returns the index with the cycle
+    /// token the request belongs to, so a late 402 from a previous
+    /// cycle cannot exhaust the key in the new cycle. None when no
+    /// usable key remains.
+    fn next_key_index(&self, tried: &[bool]) -> Option<(usize, String)> {
+        let n = self.api_keys.len();
+        if n == 0 {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        self.with_key_state(|st| {
+            for k in 0..n {
+                let k = (st.active + k) % n;
+                let cooling = st.exhausted_until[k].is_some_and(|until| until > now);
+                if !tried[k] && !cooling {
+                    st.active = k;
+                    return Some((k, st.cycle.clone()));
+                }
+            }
+            None
+        })
+    }
+
+    fn mark_key_exhausted(&self, idx: usize, cycle: &str) {
+        self.with_key_state(|st| {
+            if st.cycle != cycle {
+                return;
+            }
+            if let Some(e) = st.exhausted_until.get_mut(idx) {
+                *e = Some(
+                    std::time::Instant::now()
+                        + Duration::from_secs(SEARCH_KEY_EXHAUSTED_COOLDOWN_SECS),
+                );
+            }
+        });
+    }
+
+    /// Key rotation core for keyed search/fetch/extract, mirroring
+    /// FirecrawlClient::rotate: 402 marks the key exhausted for a
+    /// bounded cooldown and tries the next key; 429 tries the next
+    /// key at once
+    /// (separate rate bucket) and, when every key is rate limited,
+    /// returns the FIRST observed Retry-After. Other outcomes are
+    /// key-independent and returned without rotating.
+    async fn rotate_keyed<T, F, Fut>(&self, attempt: F) -> UpstreamOutcome<T>
+    where
+        F: Fn(usize) -> Fut,
+        Fut: std::future::Future<Output = UpstreamOutcome<T>>,
+    {
+        let n = self.api_keys.len();
+        if n == 0 {
+            return UpstreamOutcome::QuotaExhausted;
+        }
+        let mut first_rate_limited: Option<Option<u64>> = None;
+        let mut tried = vec![false; n];
+        while let Some((idx, cycle)) = self.next_key_index(&tried) {
+            tried[idx] = true;
+            match attempt(idx).await {
+                UpstreamOutcome::Ok(v) => return UpstreamOutcome::Ok(v),
+                UpstreamOutcome::QuotaExhausted => self.mark_key_exhausted(idx, &cycle),
+                UpstreamOutcome::RateLimited { retry_after_s } => {
+                    if first_rate_limited.is_none() {
+                        first_rate_limited = Some(retry_after_s);
+                    }
+                }
+                other => return other,
+            }
+        }
+        match first_rate_limited {
+            Some(retry_after_s) => UpstreamOutcome::RateLimited { retry_after_s },
+            None => UpstreamOutcome::QuotaExhausted,
+        }
+    }
+
+    /// Same rotation for monitor calls, whose outcome type differs:
+    /// rotate on 429 and on a 402 rejection (marking that key
+    /// exhausted). A 404 also tries the next key: monitors are
+    /// organization-scoped, so "not found" under one key's
+    /// organization may exist under another's. Every other rejection
+    /// is returned as-is. When all keys fail, the first Retry-After
+    /// wins, else the last 402 rejection (with the provider's own
+    /// message), else the last 404. Configured-but-exhausted keys
+    /// report quota, never "no key configured".
+    async fn rotate_monitor<T, F, Fut>(&self, attempt: F) -> MonitorCall<T>
+    where
+        F: Fn(usize) -> Fut,
+        Fut: std::future::Future<Output = MonitorCall<T>>,
+    {
+        let n = self.api_keys.len();
+        let mut first_rate_limited: Option<Option<u64>> = None;
+        let mut last_quota: Option<MonitorCall<T>> = None;
+        let mut last_not_found: Option<MonitorCall<T>> = None;
+        let mut tried = vec![false; n];
+        while let Some((idx, cycle)) = self.next_key_index(&tried) {
+            tried[idx] = true;
+            match attempt(idx).await {
+                MonitorCall::Ok(v) => return MonitorCall::Ok(v),
+                MonitorCall::RateLimited { retry_after_s } => {
+                    if first_rate_limited.is_none() {
+                        first_rate_limited = Some(retry_after_s);
+                    }
+                }
+                rejected @ MonitorCall::Rejected { status: 402, .. } => {
+                    self.mark_key_exhausted(idx, &cycle);
+                    last_quota = Some(rejected);
+                }
+                rejected @ MonitorCall::Rejected { status: 404, .. } => {
+                    last_not_found = Some(rejected);
+                }
+                other => return other,
+            }
+        }
+        if let Some(retry_after_s) = first_rate_limited {
+            return MonitorCall::RateLimited { retry_after_s };
+        }
+        if let Some(quota) = last_quota {
+            return quota;
+        }
+        if let Some(not_found) = last_not_found {
+            return not_found;
+        }
+        if n == 0 {
+            MonitorCall::Unavailable {
+                message: WATCH_NEEDS_KEY.to_string(),
+            }
+        } else {
+            // Keys are configured but every one is cooling down after
+            // a 402; say so instead of claiming no key is configured.
+            MonitorCall::Rejected {
+                status: 402,
+                code: "provider_quota".to_string(),
+                message: "provider credits are exhausted for all configured keys".to_string(),
+            }
+        }
     }
 
     /// Full endpoint URL: configured base URL + endpoint path.
@@ -601,11 +801,13 @@ impl SearchProviderClient {
         h
     }
 
-    fn keyed_headers(&self) -> reqwest::header::HeaderMap {
+    fn keyed_headers_for(&self, idx: usize) -> reqwest::header::HeaderMap {
         let mut h = reqwest::header::HeaderMap::new();
         // Key value never logged; HeaderValue::from_str cannot leak it.
-        if let Ok(v) = reqwest::header::HeaderValue::from_str(&self.api_key) {
-            h.insert("x-api-key", v);
+        if let Some(key) = self.api_keys.get(idx) {
+            if let Ok(v) = reqwest::header::HeaderValue::from_str(key) {
+                h.insert("x-api-key", v);
+            }
         }
         h
     }
@@ -628,13 +830,13 @@ impl SearchProviderClient {
         &self,
         body: &ProviderSearchBody,
     ) -> UpstreamOutcome<Vec<ProviderSearchItem>> {
-        let out: UpstreamOutcome<ProviderSearchResponse> = send_json(
-            &self.http_keyed,
-            &self.url(SEARCH_KEYED_SEARCH_PATH),
-            self.keyed_headers(),
-            body,
-        )
-        .await;
+        let out: UpstreamOutcome<ProviderSearchResponse> = self
+            .rotate_keyed(|idx| {
+                let headers = self.keyed_headers_for(idx);
+                let url = self.url(SEARCH_KEYED_SEARCH_PATH);
+                async move { send_json(&self.http_keyed, &url, headers, body).await }
+            })
+            .await;
         out.map(|r| r.results)
     }
 
@@ -682,13 +884,16 @@ impl SearchProviderClient {
                 .max_age_hours
                 .map(|max_age_hours| ProviderFetchRetrieval { max_age_hours }),
         };
-        let out: UpstreamOutcome<ProviderFetchResponse> = send_json_reading_error_status(
-            &self.http_keyed,
-            &self.url(SEARCH_KEYED_FETCH_PATH),
-            self.keyed_headers(),
-            &body,
-        )
-        .await;
+        let out: UpstreamOutcome<ProviderFetchResponse> = self
+            .rotate_keyed(|idx| {
+                let headers = self.keyed_headers_for(idx);
+                let url = self.url(SEARCH_KEYED_FETCH_PATH);
+                let body = &body;
+                async move {
+                    send_json_reading_error_status(&self.http_keyed, &url, headers, body).await
+                }
+            })
+            .await;
         out.map(|r| r.results)
     }
 
@@ -735,13 +940,14 @@ impl SearchProviderClient {
             },
             retrieval: None,
         };
-        let out: UpstreamOutcome<ProviderFetchResponse> = send_json_reading_errors(
-            &self.http_keyed,
-            &self.url(SEARCH_KEYED_FETCH_PATH),
-            self.keyed_headers(),
-            &body,
-        )
-        .await;
+        let out: UpstreamOutcome<ProviderFetchResponse> = self
+            .rotate_keyed(|idx| {
+                let headers = self.keyed_headers_for(idx);
+                let url = self.url(SEARCH_KEYED_FETCH_PATH);
+                let body = &body;
+                async move { send_json_reading_errors(&self.http_keyed, &url, headers, body).await }
+            })
+            .await;
         out.map(|r| r.results)
     }
 
@@ -758,15 +964,18 @@ impl SearchProviderClient {
                 message: WATCH_NEEDS_KEY.to_string(),
             };
         }
-        let mut req = self
-            .http_keyed
-            .post(self.monitor_url(""))
-            .headers(self.keyed_headers())
-            .json(body);
-        if !idempotency_key.trim().is_empty() {
-            req = req.header("Idempotency-Key", idempotency_key);
-        }
-        monitor_json(req).await
+        self.rotate_monitor(|idx| {
+            let mut req = self
+                .http_keyed
+                .post(self.monitor_url(""))
+                .headers(self.keyed_headers_for(idx))
+                .json(body);
+            if !idempotency_key.trim().is_empty() {
+                req = req.header("Idempotency-Key", idempotency_key);
+            }
+            async move { monitor_json(req).await }
+        })
+        .await
     }
 
     /// Find monitors carrying one exact metadata value. Used to recover a
@@ -783,12 +992,15 @@ impl SearchProviderClient {
             };
         }
         let filter = format!("metadata[{}]", key);
-        let req = self
-            .http_keyed
-            .get(self.monitor_url(""))
-            .headers(self.keyed_headers())
-            .query(&[(filter.as_str(), value), ("limit", "100")]);
-        monitor_json(req).await
+        self.rotate_monitor(|idx| {
+            let req = self
+                .http_keyed
+                .get(self.monitor_url(""))
+                .headers(self.keyed_headers_for(idx))
+                .query(&[(filter.as_str(), value), ("limit", "100")]);
+            async move { monitor_json(req).await }
+        })
+        .await
     }
 
     /// Pause a monitor without deleting its accumulated provider history.
@@ -799,12 +1011,15 @@ impl SearchProviderClient {
                 message: WATCH_NEEDS_KEY.to_string(),
             };
         }
-        let req = self
-            .http_keyed
-            .patch(self.monitor_url(&format!("/{}", encode_seg(id))))
-            .headers(self.keyed_headers())
-            .json(&serde_json::json!({"status": "paused"}));
-        monitor_json(req).await
+        self.rotate_monitor(|idx| {
+            let req = self
+                .http_keyed
+                .patch(self.monitor_url(&format!("/{}", encode_seg(id))))
+                .headers(self.keyed_headers_for(idx))
+                .json(&serde_json::json!({"status": "paused"}));
+            async move { monitor_json(req).await }
+        })
+        .await
     }
 
     pub async fn monitor_delete(&self, id: &str) -> MonitorCall<()> {
@@ -813,11 +1028,14 @@ impl SearchProviderClient {
                 message: WATCH_NEEDS_KEY.to_string(),
             };
         }
-        let req = self
-            .http_keyed
-            .delete(self.monitor_url(&format!("/{}", encode_seg(id))))
-            .headers(self.keyed_headers());
-        monitor_unit(req).await
+        self.rotate_monitor(|idx| {
+            let req = self
+                .http_keyed
+                .delete(self.monitor_url(&format!("/{}", encode_seg(id))))
+                .headers(self.keyed_headers_for(idx));
+            async move { monitor_unit(req).await }
+        })
+        .await
     }
 
     /// Page watches: one entry per detected change version, newest first.
@@ -841,8 +1059,14 @@ impl SearchProviderClient {
             url.push_str("&cursor=");
             url.push_str(&encode_seg(c));
         }
-        let req = self.http_keyed.get(url).headers(self.keyed_headers());
-        monitor_json(req).await
+        self.rotate_monitor(|idx| {
+            let req = self
+                .http_keyed
+                .get(url.clone())
+                .headers(self.keyed_headers_for(idx));
+            async move { monitor_json(req).await }
+        })
+        .await
     }
 
     /// Topic watches: one entry per new page the monitor found.
@@ -871,8 +1095,14 @@ impl SearchProviderClient {
             url.push_str("&cursor=");
             url.push_str(&encode_seg(c));
         }
-        let req = self.http_keyed.get(url).headers(self.keyed_headers());
-        monitor_json(req).await
+        self.rotate_monitor(|idx| {
+            let req = self
+                .http_keyed
+                .get(url.clone())
+                .headers(self.keyed_headers_for(idx));
+            async move { monitor_json(req).await }
+        })
+        .await
     }
 
     fn monitor_url(&self, path: &str) -> String {
@@ -887,7 +1117,7 @@ impl SearchProviderClient {
 /// Monitors are organization-scoped: without an API key there is nothing
 /// to attach them to, and the gateway never creates them anonymously.
 pub const WATCH_NEEDS_KEY: &str =
-    "watches need the keyed search provider (SEARCH_API_KEY is empty)";
+    "watches need the keyed search provider (no SEARCH_API_KEY or fallback key configured)";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorPageTarget {
@@ -1816,6 +2046,171 @@ mod tests {
             wire.data[1].matched_at.as_deref(),
             Some("2026-12-04T01:00:00Z")
         );
+    }
+
+    fn search_client(keys: Vec<&str>) -> SearchProviderClient {
+        SearchProviderClient::new_with_keys(
+            "https://provider.example".to_string(),
+            String::new(),
+            keys.into_iter().map(str::to_string).collect(),
+        )
+    }
+
+    /// Primary key 402 -> fallback key succeeds; the exhausted primary
+    /// is skipped during its cooldown (next call starts at fallback),
+    /// then probed again once the cooldown has passed (top-up recovery).
+    #[tokio::test]
+    async fn search_rotation_switches_key_on_402() {
+        let c = search_client(vec!["k-primary", "k-fallback"]);
+        assert_eq!(c.key_count(), 2);
+        let calls: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let out: UpstreamOutcome<u32> = c
+            .rotate_keyed(|idx| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(idx);
+                    if idx == 0 {
+                        UpstreamOutcome::QuotaExhausted
+                    } else {
+                        UpstreamOutcome::Ok(7)
+                    }
+                }
+            })
+            .await;
+        assert!(matches!(out, UpstreamOutcome::Ok(7)));
+        assert_eq!(*calls.lock().unwrap(), vec![0, 1]);
+        let out2: UpstreamOutcome<u32> = c
+            .rotate_keyed(|idx| async move { UpstreamOutcome::Ok(idx as u32) })
+            .await;
+        assert!(matches!(out2, UpstreamOutcome::Ok(1)));
+        // Cooldown expired: the primary is probed again. (Active is the
+        // fallback, so force selection back to the primary first.)
+        c.with_key_state(|st| {
+            st.active = 0;
+            st.exhausted_until[0] = Some(std::time::Instant::now() - Duration::from_secs(1));
+        });
+        let out3: UpstreamOutcome<u32> = c
+            .rotate_keyed(|idx| async move { UpstreamOutcome::Ok(idx as u32) })
+            .await;
+        assert!(matches!(out3, UpstreamOutcome::Ok(0)));
+    }
+
+    /// All keys 402 -> QuotaExhausted; all 429 -> first Retry-After.
+    #[tokio::test]
+    async fn search_rotation_all_keys_quota_or_rate_limited() {
+        let c = search_client(vec!["k-primary", "k-fallback"]);
+        let out: UpstreamOutcome<u32> = c
+            .rotate_keyed(|_idx| async move { UpstreamOutcome::QuotaExhausted })
+            .await;
+        assert!(matches!(out, UpstreamOutcome::QuotaExhausted));
+
+        let c2 = search_client(vec!["k-primary", "k-fallback"]);
+        let out2: UpstreamOutcome<u32> = c2
+            .rotate_keyed(|idx| async move {
+                UpstreamOutcome::RateLimited {
+                    retry_after_s: Some(if idx == 0 { 30 } else { 90 }),
+                }
+            })
+            .await;
+        assert!(matches!(
+            out2,
+            UpstreamOutcome::RateLimited {
+                retry_after_s: Some(30)
+            }
+        ));
+
+        // 429 on primary, success on fallback.
+        let c3 = search_client(vec!["k-primary", "k-fallback"]);
+        let out3: UpstreamOutcome<u32> = c3
+            .rotate_keyed(|idx| async move {
+                if idx == 0 {
+                    UpstreamOutcome::RateLimited {
+                        retry_after_s: Some(30),
+                    }
+                } else {
+                    UpstreamOutcome::Ok(1)
+                }
+            })
+            .await;
+        assert!(matches!(out3, UpstreamOutcome::Ok(1)));
+    }
+
+    /// Key-independent failures do not rotate; empty/duplicate keys are
+    /// dropped; monitor rotation skips a 402 key the same way.
+    #[tokio::test]
+    async fn search_rotation_no_rotate_on_transport_and_monitor_402() {
+        let c = search_client(vec!["k-primary", "", "k-primary", "k-fallback"]);
+        assert_eq!(c.key_count(), 2);
+        let calls: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let out: UpstreamOutcome<u32> = c
+            .rotate_keyed(|idx| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(idx);
+                    UpstreamOutcome::Transport("boom".into())
+                }
+            })
+            .await;
+        assert!(matches!(out, UpstreamOutcome::Transport(_)));
+        assert_eq!(*calls.lock().unwrap(), vec![0]);
+
+        let m = search_client(vec!["k-primary", "k-fallback"]);
+        let out: MonitorCall<u32> = m
+            .rotate_monitor(|idx| async move {
+                if idx == 0 {
+                    MonitorCall::Rejected {
+                        status: 402,
+                        code: "provider_quota".to_string(),
+                        message: "credits exhausted".to_string(),
+                    }
+                } else {
+                    MonitorCall::Ok(3)
+                }
+            })
+            .await;
+        assert!(matches!(out, MonitorCall::Ok(3)));
+
+        // 404 under one organization tries the next key (the monitor
+        // may live under that key's organization).
+        let m2 = search_client(vec!["k-primary", "k-fallback"]);
+        let out: MonitorCall<u32> = m2
+            .rotate_monitor(|idx| async move {
+                if idx == 0 {
+                    MonitorCall::Rejected {
+                        status: 404,
+                        code: "not_found".to_string(),
+                        message: "monitor not found".to_string(),
+                    }
+                } else {
+                    MonitorCall::Ok(4)
+                }
+            })
+            .await;
+        assert!(matches!(out, MonitorCall::Ok(4)));
+
+        // All keys exhausted: the next call still reports quota, not
+        // "no key configured".
+        let m3 = search_client(vec!["k-primary", "k-fallback"]);
+        let quota = |_idx| async move {
+            MonitorCall::Rejected {
+                status: 402,
+                code: "provider_quota".to_string(),
+                message: "credits exhausted".to_string(),
+            }
+        };
+        let out: MonitorCall<u32> = m3.rotate_monitor(quota).await;
+        assert!(matches!(out, MonitorCall::Rejected { status: 402, .. }));
+        let out: MonitorCall<u32> = m3.rotate_monitor(quota).await;
+        assert!(matches!(out, MonitorCall::Rejected { status: 402, .. }));
+
+        let empty = search_client(vec!["", "  "]);
+        assert!(!empty.has_key());
+        let out: UpstreamOutcome<u32> = empty
+            .rotate_keyed(|_idx| async move { UpstreamOutcome::Ok(1) })
+            .await;
+        assert!(matches!(out, UpstreamOutcome::QuotaExhausted));
     }
 
     #[test]

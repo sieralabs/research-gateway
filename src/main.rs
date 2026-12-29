@@ -218,16 +218,18 @@ async fn main() {
 
     // Provider keys are held ONLY by the gateway process, inside these
     // clients. Never log them; never forward the agent Bearer token
-    // upstream. Firecrawl keys rotate (FIRECRAWL_API_KEY then
-    // FIRECRAWL_API_KEY_2) on 402/429; when none are configured the
-    // fallback never fires.
+    // upstream. Search keys rotate (SEARCH_API_KEY, then the
+    // SEARCH_API_KEY_2_FILE / SEARCH_API_KEY_3_FILE fallbacks) and
+    // Firecrawl keys rotate (FIRECRAWL_API_KEY then
+    // FIRECRAWL_API_KEY_2), both on 402/429; when none are configured
+    // the fallback never fires.
     let app_state = Arc::new(AppState {
         limits: Arc::new(auth::UpstreamLimits::new()),
         store,
-        search: Arc::new(upstream::SearchProviderClient::new(
+        search: Arc::new(upstream::SearchProviderClient::new_with_keys(
             cfg.search_api_base_url.clone(),
             cfg.search_api_title_header.clone(),
-            cfg.search_api_key.clone(),
+            cfg.search_api_keys.clone(),
         )),
         firecrawl: Arc::new(upstream::FirecrawlClient::new(
             cfg.firecrawl_api_keys.clone(),

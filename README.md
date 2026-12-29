@@ -381,7 +381,8 @@ Settings load from exported environment variables first, falling back to `$CREDE
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `SEARCH_API_KEY` | — | Search provider key (when empty, only public endpoints run and keyed retries skip) |
+| `SEARCH_API_KEY` | — | Primary search provider key (keyed retries require a usable primary or fallback key; without one, only public endpoints run) |
+| `SEARCH_API_KEY_2_FILE`, `SEARCH_API_KEY_3_FILE` | — | Paths to files holding a raw fallback search key each (mode `600`); read at startup, rotated after `SEARCH_API_KEY` on `402`/`429`; missing/empty/placeholder files are skipped |
 | `SEARCH_API_BASE_URL` | — *(required)* | Search provider API root URL (paths derived from it) |
 | `SEARCH_API_TITLE_HEADER` | — *(optional)* | Attribution header name expected by the public search provider |
 | `FIRECRAWL_API_KEY`, `FIRECRAWL_API_KEY_2` | — | Fallback scraper keys (rotated on `402`/`429`; empty disables fallback) |
