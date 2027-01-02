@@ -146,8 +146,10 @@ Algorithm:
 6. Query: split on `&`; for each non-empty segment key = text before first `=` (lowercased for
    comparison), value = remainder. Drop segments whose key starts with `utm_` or is one of
    `gclid`, `fbclid`, `msclkid`, `dclid`, `ref`, `ref_src`, `mc_cid`, `mc_eid`, `_hsenc`, `_hsmi`,
-   `igshid`. Keep original segment text for surviving params; sort by `(lowercased_key, value)`
-   ascending; rejoin with `&`, prefixed with `?` only when non-empty. Keep this list in one
+   `igshid`. Keep original segment text for surviving params; sort by lowercased key ascending
+   with a **stable** sort so repeated keys keep their original relative order (never reorder values
+   of the same key, since `?sort=price&sort=date` != `?sort=date&sort=price`); rejoin with `&`,
+   prefixed with `?` only when non-empty. Keep this list in one
    constant (`URL_TRACKING_PARAMS`) so it is easy to tune. Known tradeoff: `ref` is on the list by
    product decision (common campaign parameter), so sites that use `ref` as a real identifier
    (`/report?ref=alpha` vs `/report?ref=beta`) collapse to one result; accepted for this pass.
@@ -479,7 +481,7 @@ exact strings (leading space included) for the 11 core kinds:
 - `Summarize`: `" Output: {ringkasan, evidence_ids, belum_diketahui, claims:[{text, evidence_id, quote?}], model, usage?, processed, skipped:[{evidence_id, reason}], request_id}."`
 
 **Description updates** (base `spec.description`, before `output_hint` is appended):
-- `research_search`: `"Search the web via the gateway (POST /v1/research/search). Results are de-duplicated by canonical URL and each result carries an evidence_id (light evidence) you can cite."`
+- `research_search`: `"Search the web via the gateway (POST /v1/research/search). Results are de-duplicated by canonical URL and each result carries an evidence_id when its light-evidence save succeeds (absent if saving fails)."`
 - `research_fetch`: `"Fetch and extract a single web page as markdown or raw body (POST /v1/research/fetch). Saves evidence (evidence_id); links default to 10; truncated pages return next_offset and hint."`
 - `research_fetch_batch`: `"Fetch up to 10 URLs (20 with a provider key) in one call with per-URL cache reuse and errors (POST /v1/research/fetch/batch). Links default to 10."`
 - `research_extract`: `"Extract typed fields from 1-10 URLs using a preset (hackathon, project, company, summary) or a custom JSON schema (POST /v1/research/extract)."` (verify the current text and keep the rest of the wording; ensure `summary` is listed.)
@@ -559,7 +561,9 @@ Set `hint: truncation_hint(truncated)` in **every** `FetchOutcome` constructor:
 `page_as_outcome` (`:1487`), the raw/direct fetch outcome (`:2035`), the cache-hit outcome in
 `fetch` (`:1760`), the cache-hit outcome in `fetch_batch` (`:2264`), and the test fixture
 `fake_fetch` (`:5645`). Upstream/batch pages reuse `page_as_outcome`, so they are covered. `None`
-when `truncated` is `None` or `Some(false)`. Cache storage is content-only, so `hint` is derived
+when `truncated` is `None` or `Some(false)`. Note: at the 500,000-character capture cap `truncated`
+can be `true` with `next_offset: None` (no further window); the contract still emits the fixed hint
+string above, and `research_extract` with `profile=summary` remains the terminal-window fallback. Cache storage is content-only, so `hint` is derived
 at response time and never cached/stored.
 
 OpenAPI (lane `mcp`): add optional `hint` to fetch response schemas (§3.6). Guide/README mention

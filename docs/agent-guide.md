@@ -30,11 +30,11 @@ request with `POST /mcp?toolset=core`. `tools/list` is filtered to the active to
 | :--- | :--- |
 | `research_guide` | Returns this guide (`GET /v1/research/guide`; no auth). |
 | `research_health` | Liveness check `{status: "ok"}` (no auth). |
-| `research_search` | Web search; results are de-duplicated by canonical URL and saved as light evidence (`evidence_id` on each result). |
+| `research_search` | Web search; results are de-duplicated by canonical URL and saved as light evidence (`evidence_id` on results when the save succeeds). |
 | `research_fetch` | Fetch one page as markdown (or `raw: true` body); caches 24h, saves evidence, returns filtered links (default 10) and truncation hints. |
 | `research_fetch_batch` | Fetch up to 10 URLs (20 with a server provider key) in one call; per-URL `page` or `error`. |
 | `research_batch` | Up to 20 mixed search/fetch operations (or `items[]` with per-item options) in one call. |
-| `research_extract` | Typed extraction from 1–10 URLs using a preset (`hackathon`, `project`, `company`, `summary`) or a `custom` schema; every field carries an `evidence_id`. |
+| `research_extract` | Typed extraction from 1–10 URLs using a preset (`hackathon`, `project`, `company`, `summary`) or a `custom` schema; fields carry the source page's `evidence_id` when a capture was stored (may be absent). |
 | `research_history` | Wayback CDX archive snapshots for a URL (GET, query params `url`, `limit`, `from`, `to`, `collapse`, `nearest_to`). |
 | `research_evidence_create` | Save a manual evidence item (`url`, optional `title`/`snippet`/`markdown`); returns `{id}`. |
 | `research_evidence_search` | Full-text search over stored evidence (`query`, optional `limit`, `workspace`). |
