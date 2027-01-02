@@ -116,10 +116,10 @@ pub const MAX_FETCH_CHARS: usize = 500_000;
 /// than falling through to the scraper retry path.
 pub const DIRECT_FETCH_TIMEOUT_SECS: u64 = 10;
 
-/// Most links the provider returns per page (`content.links` range is
-/// 1..=1,000). Requested on every fetch so callers can follow nav and
-/// reference pages without a second call.
-pub const FETCH_LINKS_PER_PAGE: u32 = 50;
+/// Most links the provider returns per page by default (1..=1000 range).
+/// Requested on every fetch so callers can follow nav and reference pages
+/// without a second call.
+pub const FETCH_LINKS_PER_PAGE: u32 = 10;
 
 // ---------------------------------------------------------------------------
 // Call outcomes (shared by both clients)

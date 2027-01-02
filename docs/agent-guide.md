@@ -2,10 +2,6 @@
 
 > A 10-minute guide for agents using the Siera research gateway. The same text is served by
 > `GET /v1/research/guide` (JSON `{version, title, markdown}`, no auth) and the `research_guide` MCP tool.
->
-> Status note: this guide is published ahead of the agent UX implementation lanes. Until those
-> follow-up PRs land, the guide endpoint/tool, the core toolset, the 10-link default, search
-> `evidence_id`, the truncation `hint`, and the `summary` preset are the target behavior, not yet live.
 
 ## What this gateway is
 
@@ -25,6 +21,10 @@ The gateway exposes **56 MCP tools**. A small-context profile, the **core toolse
 is selected with the `GATEWAY_MCP_TOOLSET=core` environment variable (default `full`) or per
 request with `POST /mcp?toolset=core`. `tools/list` is filtered to the active toolset;
 `tools/call` still accepts any tool name, so you never lose access.
+
+`research_guide` is listed first as the "read this first" tool. Every MCP tool definition carries a
+`title`, `annotations` (`readOnlyHint` and `idempotentHint` true for `GET` tools, `openWorldHint`
+true), and core-tool descriptions end with an `Output: {...}` shape hint.
 
 | Tool | What it does |
 | :--- | :--- |
@@ -80,8 +80,9 @@ evidence save fails, that result is still returned without `evidence_id`: cite i
 snippet, or save it with `research_evidence_create` when you need an id for `research_summarize`.
 
 **(c) Handle truncation.**
-A fetch sets `truncated: true` when the markdown was cut, plus `hint` and `next_offset`. Either
-page through the rest by repeating the original POST body with `offset=next_offset` (the `Link`
+A fetch sets `truncated: true` when the markdown was cut and adds `hint`; when another window
+exists it also sets `next_offset`. Either page through the rest by repeating the original POST
+body with `offset=next_offset` (the `Link`
 header `rel="next"` is a continuation descriptor carrying the next `offset`/`max_chars` — it is
 an absolute URL when `Host`/`X-Forwarded-Proto` or `PUBLIC_BASE_URL` is set, but fetch is still a
 POST), or call `research_extract` with a preset (`hackathon`, `project`, `company`, or
