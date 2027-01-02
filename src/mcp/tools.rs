@@ -912,7 +912,7 @@ pub fn schema_for(kind: ToolKind) -> Value {
             "type": "object",
             "properties": {
                 "urls": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "URLs to profile (required)." },
-                "profile": { "type": "string", "enum": ["hackathon", "project", "company", "summary", "custom"], "description": "Extraction preset ('hackathon', 'project', 'company', 'summary') or 'custom' (with schema)." },
+                "profile": { "type": "string", "description": "Extraction preset: hackathon | project | company | summary | custom (with schema). Free-form string so new presets stay compatible with existing clients; the server validates the value." },
                 "schema": { "type": "object", "description": "Custom JSON schema (used when profile is 'custom')." }
             },
             "required": ["urls"],
