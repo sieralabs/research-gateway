@@ -140,7 +140,9 @@ Algorithm:
    was `http`, `:443` when it was `https`. Keep any other explicit port as `:<port>`.
 4. Strip the fragment (`#…`).
 5. Path: substring after host up to `?`/`#`; empty path becomes `/`; preserve path case and
-   percent-encoding as-is; strip trailing `/` characters unless the path is `/`.
+   percent-encoding as-is; strip trailing `/` characters unless the path is `/` (contract
+   decision; tradeoff: servers that serve different content for `/report` vs `/report/` collapse
+   to one key — accepted for this pass).
 6. Query: split on `&`; for each non-empty segment key = text before first `=` (lowercased for
    comparison), value = remainder. Drop segments whose key starts with `utm_` or is one of
    `gclid`, `fbclid`, `msclkid`, `dclid`, `ref`, `ref_src`, `mc_cid`, `mc_eid`, `_hsenc`, `_hsmi`,
@@ -251,11 +253,16 @@ fn search_pagination_link(
 ) -> String;
 ```
 `request_origin_with` resolution order:
-1. `public_base_url`: trim; if non-empty and a valid absolute `http://` or `https://` URL
-   (non-empty host, no whitespace, valid host characters) → return it with trailing `/` trimmed.
-   Invalid env value is ignored (fall through to step 2).
+1. `public_base_url`: trim; accept only an origin of the form `http://host[:port]` or
+   `https://host[:port]` with an optional single trailing `/` (non-empty host, valid host
+   characters, no path, no query/Fragment, no `user@`, no whitespace). Valid → return
+   `scheme://host[:port]` (trailing `/` removed). Invalid env value is ignored (fall through to
+   step 2).
 2. Scheme: first comma-separated token of the `X-Forwarded-Proto` header, trimmed + lowercased, if
-   it is exactly `http` or `https`; else `req.uri().scheme_str()` if `http`/`https`; else `http`.
+   it is exactly `http` or `https`; else `req.uri().scheme_str()` if `http`/`https`; else `http`
+   (per contract; behind a TLS-terminating proxy that sends neither `X-Forwarded-Proto` nor
+   `PUBLIC_BASE_URL`, the link uses `http://host` — operators behind TLS should set
+   `PUBLIC_BASE_URL` or `X-Forwarded-Proto`).
 3. Host: `Host` header (first comma-separated token, trimmed, lowercased) or
    `req.uri().authority()`; must be non-empty, contain at least one ASCII alphanumeric, and every
    byte must be in `[A-Za-z0-9.\-:\[\]]` (IPv6 brackets/colon and port allowed). Invalid or
@@ -270,6 +277,14 @@ so MCP `link_header` stays relative and existing MCP tests keep passing).
 Link format when `origin = Some("https://tool.example.com")`:
 `<https://tool.example.com/v1/research/fetch?offset=50000&max_chars=50000>; rel="next"` — no
 duplicate slash (origin has no trailing `/`, `path` starts with `/`).
+
+**Continuation descriptor, not a GET URL.** Fetch/search/batch are POST endpoints, so the `Link`
+target carries no source URL and is not meant to be fetched with a bare GET. The client repeats
+the original JSON POST body with the cursor fields taken from the link query (`offset` +
+`max_chars` for fetch, `offset` + `limit` for search; batch links also carry `item=N`). The
+absolute form only qualifies the origin so the descriptor can be resolved (this matches the
+existing README note: "Because these are `POST` endpoints, repeat the original JSON body with the
+encoded cursor fields updated").
 
 **Handler wiring.** In `handle_search`, `handle_fetch`, `handle_fetch_batch`, `handle_batch`,
 capture `let origin = request_origin(&req);` **before** `parse_json_body` consumes `req`, and pass
@@ -644,3 +659,10 @@ doc edits only).
 13. **Strict unknown-parameter behavior:** MCP schemas reject unknown arguments
     (`additionalProperties: false` + `reject_unknown_keys`); HTTP JSON bodies use serde defaults
     and ignore unknown fields. The guide states this accurately (no contract change).
+14. **Trailing-slash tradeoff:** stripping trailing `/` is a contract decision; sites where
+    `/report` and `/report/` differ collapse to one search/link key.
+15. **Unknown scheme fallback:** per contract the origin scheme falls back to `http` when neither
+    `PUBLIC_BASE_URL`, `X-Forwarded-Proto`, nor the URI supplies one; operators behind TLS should
+    set `PUBLIC_BASE_URL` or `X-Forwarded-Proto` to avoid `http://` links.
+16. **POST continuation semantics:** `rel="next"` links are origin-qualified descriptors for
+    repeating the POST body with updated cursor fields, not independently dereferenceable GET URLs.

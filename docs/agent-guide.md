@@ -5,14 +5,15 @@
 >
 > Status note: this guide is published ahead of the agent UX implementation lanes. Until those
 > follow-up PRs land, the guide endpoint/tool, the core toolset, the 10-link default, search
-> `evidence_id`, and the `summary` preset are the target behavior, not yet live.
+> `evidence_id`, the truncation `hint`, and the `summary` preset are the target behavior, not yet live.
 
 ## What this gateway is
 
 One HTTP/MCP surface in front of a web search provider, a page fetcher, an evidence store, typed
-extraction, Wayback history, page monitors/watches, LLM summaries and bug-bounty triage. Every
-fetch and search result is saved as **evidence** in your workspace and gets an `evidence_id` you
-can cite later.
+extraction, Wayback history, page monitors/watches, LLM summaries and bug-bounty triage. Fetch
+results are saved as **evidence**, and search results are saved as light evidence; saved items get
+an `evidence_id` you can cite later (saving is best effort, so a result can come back without an
+id).
 
 **Start here (1 line):** `research_guide` → `research_search` → `research_fetch_batch` on the few
 URLs you actually need → cite the returned `evidence_id`s (in `research_summarize`, reports, or
@@ -80,10 +81,13 @@ snippet, or save it with `research_evidence_create` when you need an id for `res
 
 **(c) Handle truncation.**
 A fetch sets `truncated: true` when the markdown was cut, plus `hint` and `next_offset`. Either
-page through the rest with `offset=next_offset` (the `Link` header `rel="next"` carries the next
-window; it is an absolute URL when `Host`/`X-Forwarded-Proto` or `PUBLIC_BASE_URL` is set), or
-call `research_extract` with a preset (`hackathon`, `project`, `company`, or **`summary`**) to get
-key facts without reading the whole page.
+page through the rest by repeating the original POST body with `offset=next_offset` (the `Link`
+header `rel="next"` is a continuation descriptor carrying the next `offset`/`max_chars` — it is
+an absolute URL when `Host`/`X-Forwarded-Proto` or `PUBLIC_BASE_URL` is set, but fetch is still a
+POST), or call `research_extract` with a preset (`hackathon`, `project`, `company`, or
+**`summary`**) to get key facts without reading the whole page. Paging stops at the
+500,000-character capture window (`offset + max_chars`); content beyond it is not reachable by
+`next_offset`.
 
 **(d) Fewer duplicate sources.**
 Search results are de-duplicated by canonical URL: scheme (`http`/`https`), `www.`, default
@@ -105,7 +109,7 @@ Every data response under `/v1/research/*` includes `request_id` (UUID v4); the 
 | `next_offset` | Continuation cursor (character offset for fetches, result offset for searches) when more exists. |
 | `hint` | Present on truncated fetches: how to continue (`offset=next_offset` or `research_extract` with `profile=summary`). |
 | `links` | `{url, text}` list on fetches. Default **10** when omitted, `0` = none, max 1000. Non-http(s), asset/image URLs, badge hosts are filtered out and links are canonical-deduped; absent on cache hits. |
-| `request_id` | Always present on HTTP responses; include it in bug reports. |
+| `request_id` | Present on HTTP responses except `GET /v1/research/guide` and `/healthz`; include it in bug reports. |
 
 Error codes: `bad_input` (400), `not_found` (404), `rate_limited` (429, often with
 `retry_after_s`), `upstream_error` (502), `upstream_timeout` (504). Also possible: `conflict`
