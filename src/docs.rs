@@ -1976,8 +1976,7 @@ fn response_schemas_compare() -> serde_json::Value {
                 },
                 "profile": {
                     "type": "string",
-                    "enum": ["hackathon", "project", "company", "summary", "custom"],
-                    "description": "field preset (hackathon, project, company, summary) or 'custom'; required unless the caller directly sends schema"
+                    "description": "field preset (hackathon, project, company, summary) or 'custom'; required unless the caller directly sends schema. Free-form string so new presets stay compatible with generated clients; the server validates the value."
                 },
                 "schema": {
                     "type": "object",

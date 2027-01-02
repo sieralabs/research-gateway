@@ -651,11 +651,20 @@ fn tool_schemas_links_default_and_extract_summary() {
         .contains("default 10"));
 
     let profile = &def("research_extract")["inputSchema"]["properties"]["profile"];
-    assert_eq!(
-        profile["enum"],
-        json!(["hackathon", "project", "company", "summary", "custom"])
+    assert_eq!(profile["type"], json!("string"));
+    // No strict enum: new presets (e.g. summary) must not be rejected by
+    // clients that cached an older tools/list schema.
+    assert!(
+        profile.get("enum").is_none(),
+        "profile schema must stay free-form"
     );
-    assert!(profile["description"].as_str().unwrap().contains("summary"));
+    let profile_desc = profile["description"].as_str().unwrap();
+    for preset in ["hackathon", "project", "company", "summary", "custom"] {
+        assert!(
+            profile_desc.contains(preset),
+            "profile description missing {preset}"
+        );
+    }
 }
 
 #[test]
