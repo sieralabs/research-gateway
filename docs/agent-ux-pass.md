@@ -5,6 +5,12 @@ no runtime changes). Every implementation lane follows the names, signatures and
 verbatim; if a lane finds a genuine contradiction, it updates this file in its own PR and notes it
 in the PR description.
 
+Implementation status: design contract merged in #28; `summary` extract preset in #29; absolute
+`Link` headers + `GET /v1/research/guide` route/tool in #30; core lane (links default 10, canonical
+search dedupe, search `evidence_id`, truncation `hint`) and mcp lane (toolset, tool metadata,
+OpenAPI/schema surfaces) PRs in flight; README/guide consistency in the docs PR. This document
+remains the contract regardless of implementation progress.
+
 - Base: `main` @ `3489dd3` (`feat(search): rotate fallback API keys from key files (#25)`).
 - Guide served at runtime: [`docs/agent-guide.md`](agent-guide.md) (item 5, 7).
 
