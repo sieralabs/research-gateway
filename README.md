@@ -35,7 +35,7 @@ under the License.
   <img src="https://img.shields.io/badge/version-0.2.0-5eead4?style=flat-square&labelColor=17120d" alt="Version 0.2.0" />
   <img src="https://img.shields.io/badge/Rust-2021_%C2%B7_Axum_0.8_%2B_Tokio-d6adf2?style=flat-square&labelColor=17120d" alt="Rust Axum 0.8 + Tokio" />
   <img src="https://img.shields.io/badge/SQLite-rusqlite_0.43_(bundled)-74b9ff?style=flat-square&labelColor=17120d" alt="SQLite rusqlite" />
-  <a href="#verify--tests"><img src="https://img.shields.io/badge/Tests-325_Passing_(1_ignored)-10b981?style=flat-square&labelColor=17120d" alt="Tests Passing" /></a>
+  <a href="#verify--tests"><img src="https://img.shields.io/badge/Tests-336_Passing_(1_ignored)-10b981?style=flat-square&labelColor=17120d" alt="Tests Passing" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-BUSL--1.1-f3f5f8?style=flat-square&labelColor=17120d" alt="License BUSL-1.1" /></a>
 </p>
 
@@ -62,12 +62,12 @@ Built in **Rust (`axum` + `tokio` + bundled `rusqlite`)** by **SIERA Labs** at [
 
 | Runtime & Architecture Metric | Code-Verified Value | Source in Repository |
 | :--- | :--- | :--- |
-| **Registered HTTP Routes** | **`47` routes** (`GET /` redirect + `3` public API + `POST /mcp` + `42` `/v1/research/*`) | [`src/main.rs`](src/main.rs) + [`src/auth.rs`](src/auth.rs) |
-| **OpenAPI 3.0.3 Coverage** | **`46` paths · `115` schemas** (`100%` parity across all routes) | [`GET /openapi.json`](https://tool.sieralabs.com/openapi.json) ([`src/docs.rs`](src/docs.rs)) |
-| **MCP Server (HTTP + Stdio)** | **`55` tools** (`POST /mcp` Streamable HTTP + `research-gateway mcp` stdio) | [`src/mcp/mod.rs`](src/mcp/mod.rs) + [`src/mcp/http.rs`](src/mcp/http.rs) |
+| **Registered HTTP Routes** | **`48` routes** (`GET /` redirect + `/docs`, `/openapi.json`, `/healthz`, `GET /v1/research/guide` public + `POST /mcp` + `42` authenticated `/v1/research/*`) | [`src/main.rs`](src/main.rs) + [`src/auth.rs`](src/auth.rs) |
+| **OpenAPI 3.0.3 Coverage** | **`47` paths · `115` schemas** (`100%` parity across all routes) | [`GET /openapi.json`](https://tool.sieralabs.com/openapi.json) ([`src/docs.rs`](src/docs.rs)) |
+| **MCP Server (HTTP + Stdio)** | **`56` tools** (`POST /mcp` Streamable HTTP + `research-gateway mcp` stdio; `GATEWAY_MCP_TOOLSET=core` 11-tool profile) | [`src/mcp/mod.rs`](src/mcp/mod.rs) + [`src/mcp/http.rs`](src/mcp/http.rs) |
 | **Fetch Window & Cache** | **`50,000` chars** default (`500,000` max window) · **`24h` SQLite cache** | [`src/upstream.rs`](src/upstream.rs) + [`src/store.rs`](src/store.rs) |
 | **Concurrency & Coalescing** | In-process **`Singleflight`** coalescing + up to **`20` ops/batch** | [`src/singleflight.rs`](src/singleflight.rs) + [`src/core.rs`](src/core.rs) |
-| **Automated Test Suite** | **`325 passed`** (`0` failed, `1` ignored) via `cargo test` | [`cargo test`](#verify--tests) + [CI](.github/workflows/ci.yml) |
+| **Automated Test Suite** | **`336 passed`** (`0` failed, `1` ignored) via `cargo test` | [`cargo test`](#verify--tests) + [CI](.github/workflows/ci.yml) |
 | **Secret Isolation** | `LoadCredential=gateway-env:` · `SIGHUP` key reload · **zero key forwarding** | [`src/config.rs`](src/config.rs) + [`src/auth.rs`](src/auth.rs) |
 
 ---
@@ -80,9 +80,10 @@ Built in **Rust (`axum` + `tokio` + bundled `rusqlite`)** by **SIERA Labs** at [
 | :--- | :--- | :--- | :--- |
 | **Root Entrypoint (`/`)** | [tool.sieralabs.com](https://tool.sieralabs.com/) | None | Redirects (`302 Found`) directly to `/docs` quickstart |
 | **Quickstart & Playground (`/docs`)** | [tool.sieralabs.com/docs](https://tool.sieralabs.com/docs) | None | Static quickstart guide + Interactive API Playground (in-memory key, zero storage/XSS) |
-| **OpenAPI 3.0.3 Spec (`/openapi.json`)** | [tool.sieralabs.com/openapi.json](https://tool.sieralabs.com/openapi.json) | None | Machine-readable schema (`46` paths, `115` schemas, `v0.2.0`) |
+| **OpenAPI 3.0.3 Spec (`/openapi.json`)** | [tool.sieralabs.com/openapi.json](https://tool.sieralabs.com/openapi.json) | None | Machine-readable schema (`47` paths, `115` schemas, `v0.2.0`) |
 | **Liveness Probe (`/healthz`)** | [tool.sieralabs.com/healthz](https://tool.sieralabs.com/healthz) | None | Lightweight JSON status probe (`{"status":"ok"}`) |
-| **Streamable HTTP MCP (`/mcp`)** | `https://tool.sieralabs.com/mcp` | Optional (`Bearer` / `X-Api-Key` for `/v1/*`) | Stateless Streamable HTTP MCP endpoint (`55` tools, default `MCP-Protocol-Version: 2025-03-26`; supports `2025-06-18`, `2025-03-26`, `2024-11-05`) |
+| **Agent Guide (`/v1/research/guide`)** | [tool.sieralabs.com/v1/research/guide](https://tool.sieralabs.com/v1/research/guide) | None | 10-minute agent usage guide (`{version, title, markdown}`; embedded `docs/agent-guide.md`) |
+| **Streamable HTTP MCP (`/mcp`)** | `https://tool.sieralabs.com/mcp` | Optional (`Bearer` / `X-Api-Key` for `/v1/*`) | Stateless Streamable HTTP MCP endpoint (`56` tools; `?toolset=core` limits `tools/list` to the 11-tool profile; default `MCP-Protocol-Version: 2025-03-26`, supports `2025-06-18`, `2025-03-26`, `2024-11-05`) |
 | **Agent API (`/v1/research/*`)** | `https://tool.sieralabs.com/v1/research/*` | `Bearer` / `X-Api-Key` | Search, fetch, batch, evidence, profiles, watches, intel, triage & LLM summaries |
 
 ---
@@ -106,11 +107,12 @@ Built in **Rust (`axum` + `tokio` + bundled `rusqlite`)** by **SIERA Labs** at [
 ## Core Capabilities
 
 1. **Web Search (`POST /v1/research/search`)**
-   - Ranked results carrying `title`, `url`, `snippet`, `published_at` (`null` when unknown), and crawl timestamp.
+   - Ranked results carrying `title`, `url`, `snippet`, `published_at` (`null` when unknown), crawl timestamp, and `evidence_id` when the light-evidence row is saved (best effort; omitted when the save fails).
+   - Results are de-duplicated by canonical URL (scheme, `www.`, default ports, trailing slash, fragment, tracking params, GitHub `blob`/`raw` variants) keeping the highest-ranked hit (original URL preserved; missing `published_at`/`acquired_at` backfilled from dropped duplicates).
    - Supports `limit` (default `10`, max `50`), `offset` (inside the provider's 50-result ranked window), `site` (path-significant `host/path`), `published_after` / `published_before`, `indexed_after` / `indexed_before`, `exclude_domains`, `mode`, `snippet_max_length` (`1..=10,000`), and `sort` (`relevance` or `freshness`).
    - Tries the public provider endpoint first and retries once via the keyed endpoint on `429`/upstream error when `SEARCH_API_KEY` is set.
 2. **Page Fetch (`POST /v1/research/fetch`) & Batching (`/batch`, `/fetch/batch`)**
-   - Converts pages to markdown (`50,000` chars default window, paginated via `offset` and `max_chars` up to `500,000` chars), returning up to `50` extracted `{url, text}` links, `total_chars`, `published_at`, and `next_offset`.
+   - Converts pages to markdown (`50,000` chars default window, paginated via `offset` and `max_chars` up to `500,000` chars), returning up to `10` extracted `{url, text}` links by default (`links: 0` disables, max `1,000`; non-http(s), asset/image, and badge links are filtered out and links are canonical-deduped), `total_chars`, `published_at`, `next_offset`, and a `hint` when truncated.
    - `raw: true` performs a credentialess direct `GET` (`10s` timeout) returning untouched UTF-8 body, target status, and response headers (`Link`, `Content-Type`) without markdown or HTML wrappers.
    - `max_age_s: 0` bypasses the 24-hour cache; inadequate provider output (`< 200` trimmed chars or error) falls back to Firecrawl only when configured and allowlisted (`5 req/min`, max `2` parallel scrapes).
    - `POST /v1/research/batch` executes up to `20` mixed `search`/`fetch` items concurrently with per-item outcomes (`POST /v1/research/fetch/batch` fetches `10` URLs, or `20` when keyed).
@@ -119,7 +121,7 @@ Built in **Rust (`axum` + `tokio` + bundled `rusqlite`)** by **SIERA Labs** at [
    - `POST /v1/research/evidence/intake-review` enforces local PII/secret detection and placeholder redaction (`[REDACTED:email]`, `[REDACTED:phone]`, `[REDACTED:ip]`, `[SYNTHETIC ILLUSTRATION]`) before storage.
    - Program retention rules (`0..=3650` days, `30`-day default backup) and exportable audit logs (`/v1/research/evidence/retention*`, `/v1/research/audit-events`).
 4. **Competitor Profiles (`/extract`, `/profiles/compare`) & Rival Watches (`/watch`)**
-   - Typed extraction across `1–10` URLs using presets (`hackathon`, `project`, `company`) or `custom` JSON Schema (`type: "object"`, max `40` fields, max `20,000` schema chars), tagging every extracted field with its source `evidence_id`.
+   - Typed extraction across `1–10` URLs using presets (`hackathon`, `project`, `company`, `summary`) or `custom` JSON Schema (`type: "object"`, max `40` fields, max `20,000` schema chars), tagging every extracted field with its source `evidence_id`.
    - Line `2–10` profiles side by side (`/v1/research/profiles/compare`), auto-pruning citations when underlying evidence is deleted.
    - Provider-backed page and topic watches (`100` max per workspace, `10m–90d` intervals, `6h` page / `12h` topic defaults, max `20`/`50` changes per page, deduplicated as `source: "watch"` evidence).
 5. **Coverage & Intel (`social/x`, `history`, `map`, `entity`)**
@@ -141,8 +143,9 @@ Built in **Rust (`axum` + `tokio` + bundled `rusqlite`)** by **SIERA Labs** at [
   ┌──────────────────────────────────────────────────────────────────────────────┐
   │  Axum 0.8 HTTP Layer (src/main.rs) + Auth & Rate-Limit Layer (src/auth.rs)  │
   │   • Public: GET / (302) · GET /healthz · GET /docs (+playground) · /openapi  │
+  │     · GET /v1/research/guide (agent guide)                                   │
   │   • MCP: POST /mcp (stateless Streamable HTTP, in-process tower oneshot)     │
-  │   • 42 /v1/research/* routes · request_id (UUID v4) · SIGHUP key hot-reload  │
+  │   • 43 /v1/research/* routes (incl. public guide) · request_id (UUID v4)     │
   └──────────────────────────────────┬───────────────────────────────────────────┘
                                      ▼
   ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -168,7 +171,7 @@ Built in **Rust (`axum` + `tokio` + bundled `rusqlite`)** by **SIERA Labs** at [
 
 ## Endpoints
 
-All `/v1/research/*` routes require `Authorization: Bearer <KEY>` (canonical) or `X-Api-Key: <KEY>`. Invalid HTTP methods on registered routes return `405 method_not_allowed`, and unknown paths return `404 not_found` with the shared error envelope.
+All `/v1/research/*` routes require `Authorization: Bearer <KEY>` (canonical) or `X-Api-Key: <KEY>`, except the public `GET /v1/research/guide`. Invalid HTTP methods on registered routes return `405 method_not_allowed`, and unknown paths return `404 not_found` with the shared error envelope.
 
 ### Public Routes (No Auth)
 
@@ -177,15 +180,16 @@ All `/v1/research/*` routes require `Authorization: Bearer <KEY>` (canonical) or
 | `/` | `GET` | Redirects (`302 Found`) to `/docs` |
 | `/healthz` | `GET` | Liveness check (`{"status":"ok"}`) |
 | `/docs` | `GET` | Static HTML quickstart, API reference & Interactive API Playground |
-| `/openapi.json` | `GET` | OpenAPI `3.0.3` JSON specification (`46` paths, `115` schemas) |
-| `/mcp` | `POST` | Stateless Streamable HTTP MCP JSON-RPC 2.0 endpoint (`55` tools; handshake/`research_health` unauthenticated, `/v1/*` tools require key) |
+| `/openapi.json` | `GET` | OpenAPI `3.0.3` JSON specification (`47` paths, `115` schemas) |
+| `/v1/research/guide` | `GET` | Agent usage guide (`{version, title, markdown}`; contents of `docs/agent-guide.md`) |
+| `/mcp` | `POST` | Stateless Streamable HTTP MCP JSON-RPC 2.0 endpoint (`56` tools; `?toolset=core\|full` per-request profile; handshake/`research_health`/`research_guide` unauthenticated, other `/v1/*` tools require key) |
 
 ### Search, Fetch, Batch & Intel (`/v1/research/*`)
 
 | Route | Method(s) | Purpose |
 | :--- | :--- | :--- |
-| `/v1/research/search` | `POST` | Web search (`{query, limit?, offset?, site?, sort?, published_after?, published_before?, indexed_after?, indexed_before?, exclude_domains?, mode?, snippet_max_length?}`) |
-| `/v1/research/fetch` | `POST` | Fetch page as paginated markdown (`{url, max_age_s?, links?, raw?, offset?, max_chars?}`) or raw UTF-8 body (`raw: true`) |
+| `/v1/research/search` | `POST` | Web search (`{query, limit?, offset?, site?, sort?, published_after?, published_before?, indexed_after?, indexed_before?, exclude_domains?, mode?, snippet_max_length?}`); results canonical-deduped and saved as light evidence (`evidence_id`) |
+| `/v1/research/fetch` | `POST` | Fetch page as paginated markdown (`{url, max_age_s?, links?, raw?, offset?, max_chars?}`; links default `10`, truncated responses carry `hint` + `next_offset`) or raw UTF-8 body (`raw: true`) |
 | `/v1/research/fetch/batch` | `POST` | Fetch up to `10` URLs (`20` with `SEARCH_API_KEY`); per-URL `{url, error}` isolation |
 | `/v1/research/batch` | `POST` | Run up to `20` independent search/fetch items concurrently (`{items[]}` or `{urls[], queries[]}`) |
 | `/v1/research/aisa/search` | `POST` | Cited lookup search with per-call USD ceiling and daily cap |
@@ -207,7 +211,7 @@ All `/v1/research/*` routes require `Authorization: Bearer <KEY>` (canonical) or
 | `/v1/research/evidence/retention/close` | `POST` | Close retention cases for a program |
 | `/v1/research/audit-events` | `GET` | Query workspace access/export/retention audit events |
 | `/v1/research/evidence/{id}` | `GET`, `PATCH`, `DELETE` | Read, update, or delete an evidence row (also clears dependent profile citations) |
-| `/v1/research/extract` | `POST` | Typed competitor profile extraction (`1–10` URLs; `hackathon`, `project`, `company`, or `custom` schema) |
+| `/v1/research/extract` | `POST` | Typed competitor profile extraction (`1–10` URLs; `hackathon`, `project`, `company`, `summary`, or `custom` schema) |
 | `/v1/research/profiles/compare` | `GET` | Field-by-field comparison of `2–10` stored profiles (`?ids=prof_a,prof_b`) |
 | `/v1/research/watch` | `GET`, `POST` | List or create rival page/topic watches backed by provider monitors |
 | `/v1/research/watch/{id}` | `DELETE` | Delete a rival watch and its upstream monitor |
@@ -239,18 +243,18 @@ All `/v1/research/*` routes require `Authorization: Bearer <KEY>` (canonical) or
 
 ### Response Shape, Pagination (`Link` Headers) & Errors
 
-Every response — success or failure — carries a UUID v4 `request_id`. Search and fetch responses include a `provider` string:
+Every data response — success or failure — carries a UUID v4 `request_id` (the static `/healthz` and `GET /v1/research/guide` responses omit it). Search and fetch responses include a `provider` string:
 - **Fetch:** `cache` (sets `cached: true`) | `search-public` | `search-keyed` | `firecrawl`
 - **Search:** `search-public` | `search-keyed`
 - **Evidence sources:** `search` | `firecrawl` | `manual` | `watch` | `x`
 
-Fetch pagination uses zero-based character offsets up to `500,000` chars and emits RFC 8288 continuation `Link` headers alongside `next_offset`:
+Fetch pagination uses zero-based character offsets up to `500,000` chars and emits RFC 8288 continuation `Link` headers alongside `next_offset`. When the request origin is known — from `PUBLIC_BASE_URL` (valid `http(s)://host[:port]`, wins over headers), else `X-Forwarded-Proto` + `Host` — headers carry an absolute origin; otherwise they fall back to a relative path:
 
 ```http
-Link: </v1/research/fetch?offset=50000&max_chars=50000>; rel="next"
+Link: <https://tool.sieralabs.com/v1/research/fetch?offset=50000&max_chars=50000>; rel="next"
 ```
 
-Because these are `POST` endpoints, repeat the original JSON body with the encoded cursor fields (`offset`, `max_chars`) updated. Search pagination returns `Link: </v1/research/search?offset=10&limit=10>; rel="next"` only when captured rows prove results exist beyond the requested slice (inside the 50-result window). Batch responses emit comma-separated `Link` entries tagged with `item=N` (`</v1/research/batch?item=1&offset=50000&max_chars=50000>; rel="next"`).
+Relative fallback (no `PUBLIC_BASE_URL`, no `X-Forwarded-Proto`/`Host`, or in-process MCP dispatch): `Link: </v1/research/fetch?offset=50000&max_chars=50000>; rel="next"`. Because these are `POST` endpoints, the `Link` target is a continuation descriptor, not a standalone GET URL: repeat the original JSON body with the encoded cursor fields (`offset`, `max_chars`) updated. Search pagination returns `Link: <https://tool.sieralabs.com/v1/research/search?offset=10&limit=10>; rel="next"` only when captured rows prove results exist beyond the requested slice (inside the 50-result window). Batch responses emit comma-separated `Link` entries tagged with `item=N` (`<https://tool.sieralabs.com/v1/research/batch?item=1&offset=50000&max_chars=50000>; rel="next"`).
 
 All failures share one envelope:
 
@@ -265,7 +269,7 @@ Observed status/code mappings in [`src/main.rs`](src/main.rs), [`src/auth.rs`](s
 - `405 method_not_allowed` — unsupported HTTP method on a registered route
 - `409 conflict` — intake hold on private/unredacted data or pending human authorization review gate
 - `429 rate_limited` — upstream global cap reached (includes `retry_after_s` when provided)
-- `500 internal_error` — unexpected internal storage/runtime failure
+- `500 internal` — unexpected internal storage/runtime failure
 - `502 upstream_error` / `llm_bad_output` — upstream failure or unparseable LLM JSON reply
 - `503 aisa_not_configured` / `llm_not_configured` — optional integration key not configured
 - `504 upstream_timeout` — upstream call timed out
@@ -290,13 +294,15 @@ curl -sS https://tool.sieralabs.com/v1/research/watch \
   -d '{"kind":"page","url":"https://rival.example/pricing"}'
 ```
 
-Presets built into [`src/compare.rs`](src/compare.rs): `hackathon`, `project`, `company`, or `custom` (`{"profile":"custom","schema":{"type":"object",...}}`, up to `40` properties and `20,000` schema chars). Each field carries the capture `evidence_id` (or `null` if the URL failed fetch). Watch diffs deduplicate into `source: "watch"` evidence so re-reading changes never duplicates records.
+Presets built into [`src/compare.rs`](src/compare.rs): `hackathon`, `project`, `company`, `summary`, or `custom` (`{"profile":"custom","schema":{"type":"object",...}}`, up to `40` properties and `20,000` schema chars). The `summary` preset exposes five nullable-string fields — `summary`, `key_facts`, `entities`, `dates`, `open_questions` — for quick page triage. Each field carries the capture `evidence_id` (or `null` if the URL failed fetch). Watch diffs deduplicate into `source: "watch"` evidence so re-reading changes never duplicates records.
 
 ---
 
 ## MCP Server (Streamable HTTP & Stdio)
 
-The gateway exposes all **`55` MCP tools** (100% parity with `/healthz` and all `/v1/research/*` operations; Streamable HTTP negotiates `2025-06-18`, `2025-03-26` [default], and `2024-11-05`, while stdio uses `2024-11-05`) over two transports directly from the compiled Rust binary:
+The gateway exposes all **`56` MCP tools** (100% parity with `/healthz` and all `/v1/research/*` operations; Streamable HTTP negotiates `2025-06-18`, `2025-03-26` [default], and `2024-11-05`, while stdio uses `2024-11-05`) over two transports directly from the compiled Rust binary. Each tool definition carries a human-readable `title`, MCP `annotations` (`readOnlyHint` and `idempotentHint` for `GET` tools, `openWorldHint: true`), and the 11 core-tool descriptions end with an `Output: {...}` shape hint; `research_guide` is listed first as the "read this first" tool.
+
+**Small-context toolset:** `GATEWAY_MCP_TOOLSET=core` (stdio or server process env, default `full`) or per-request `POST /mcp?toolset=core|full` filters `tools/list` to the 11-tool core profile: `research_guide`, `research_health`, `research_search`, `research_fetch`, `research_fetch_batch`, `research_batch`, `research_extract`, `research_history`, `research_evidence_create`, `research_evidence_search`, `research_summarize`. Invalid/unset values fall back to `full`; `tools/call` is never filtered and resolves all 56 tools under either profile.
 
 ### 1. Remote Streamable HTTP (`POST /mcp`)
 
@@ -351,10 +357,11 @@ Example stdio MCP client config (`Claude Code`, `Cursor`, etc.):
 }
 ```
 
-### Exposed MCP Tools (`55` Tools — Full Route/Method Parity)
+### Exposed MCP Tools (`56` Tools — Full Route/Method Parity)
 
 | Category | Tools |
 | :--- | :--- |
+| **Guide (`1`)** | `research_guide` — listed first ("read this first"; `GET /v1/research/guide`, no auth) |
 | **Health & Telemetry (`2`)** | `research_health`, `research_metrics` |
 | **Search, Fetch & Batch (`5`)** | `research_search`, `research_fetch`, `research_fetch_batch`, `research_batch`, `research_aisa_search` |
 | **Evidence, Retention & Audit (`11`)** | `research_evidence_list`, `research_evidence_create`, `research_evidence_search`, `research_evidence_intake_review`, `research_evidence_get`, `research_evidence_update`, `research_evidence_delete`, `research_evidence_retention_list`, `research_evidence_retention_set`, `research_evidence_retention_close`, `research_audit_events_list` |
@@ -376,6 +383,8 @@ Settings load from exported environment variables first, falling back to `$CREDE
 | `GATEWAY_BIND` | `0.0.0.0:3100` | HTTP bind address |
 | `GATEWAY_KEYS_FILE` | `/root/research-gateway-keys` | Per-agent key file (`name=<64 hex>` lines, mode `600`) |
 | `GATEWAY_DB_PATH` | `/var/lib/research-gateway/gateway.db` | Bundled SQLite database path |
+| `PUBLIC_BASE_URL` | — *(optional)* | Origin (`http(s)://host[:port]`, no path) used for absolute pagination `Link` headers; invalid values are ignored and fall back to `X-Forwarded-Proto`/`Host`, then relative links |
+| `GATEWAY_MCP_TOOLSET` | `full` | MCP `tools/list` profile: `core` (11-tool small-context set) or `full`; invalid/unset → `full`; overridable per request via `POST /mcp?toolset=core\|full` (`tools/call` is never filtered) |
 
 ### Upstream & Policy Settings
 
@@ -406,7 +415,7 @@ Settings load from exported environment variables first, falling back to `$CREDE
 | **Search Provider Global Cap** | **`5 req/sec` + `800/hour`** per endpoint (`search` and `fetch` separate; excess → `429`) | [`src/auth.rs`](src/auth.rs) |
 | **Firecrawl Fallback** | **`5 req/min`**, max **`2`** parallel scrapes, keys rotate on `402`/`429`, accounting `150/agent` & `900/cycle` | [`src/auth.rs`](src/auth.rs), [`src/store.rs`](src/store.rs) |
 | **AIsa Cited Lookups** | **`5 req/min`** global cap · **`50/agent/day`** durable cap · **`$0.05`** default call ceiling | [`src/auth.rs`](src/auth.rs), [`src/aisa.rs`](src/aisa.rs) |
-| **Fetch Capture Bounds** | **`50,000`** markdown chars default (`500,000` max window), `50` links/page, `24h` cache | [`src/upstream.rs`](src/upstream.rs), [`src/store.rs`](src/store.rs) |
+| **Fetch Capture Bounds** | **`50,000`** markdown chars default (`500,000` max window), **`10`** links/page by default (max `1,000`, `0` = none; asset/badge/non-http filtered + canonical-deduped), `24h` cache | [`src/upstream.rs`](src/upstream.rs), [`src/core.rs`](src/core.rs), [`src/store.rs`](src/store.rs) |
 | **Evidence / LLM / Triage** | **`50`** evidence list cap · **`10`** items/findings (`2,000` chars) to Muse (`8,000` max tokens) · **`20`** monitors/ws | [`src/core.rs`](src/core.rs), [`src/llm.rs`](src/llm.rs), [`src/store.rs`](src/store.rs) |
 | **Profiles & Watches** | **`10`** URLs/extract · **`40`** schema fields (`20k` chars) · **`2–10`** compare · **`100`** watches (`10m–90d`) | [`src/compare.rs`](src/compare.rs), [`src/store.rs`](src/store.rs) |
 | **SSRF Guard** | Only absolute `http`/`https`; resolves DNS and rejects private, loopback, link-local, or unresolved IPs | [`src/core.rs`](src/core.rs) |
@@ -463,6 +472,9 @@ On Unix, send `SIGHUP` (`kill -HUP <pid>`) after editing `GATEWAY_KEYS_FILE` for
 # Liveness check (no auth)
 curl -sS https://tool.sieralabs.com/healthz
 
+# Agent usage guide (no auth)
+curl -sS https://tool.sieralabs.com/v1/research/guide
+
 # Authenticated search
 curl -sS -X POST https://tool.sieralabs.com/v1/research/search \
   -H "Authorization: Bearer <KEY>" \
@@ -498,7 +510,7 @@ cargo test
 cargo audit
 ```
 
-Latest verified test run: **`325 passed; 0 failed; 1 ignored`** (covering search/fetch cascades, singleflight coalescing, SQLite caching/quotas, SSRF blocking, intake redaction, OSV/CISA KEV triage, disclosure export gates, policy-version authorization reviews, citation-checked Muse summaries, batch pagination `Link` headers, `SIGHUP` key hot-reload, `--help`/`--version` CLI flags, `GET /` redirect, Interactive API Playground XSS/storage invariants, `46/46` OpenAPI parity, `55`-tool MCP stdio tests, and stateless Streamable HTTP `POST /mcp` integration tests).
+Latest verified test run: **`336 passed; 0 failed; 1 ignored`** (covering search/fetch cascades, canonical search dedupe + light-evidence `evidence_id`, singleflight coalescing, SQLite caching/quotas, SSRF blocking, intake redaction, OSV/CISA KEV triage, disclosure export gates, policy-version authorization reviews, citation-checked Muse summaries, absolute and relative batch pagination `Link` headers, `research_guide` route/tool, `summary` extract preset, `SIGHUP` key hot-reload, `--help`/`--version` CLI flags, `GET /` redirect, Interactive API Playground XSS/storage invariants, `47/47` OpenAPI parity, `56`-tool MCP stdio tests, and stateless Streamable HTTP `POST /mcp` integration tests).
 
 ---
 
@@ -514,6 +526,8 @@ research-gateway/
 ├── .env.example               # Documented runtime/upstream environment template
 ├── keys.example               # Example name=<64-hex> agent keys template
 ├── docs/
+│   ├── agent-guide.md         # Agent usage guide (embedded and served at GET /v1/research/guide)
+│   ├── agent-ux-pass.md       # Agent UX pass design & lane ownership contract
 │   └── banner.png             # Repository hero banner (2240x1120)
 ├── scripts/
 │   └── gateway                # Keyless local CLI wrapper (search, fetch, metrics, health, whoami, agents)
@@ -533,13 +547,13 @@ research-gateway/
 │   ├── llm.rs                 # Meta Muse read-only summarizer with strict code citation checks
 │   ├── mcp/
 │   │   ├── mod.rs             # MCP JSON-RPC 2.0 stdio server & shared protocol helpers
-│   │   ├── tools.rs           # 55 MCP tool definitions & schemas (100% OpenAPI route parity)
+│   │   ├── tools.rs           # 56 MCP tool definitions & schemas (100% OpenAPI route parity)
 │   │   ├── dispatch.rs        # Request builder, URL encoding, secret redaction & Link formatting
 │   │   ├── http.rs            # Stateless Streamable HTTP POST /mcp handler (tower oneshot)
 │   │   └── tests.rs           # Unit, stdio loop, and OpenAPI parity tests
 │   ├── metrics.rs             # Per-route latency, provider & rate counters
 │   ├── config.rs              # Env & LoadCredential configuration loader
-│   ├── docs.rs                # OpenAPI 3.0.3 builder (46 paths, 115 schemas) & static /docs handler
+│   ├── docs.rs                # OpenAPI 3.0.3 builder (47 paths, 115 schemas) & static /docs handler
 │   └── docs.html              # Embedded static /docs quickstart + Interactive API Playground
 ├── Cargo.toml
 └── LICENSE
