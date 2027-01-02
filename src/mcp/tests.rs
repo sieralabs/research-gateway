@@ -428,6 +428,237 @@ async fn spawn_mock_gateway() -> (String, Arc<Mutex<MockCapture>>) {
 }
 
 #[test]
+fn toolset_parse_env_and_core_names() {
+    assert_eq!(Toolset::parse("core"), Some(Toolset::Core));
+    assert_eq!(Toolset::parse("CORE"), Some(Toolset::Core));
+    assert_eq!(Toolset::parse(" full "), Some(Toolset::Full));
+    assert_eq!(Toolset::parse("FULL"), Some(Toolset::Full));
+    assert_eq!(Toolset::parse("minimal"), None);
+    assert_eq!(Toolset::parse(""), None);
+    assert_eq!(Toolset::default(), Toolset::Full);
+
+    // Pure env-value parsing: unset / empty / invalid fall back to Full.
+    assert_eq!(
+        super::tools::Toolset::from_env_value(Some("core")),
+        Toolset::Core
+    );
+    assert_eq!(
+        super::tools::Toolset::from_env_value(Some("Full")),
+        Toolset::Full
+    );
+    assert_eq!(super::tools::Toolset::from_env_value(None), Toolset::Full);
+    assert_eq!(
+        super::tools::Toolset::from_env_value(Some("")),
+        Toolset::Full
+    );
+    assert_eq!(
+        super::tools::Toolset::from_env_value(Some("bogus")),
+        Toolset::Full
+    );
+
+    // Actual env read: invalid value falls back to Full (never affects other tests).
+    std::env::set_var("GATEWAY_MCP_TOOLSET", "bogus");
+    assert_eq!(Toolset::from_env(), Toolset::Full);
+    std::env::remove_var("GATEWAY_MCP_TOOLSET");
+    assert_eq!(Toolset::from_env(), Toolset::Full);
+
+    assert_eq!(CORE_TOOL_NAMES.len(), 11);
+    for name in CORE_TOOL_NAMES {
+        assert!(is_core_tool(name), "{} must be a core tool", name);
+        assert!(find_tool(name).is_some(), "{} must exist", name);
+    }
+    assert!(!is_core_tool("research_metrics"));
+    assert!(!is_core_tool("research_evidence_list"));
+}
+
+#[test]
+fn tool_definitions_for_core_and_full() {
+    let full = tool_definitions_for(Toolset::Full);
+    assert_eq!(full.len(), 56);
+    assert_eq!(tool_definitions().len(), 56);
+
+    let core = tool_definitions_for(Toolset::Core);
+    assert_eq!(core.len(), 11);
+    let names: Vec<&str> = core
+        .iter()
+        .map(|def| def["name"].as_str().expect("tool name must be a string"))
+        .collect();
+    assert_eq!(names, CORE_TOOL_NAMES);
+
+    // tools/call is never filtered: find_tool resolves non-core tools too.
+    assert!(find_tool("research_metrics").is_some());
+}
+
+#[test]
+fn tool_metadata_titles_annotations_and_output_hints() {
+    let expected_core_hints: &[(&str, &str)] = &[
+        ("research_guide", " Output: {version, title, markdown}."),
+        (
+            "research_health",
+            " Output: {status: \"ok\"} (no request_id).",
+        ),
+        (
+            "research_search",
+            " Output: {provider, results:[{url, title, snippet, published_at (string|null), acquired_at?, evidence_id?}], offset, limit, next_offset?, request_id}.",
+        ),
+        (
+            "research_fetch",
+            " Output: {provider, url, final_url?, title?, markdown, truncated, cached, links:[{url, text}]?, total_chars?, published_at?, status?, headers?, body?, offset, max_chars, next_offset?, hint?, evidence_id?, fetched_at, served_at, request_id}.",
+        ),
+        (
+            "research_fetch_batch",
+            " Output: {provider, results:[{url, page?, error?}], request_id}.",
+        ),
+        (
+            "research_batch",
+            " Output: {results:[{index, kind, url?, query?, search?, page?, error?}], request_id}.",
+        ),
+        (
+            "research_extract",
+            " Output: {profile, ok, failed, profiles:[{profile_id, url, status, evidence_id?, error?, fields:[{name, value, empty, evidence_id?}]}], request_id}.",
+        ),
+        (
+            "research_history",
+            " Output: {url, snapshots:[{timestamp, iso, url, status?, digest?, mime?, wayback_url}], total, truncated, nearest?, collapse, source, request_id}.",
+        ),
+        ("research_evidence_create", " Output: {id, request_id}."),
+        (
+            "research_evidence_search",
+            " Output: {workspace, query, total, results:[{id, url, title?, snippet?, fetched_at, published_at?}], request_id}.",
+        ),
+        (
+            "research_summarize",
+            " Output: {ringkasan, evidence_ids, belum_diketahui, claims:[{text, evidence_id, quote?}], model, usage?, processed, skipped:[{evidence_id, reason}], request_id}.",
+        ),
+    ];
+
+    let defs = tool_definitions();
+    assert_eq!(defs.len(), all_tools().len());
+    for (def, spec) in defs.iter().zip(all_tools().iter()) {
+        assert_eq!(def["name"], spec.name);
+        let title = def["title"].as_str().expect("title must be a string");
+        assert!(
+            !title.is_empty() && !title.starts_with("research_"),
+            "bad title {:?} for {}",
+            title,
+            spec.name
+        );
+        let first = title.chars().next().unwrap();
+        assert!(
+            first.is_ascii_uppercase(),
+            "title {:?} for {} must start uppercase",
+            title,
+            spec.name
+        );
+
+        let is_get = spec.method == HttpMethod::Get;
+        assert_eq!(def["annotations"]["readOnlyHint"], json!(is_get));
+        assert_eq!(def["annotations"]["idempotentHint"], json!(is_get));
+        assert_eq!(def["annotations"]["openWorldHint"], json!(true));
+
+        let description = def["description"].as_str().unwrap();
+        assert!(description.starts_with(spec.description));
+        match expected_core_hints
+            .iter()
+            .find(|(name, _)| *name == spec.name)
+        {
+            Some((_, hint)) => {
+                assert!(
+                    description.contains(" Output: "),
+                    "core tool {} must carry an output hint",
+                    spec.name
+                );
+                assert!(
+                    description.ends_with(hint),
+                    "core tool {} hint mismatch: {:?}",
+                    spec.name,
+                    description
+                );
+            }
+            None => assert!(
+                !description.contains(" Output: "),
+                "non-core tool {} must not carry an output hint",
+                spec.name
+            ),
+        }
+    }
+
+    // Spot-check humanized titles.
+    let title_of = |name: &str| -> String {
+        defs.iter()
+            .find(|def| def["name"] == name)
+            .and_then(|def| def["title"].as_str())
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(title_of("research_guide"), "Guide");
+    assert_eq!(title_of("research_health"), "Health");
+    assert_eq!(title_of("research_fetch_batch"), "Fetch batch");
+    assert_eq!(title_of("research_evidence_create"), "Evidence create");
+
+    // Updated base descriptions.
+    let search = find_tool("research_search").unwrap().description;
+    assert!(search.contains("canonical URL"));
+    assert!(search.contains("evidence_id"));
+    let fetch = find_tool("research_fetch").unwrap().description;
+    assert!(fetch.contains("links default to 10"));
+    assert!(fetch.contains("hint"));
+    let fetch_batch = find_tool("research_fetch_batch").unwrap().description;
+    assert!(fetch_batch.contains("Links default to 10."));
+    let extract = find_tool("research_extract").unwrap().description;
+    assert!(extract.contains("summary"));
+}
+
+#[test]
+fn tool_schemas_links_default_and_extract_summary() {
+    let defs = tool_definitions();
+    let def = |name: &str| -> &Value {
+        defs.iter()
+            .find(|d| d["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {}", name))
+    };
+
+    for name in ["research_fetch", "research_fetch_batch"] {
+        let links = &def(name)["inputSchema"]["properties"]["links"];
+        assert_eq!(links["default"], json!(10), "{} links default", name);
+        let desc = links["description"].as_str().unwrap();
+        assert!(desc.contains("default 10"), "{} links description", name);
+        assert!(
+            desc.contains("canonical-deduped"),
+            "{} links description",
+            name
+        );
+    }
+
+    let batch = def("research_batch");
+    assert_eq!(
+        batch["inputSchema"]["properties"]["links"]["default"],
+        json!(10)
+    );
+    let item_one_of = batch["inputSchema"]["properties"]["items"]["items"]["oneOf"]
+        .as_array()
+        .unwrap();
+    let fetch_item_links = item_one_of
+        .iter()
+        .find(|item| item["required"] == json!(["url"]))
+        .expect("batch fetch item schema")
+        .pointer("/properties/links")
+        .expect("batch fetch item links schema");
+    assert_eq!(fetch_item_links["default"], json!(10));
+    assert!(fetch_item_links["description"]
+        .as_str()
+        .unwrap()
+        .contains("default 10"));
+
+    let profile = &def("research_extract")["inputSchema"]["properties"]["profile"];
+    assert_eq!(
+        profile["enum"],
+        json!(["hackathon", "project", "company", "summary", "custom"])
+    );
+    assert!(profile["description"].as_str().unwrap().contains("summary"));
+}
+
+#[test]
 fn openapi_route_and_method_parity_is_exact() {
     let spec = crate::docs::openapi_json();
     let paths = spec["paths"]

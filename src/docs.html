@@ -45,9 +45,10 @@ use the gateway from scratch.</p>
   <li>Live base URL: <code>https://tool.sieralabs.com</code> (on the server: <code>http://127.0.0.1:3100</code>)</li>
   <li>Root landing redirect: <code>GET /</code> → <code>302 Found</code> redirect to <code>/docs</code> (no auth)</li>
   <li>Machine-readable specification: <code>GET /openapi.json</code> (OpenAPI 3.0, no auth)</li>
+  <li>Agent guide: <code>GET /v1/research/guide</code> → <code>{version, title, markdown}</code> (no auth; also the <code>research_guide</code> MCP tool)</li>
   <li>Health check: <code>GET /healthz</code> → <code>{"status":"ok"}</code> (no auth, no <code>request_id</code>)</li>
   <li>Interactive testing: <a href="#playground">Section 10 — API Playground</a> (1-click public checks + optional in-memory API key)</li>
-  <li>Remote &amp; local MCP: stateless Streamable HTTP <code>POST /mcp</code> (<code>https://tool.sieralabs.com/mcp</code>) and stdio <code>research-gateway mcp</code> — all 55 tools (see section 9)</li>
+  <li>Remote &amp; local MCP: stateless Streamable HTTP <code>POST /mcp</code> (<code>https://tool.sieralabs.com/mcp</code>) and stdio <code>research-gateway mcp</code> — all 56 tools (see section 9); <code>GATEWAY_MCP_TOOLSET=core</code> or <code>POST /mcp?toolset=core</code> advertises the 11 core tools in <code>tools/list</code></li>
   <li>All API endpoints below use JSON (request and response <code>application/json</code>)</li>
 </ul>
 
@@ -152,6 +153,7 @@ that long before retrying.</p>
   <tr><td>Monitors per workspace</td><td>maximum 20</td><td><code>POST monitor</code> (409 when full); <code>check_interval_s</code> minimum 60 seconds</td></tr>
   <tr><td>Packages per scan</td><td>maximum 100</td><td><code>advisory/scan</code></td></tr>
   <tr><td>Advisory details per scan</td><td>maximum 50 vulns (sequential, 7-day cache)</td><td><code>advisory/scan</code> (the OSV detail-fetch part)</td></tr>
+  <tr><td>Fetch links per page</td><td>default 10, maximum 1,000 (<code>links</code>, 0 = none); only http(s) page links, image/badge/asset links filtered out, canonical-deduped</td><td><code>fetch</code>, <code>fetch/batch</code>, <code>batch</code></td></tr>
   <tr><td>Fetch cache</td><td>TTL 24 hours (86,400 seconds)</td><td><code>fetch</code></td></tr>
   <tr><td>Global search-provider rate</td><td>5 req/sec + 800 req/hour, per endpoint (search and fetch counted separately)</td><td><code>search</code>, <code>fetch</code> → 429 + <code>retry_after_s</code></td></tr>
   <tr><td>Firecrawl (fetch fallback)</td><td>5 scrapes/minute globally, maximum 2 concurrent</td><td><code>fetch</code></td></tr>
@@ -184,8 +186,12 @@ no cache — it always queries upstream):</p>
 <h2>5a. Pagination and Link headers</h2>
 
 <p>When another page is known, successful search and fetch responses carry an
-HTTP <code>Link</code> header with <code>rel="next"</code>, for example
-<code>&lt;/v1/research/fetch?offset=50000&amp;max_chars=50000&gt;; rel="next"</code>.
+HTTP <code>Link</code> header with <code>rel="next"</code>. When the request origin
+is known (<code>PUBLIC_BASE_URL</code> or <code>X-Forwarded-Proto</code>/<code>Host</code>),
+the link is absolute, for example
+<code>&lt;https://tool.sieralabs.com/v1/research/fetch?offset=50000&amp;max_chars=50000&gt;; rel="next"</code>;
+without an origin it stays relative
+(<code>&lt;/v1/research/fetch?offset=50000&amp;max_chars=50000&gt;; rel="next"</code>).
 Because these endpoints use JSON POST bodies, the target is a continuation
 descriptor, not a GET URL: repeat the original request body with the encoded
 pagination fields changed. Fetch pagination is in characters
@@ -206,12 +212,13 @@ missing link is not proof that content beyond that boundary does not exist.</p>
   <tr><td>GET <code>/healthz</code></td><td>—</td><td><code>{"status":"ok"}</code> (no auth, no request_id)</td></tr>
   <tr><td>GET <code>/docs</code></td><td>—</td><td>This page (no auth)</td></tr>
   <tr><td>GET <code>/openapi.json</code></td><td>—</td><td>OpenAPI 3.0 specification (no auth)</td></tr>
-  <tr><td>POST <code>/mcp</code></td><td>JSON-RPC 2.0 <code>{jsonrpc:"2.0", id?, method, params?}</code> (max 2 MiB)</td><td>Stateless Streamable HTTP MCP (<code>200</code> + <code>MCP-Protocol-Version</code> default <code>2025-03-26</code>; supports <code>2025-06-18</code>, <code>2025-03-26</code>, <code>2024-11-05</code>; <code>202 Accepted</code> for notifications); <code>initialize</code>, <code>ping</code>, <code>tools/list</code>, and <code>research_health</code> need no auth, <code>/v1/research/*</code> tools require <code>Bearer</code> / <code>X-Api-Key</code></td></tr>
-  <tr><td>POST <code>/v1/research/search</code></td><td><code>{query, limit?, offset?, site?, published_after?}</code></td><td><code>{provider, results[{url,title,snippet,published_at}], offset, limit, next_offset?, request_id}</code> — results are automatically stored as lightweight evidence</td></tr>
+  <tr><td>GET <code>/v1/research/guide</code></td><td>—</td><td><code>{version, title, markdown}</code> — agent guide contents, no <code>request_id</code> (no auth)</td></tr>
+  <tr><td>POST <code>/mcp</code></td><td>JSON-RPC 2.0 <code>{jsonrpc:"2.0", id?, method, params?}</code> (max 2 MiB); query <code>?toolset=core|full</code></td><td>Stateless Streamable HTTP MCP (<code>200</code> + <code>MCP-Protocol-Version</code> default <code>2025-03-26</code>; supports <code>2025-06-18</code>, <code>2025-03-26</code>, <code>2024-11-05</code>; <code>202 Accepted</code> for notifications); <code>initialize</code>, <code>ping</code>, <code>tools/list</code>, and <code>research_health</code> need no auth, <code>/v1/research/*</code> tools require <code>Bearer</code> / <code>X-Api-Key</code></td></tr>
+  <tr><td>POST <code>/v1/research/search</code></td><td><code>{query, limit?, offset?, site?, published_after?}</code></td><td><code>{provider, results[{url,title,snippet,published_at,acquired_at?,evidence_id?}], offset, limit, next_offset?, request_id}</code> — results are de-duplicated by canonical URL and automatically stored as lightweight evidence</td></tr>
   <tr><td>POST <code>/v1/research/aisa/search</code></td><td><code>{query, limit?}</code></td><td><code>{provider:"aisa-search", query, results[{url,title,snippet,score?}], cost_usd, cost_known, lookups_today, daily_cap, request_id}</code> — cited web search via AIsa for user reviews/complaints; results are stored as lightweight evidence; the per-agent cap of 50 lookups/day is enforced</td></tr>
-  <tr><td>POST <code>/v1/research/fetch</code></td><td><code>{url, max_age_s?, links?, raw?, offset?, max_chars?}</code></td><td><code>{provider, url, final_url?, title?, markdown, truncated, cached, offset, max_chars, next_offset?, evidence_id?, request_id}</code>; with <code>raw:true</code>, content is instead <code>{body,status,headers}</code> and <code>markdown</code> is omitted</td></tr>
-  <tr><td>POST <code>/v1/research/fetch/batch</code></td><td><code>{urls[], max_age_s?, links?, offset?, max_chars?}</code></td><td><code>{provider, results[{url,page?,error?}], request_id}</code> — fetch up to 10 URLs (20 with <code>SEARCH_API_KEY</code>) with per-URL cache reuse and error isolation</td></tr>
-  <tr><td>POST <code>/v1/research/batch</code></td><td><code>{items[]}</code> or <code>{urls[], queries[], max_age_s?, links?, raw?, offset?, max_chars?}</code></td><td><code>{results[{index,kind,url?,query?,search?,page?,error?}], request_id}</code> — run up to 20 independent search/fetch items concurrently</td></tr>
+  <tr><td>POST <code>/v1/research/fetch</code></td><td><code>{url, max_age_s?, links? (default 10), raw?, offset?, max_chars?}</code></td><td><code>{provider, url, final_url?, title?, markdown, truncated, cached, links?, offset, max_chars, next_offset?, hint?, evidence_id?, request_id}</code>; <code>links</code> default 10 (filtered/deduped); <code>hint</code> appears when <code>truncated:true</code>; with <code>raw:true</code>, content is instead <code>{body,status,headers}</code> and <code>markdown</code> is omitted</td></tr>
+  <tr><td>POST <code>/v1/research/fetch/batch</code></td><td><code>{urls[], max_age_s?, links? (default 10), offset?, max_chars?}</code></td><td><code>{provider, results[{url,page?,error?}], request_id}</code> — fetch up to 10 URLs (20 with <code>SEARCH_API_KEY</code>) with per-URL cache reuse and error isolation</td></tr>
+  <tr><td>POST <code>/v1/research/batch</code></td><td><code>{items[]}</code> or <code>{urls[], queries[], max_age_s?, links? (default 10), raw?, offset?, max_chars?}</code></td><td><code>{results[{index,kind,url?,query?,search?,page?,error?}], request_id}</code> — run up to 20 independent search/fetch items concurrently</td></tr>
   <tr><td>POST <code>/v1/research/social/x</code></td><td><code>{query, limit? (1-25), since?, until?, lang?, min_engagement?}</code></td><td><code>{provider, query, results[], degraded, fallback?, note?, cost_usd?, cost_known, lookups_today, daily_cap, filters, request_id}</code> — X (Twitter) coverage via AIsa with explicit search fallback; posts saved as lightweight evidence (<code>source: "x"</code>)</td></tr>
   <tr><td>GET <code>/v1/research/history</code></td><td>query <code>url (required), limit? (1-200), from?, to?, collapse? (digest|urlkey|none), nearest_to?</code></td><td><code>{url, snapshots[], total, truncated, nearest?, collapse, source, request_id}</code> — Wayback CDX snapshots (read-only, cache-free, deduped by digest)</td></tr>
   <tr><td>POST <code>/v1/research/history</code></td><td><code>{url, limit?, from?, to?, collapse?, nearest_to?}</code></td><td>Same response shape as <code>GET /v1/research/history</code></td></tr>
@@ -230,7 +237,7 @@ missing link is not proof that content beyond that boundary does not exist.</p>
   <tr><td>POST <code>/v1/research/monitor</code></td><td><code>{url, label?, check_interval_s?}</code></td><td>New monitor record (max 20/workspace → 409)</td></tr>
   <tr><td>DELETE <code>/v1/research/monitor/{id}</code></td><td>—</td><td><code>{deleted}</code></td></tr>
   <tr><td>POST <code>/v1/research/monitor/{id}/check</code></td><td>—</td><td><code>{changed, old_hash?, new_hash, fetched_at, request_id}</code> — fetch once NOW, hash diff</td></tr>
-  <tr><td>POST <code>/v1/research/extract</code></td><td><code>{urls[] (1-10), profile? (hackathon|project|company|custom), schema?}</code></td><td><code>{profile, ok, failed, profiles[], request_id}</code> — typed competitor-profile extraction (max 40 fields, schema max 20,000 chars); each field cites its <code>evidence_id</code></td></tr>
+  <tr><td>POST <code>/v1/research/extract</code></td><td><code>{urls[] (1-10), profile? (hackathon|project|company|summary|custom), schema?}</code></td><td><code>{profile, ok, failed, profiles[], request_id}</code> — typed competitor-profile extraction (max 40 fields, schema max 20,000 chars); each field cites its <code>evidence_id</code></td></tr>
   <tr><td>GET <code>/v1/research/profiles/compare</code></td><td>query <code>ids</code> (2-10 comma-separated <code>prof_...</code>)</td><td><code>{profiles[], fields[], rows[], empty_cells, request_id}</code> — field-by-field comparison across stored profiles</td></tr>
   <tr><td>GET <code>/v1/research/watch</code></td><td>—</td><td><code>{count, watches[], request_id}</code> — list rival page/topic watches (max 100/workspace)</td></tr>
   <tr><td>POST <code>/v1/research/watch</code></td><td><code>{kind (page|topic), url?, query?, domains?, watch_for?, sensitivity?, interval?, min_importance?, name?}</code></td><td><code>{watch{...}, request_id}</code> — create a rival watch (interval <code>10m..90d</code>)</td></tr>
@@ -414,7 +421,9 @@ fetch (or use <code>max_age_s:0</code> to force fresh) → same id (content dedu
 
 <h2>9. MCP server (Streamable HTTP <code>POST /mcp</code> &amp; stdio <code>research-gateway mcp</code>)</h2>
 
-<p>The gateway exposes all <strong>55 MCP tools</strong> (100% route/method parity with OpenAPI) over two transports: Streamable HTTP defaults to <code>2025-03-26</code> (negotiating <code>2025-06-18</code>, <code>2025-03-26</code>, and <code>2024-11-05</code>), and stdio uses <code>2024-11-05</code>:</p>
+<p>The gateway exposes all <strong>56 MCP tools</strong> (100% route/method parity with OpenAPI) over two transports: Streamable HTTP defaults to <code>2025-03-26</code> (negotiating <code>2025-06-18</code>, <code>2025-03-26</code>, and <code>2024-11-05</code>), and stdio uses <code>2024-11-05</code>:</p>
+
+<p>For small-context clients, set <code>GATEWAY_MCP_TOOLSET=core</code> (stdio) or call <code>POST /mcp?toolset=core</code> (per request) to advertise only the 11 core tools in <code>tools/list</code> (<code>research_guide</code>, <code>research_health</code>, <code>research_search</code>, <code>research_fetch</code>, <code>research_fetch_batch</code>, <code>research_batch</code>, <code>research_extract</code>, <code>research_history</code>, <code>research_evidence_create</code>, <code>research_evidence_search</code>, <code>research_summarize</code>); <code>tools/call</code> always works for every tool. Each tool definition carries a humanized <code>title</code>, <code>annotations</code> (<code>readOnlyHint</code>/<code>idempotentHint</code> for GET tools, <code>openWorldHint: true</code>), and core tools append a compact <code>Output: …</code> shape hint to the description.</p>
 
 <h3>Option A — Remote Streamable HTTP (<code>POST /mcp</code>, zero local install)</h3>
 

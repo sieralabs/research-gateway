@@ -20,7 +20,7 @@ pub fn openapi_json() -> serde_json::Value {
         "info": {
             "title": "Research Gateway",
             "version": "0.2.0",
-            "description": "Research gateway for agents: web search, page fetch + evidence storage, advisory triage (OSV + CISA KEV), and LLM summaries (read-only, citations validated in code). Human-friendly quickstart: GET /docs (no auth). Agent guide (contents of docs/agent-guide.md): GET /v1/research/guide (no auth). Main limits: body 64 KiB (advisory/scan 2 MiB), markdown 20,000 characters, search limit max 50, evidence list max 50, summarize max 10 evidence items (2,000 characters/item), triage/draft max 10 findings, 20 monitors/workspace, scan max 100 packages, fetch cache TTL 24 hours, global search-provider rate 5/sec + 800/hour per endpoint. AIsa search (/v1/research/aisa/search): lookup only (no full extraction), per-agent cap of 50 lookups/day (UTC) ENFORCED, global rate 5/minute, settled cost per call reported in the response. Competitor profiles (/v1/research/extract): max 10 URLs per call, 40 fields, schema 20,000 characters, every field carries an evidence_id; /v1/research/profiles/compare compares 2-10 profiles. Rival watches (/v1/research/watch): max 100/workspace, interval 10m..90d, changes are stored once as evidence and served again with the same evidence_id."
+            "description": "Research gateway for agents: web search, page fetch + evidence storage, advisory triage (OSV + CISA KEV), and LLM summaries (read-only, citations validated in code). Human-friendly quickstart: GET /docs (no auth). Agent guide (contents of docs/agent-guide.md): GET /v1/research/guide (no auth). Search results are de-duplicated by canonical URL and each result carries an evidence_id when its light-evidence save succeeds. Fetch links default to 10 per page (filtered to usable http(s) page links, asset/badge hosts dropped, canonical-deduped) and truncated pages return a hint. MCP clients can request a small-context profile with GATEWAY_MCP_TOOLSET=core or POST /mcp?toolset=core (11 core tools; tools/list entries carry title, annotations, and output hints). Main limits: body 64 KiB (advisory/scan 2 MiB), markdown 20,000 characters, search limit max 50, evidence list max 50, summarize max 10 evidence items (2,000 characters/item), triage/draft max 10 findings, 20 monitors/workspace, scan max 100 packages, fetch cache TTL 24 hours, global search-provider rate 5/sec + 800/hour per endpoint. AIsa search (/v1/research/aisa/search): lookup only (no full extraction), per-agent cap of 50 lookups/day (UTC) ENFORCED, global rate 5/minute, settled cost per call reported in the response. Competitor profiles (/v1/research/extract): max 10 URLs per call, presets hackathon/project/company/summary or custom schema, 40 fields, schema 20,000 characters, every field carries an evidence_id; /v1/research/profiles/compare compares 2-10 profiles. Rival watches (/v1/research/watch): max 100/workspace, interval 10m..90d, changes are stored once as evidence and served again with the same evidence_id."
         },
         "servers": [
             { "url": "https://tool.sieralabs.com", "description": "live" },
@@ -84,7 +84,7 @@ pub fn openapi_json() -> serde_json::Value {
                 "post": {
                     "tags": ["mcp"],
                     "summary": "Stateless Streamable HTTP MCP endpoint (JSON-RPC 2.0: initialize, ping, tools/list, notifications/*, tools/call)",
-                    "description": "Dispatches MCP protocol methods and all 55 gateway tools in-process (max 2 MiB JSON-RPC body, 16 MiB response budget with batch compaction). Supports MCP revisions 2025-06-18, 2025-03-26 (default), and 2024-11-05. initialize, ping, tools/list, notifications/*, and tools/call research_health work without auth; /v1/research/* tool calls require Authorization: Bearer <key> or X-Api-Key: <key>.",
+                    "description": "Dispatches MCP protocol methods and all 56 gateway tools in-process (max 2 MiB JSON-RPC body, 16 MiB response budget with batch compaction). Supports MCP revisions 2025-06-18, 2025-03-26 (default), and 2024-11-05. tools/list entries carry title, annotations (readOnlyHint/idempotentHint for GET, openWorldHint), and compact output hints on the 11 core tools. Query ?toolset=core|full (or GATEWAY_MCP_TOOLSET) selects the tools advertised by tools/list; tools/call always resolves all 56 tools. initialize, ping, tools/list, notifications/*, and tools/call research_health work without auth; /v1/research/* tool calls require Authorization: Bearer <key> or X-Api-Key: <key>.",
                     "security": [ {}, { "bearerAuth": [] }, { "apiKeyHeader": [] } ],
                     "requestBody": {
                         "required": true,
@@ -144,7 +144,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/search": {
                 "post": {
                     "tags": ["research"],
-                    "summary": "Web search (search provider; results are automatically stored as lightweight evidence)",
+                    "summary": "Web search (search provider; results are de-duplicated by canonical URL, carry an evidence_id when saved as lightweight evidence, and are automatically stored as lightweight evidence)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SearchRequest" } } }
@@ -155,7 +155,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/fetch": {
                 "post": {
                     "tags": ["research"],
-                    "summary": "Fetch one page as markdown (24-hour cache, singleflight, Firecrawl fallback; full evidence is automatically stored)",
+                    "summary": "Fetch one page as markdown (24-hour cache, singleflight, Firecrawl fallback; full evidence is automatically stored; links default to 10 and are filtered/deduped; truncated pages return next_offset and hint)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FetchRequest" } } }
@@ -424,7 +424,7 @@ pub fn openapi_json() -> serde_json::Value {
             "/v1/research/extract": {
                 "post": {
                     "tags": ["profiles"],
-                    "summary": "Typed competitor-profile extraction for 1-10 URLs. Presets: hackathon, project, company; or profile=custom + schema (root type object, max 20,000 characters, max 40 fields). Each field carries the evidence_id of the source page capture (including empty fields: empty=true, not omitted). A URL that fails to fetch does not fail the call: one row with status=failed + all fields empty.",
+                    "summary": "Typed competitor-profile extraction for 1-10 URLs. Presets: hackathon, project, company, summary; or profile=custom + schema (root type object, max 20,000 characters, max 40 fields). Each field carries the evidence_id of the source page capture (including empty fields: empty=true, not omitted). A URL that fails to fetch does not fail the call: one row with status=failed + all fields empty.",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ExtractRequest" } } }
@@ -756,7 +756,7 @@ fn request_schemas() -> serde_json::Value {
             "properties": {
                 "url": { "type": "string", "description": "absolute http/https URL" },
                 "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "0 = force fresh (bypass cache, provider reads live via retrieval.max_age_hours=0); default (omitted) = cache up to the 24-hour TTL" },
-                "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 50, "description": "links returned per page as {url,text}; 0 = none" },
+                "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 10, "description": "links returned per page as {url,text}; default 10, 0 = none; image/badge/asset links are filtered out and links are canonical-deduped" },
                 "raw": { "type": "boolean", "default": false, "description": "true = direct credentialess GET; body is untouched UTF-8 text with target status and response headers, never markdown fences or HTML wrapping" },
                 "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "zero-based character offset; offset + max_chars must be at most 500000" },
                 "max_chars": { "type": "integer", "minimum": 1, "maximum": 500000, "default": 50000, "description": "characters returned in this response; larger windows can page beyond the default 50000" }
@@ -768,7 +768,7 @@ fn request_schemas() -> serde_json::Value {
             "properties": {
                 "urls": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 20, "description": "up to 10 URLs without a provider key, 20 with one; one dead URL never fails the batch" },
                 "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "same semantics as /v1/research/fetch" },
-                "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 50 },
+                "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 10, "description": "links returned per page as {url,text}; default 10, 0 = none; image/badge/asset links are filtered out and links are canonical-deduped" },
                 "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "shared zero-based character offset for every URL" },
                 "max_chars": { "type": "integer", "minimum": 1, "maximum": 500000, "default": 50000, "description": "shared character window for every URL" }
             }
@@ -789,7 +789,7 @@ fn request_schemas() -> serde_json::Value {
                             "site": { "type": "string" },
                             "sort": { "type": "string", "enum": ["relevance", "freshness"] },
                             "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400 },
-                            "links": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                            "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 10, "description": "links returned per page as {url,text}; default 10, 0 = none; image/badge/asset links are filtered out and links are canonical-deduped" },
                             "raw": { "type": "boolean" },
                             "offset": { "type": "integer", "minimum": 0, "description": "result offset for query items; character offset for URL items" },
                             "max_chars": { "type": "integer", "minimum": 1, "maximum": 500000 }
@@ -799,7 +799,7 @@ fn request_schemas() -> serde_json::Value {
                 "urls": { "type": "array", "items": { "type": "string" }, "description": "URL shorthand using the shared fetch defaults" },
                 "queries": { "type": "array", "items": { "type": "string" }, "description": "query shorthand using default search options; use items form to paginate a search" },
                 "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400 },
-                "links": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 10, "description": "links returned per page as {url,text}; default 10, 0 = none; image/badge/asset links are filtered out and links are canonical-deduped" },
                 "raw": { "type": "boolean", "default": false },
                 "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "shared fetch character offset; it does not apply to query shorthand" },
                 "max_chars": { "type": "integer", "minimum": 1, "maximum": 500000, "default": 50000 }
@@ -1041,7 +1041,8 @@ fn response_schemas_research() -> serde_json::Value {
                 "title": { "type": "string" },
                 "snippet": { "type": "string" },
                 "published_at": { "type": "string", "nullable": true, "description": "publication time when the provider knows it; always present, null when unknown" },
-                "acquired_at": { "type": "string", "description": "when the provider acquired its copy — the honest age of the snippet, and what indexed_after/indexed_before filter on" }
+                "acquired_at": { "type": "string", "description": "when the provider acquired its copy — the honest age of the snippet, and what indexed_after/indexed_before filter on" },
+                "evidence_id": { "type": "string", "description": "light evidence item saved for this search result (absent when it could not be saved)" }
             }
         },
         "SearchResponse": {
@@ -1095,11 +1096,12 @@ fn response_schemas_research() -> serde_json::Value {
                 "headers": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } }, "description": "target response headers for raw:true; lowercase names, separate values" },
                 "truncated": { "type": "boolean", "nullable": true },
                 "cached": { "type": "boolean" },
-                "links": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "text": { "type": "string" } } }, "description": "the page's own links as the provider reported them; the key is absent on cache hits, so a caller that needs links sends max_age_s: 0" },
+                "links": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "text": { "type": "string" } } }, "description": "the page's own links as the provider reported them (default 10; filtered to usable http(s) page links, asset/badge hosts dropped, canonical-deduped); the key is absent on cache hits, so a caller that needs links sends max_age_s: 0" },
                 "total_chars": { "type": "integer", "description": "page length before max_chars; equal to the markdown length when nothing was cut; absent on cache hits and incomplete raw reads" },
                 "offset": { "type": "integer" },
                 "max_chars": { "type": "integer" },
                 "next_offset": { "type": "integer", "description": "offset for the next page when truncated is true" },
+                "hint": { "type": "string", "description": "present when truncated=true: how to continue (offset=next_offset or research_extract with profile=summary)" },
                 "published_at": { "type": "string", "nullable": true, "description": "absent on cache hits" },
                 "evidence_id": { "type": "string", "description": "full evidence item stored automatically (absent when it could not be stored)" }
             }
@@ -1118,11 +1120,12 @@ fn response_schemas_research() -> serde_json::Value {
                 "headers": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } }, "description": "target response headers for raw:true; lowercase names, separate values" },
                 "truncated": { "type": "boolean", "nullable": true },
                 "cached": { "type": "boolean" },
-                "links": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "text": { "type": "string" } } }, "description": "the page's own links as the provider reported them; the key is absent on cache hits, so a caller that needs links sends max_age_s: 0" },
+                "links": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "text": { "type": "string" } } }, "description": "the page's own links as the provider reported them (default 10; filtered to usable http(s) page links, asset/badge hosts dropped, canonical-deduped); the key is absent on cache hits, so a caller that needs links sends max_age_s: 0" },
                 "total_chars": { "type": "integer", "description": "page length before max_chars; equal to the markdown length when nothing was cut; absent on cache hits and incomplete raw reads" },
                 "offset": { "type": "integer" },
                 "max_chars": { "type": "integer" },
                 "next_offset": { "type": "integer", "description": "offset for the next page when truncated is true" },
+                "hint": { "type": "string", "description": "present when truncated=true: how to continue (offset=next_offset or research_extract with profile=summary)" },
                 "published_at": { "type": "string", "nullable": true, "description": "absent on cache hits" },
                 "evidence_id": { "type": "string", "description": "full evidence item stored automatically (absent when it could not be stored)" },
                 "request_id": { "type": "string", "format": "uuid" }
@@ -1973,8 +1976,8 @@ fn response_schemas_compare() -> serde_json::Value {
                 },
                 "profile": {
                     "type": "string",
-                    "enum": ["hackathon", "project", "company", "custom"],
-                    "description": "field preset; required unless the caller directly sends schema"
+                    "enum": ["hackathon", "project", "company", "summary", "custom"],
+                    "description": "field preset (hackathon, project, company, summary) or 'custom'; required unless the caller directly sends schema"
                 },
                 "schema": {
                     "type": "object",
