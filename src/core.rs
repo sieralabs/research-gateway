@@ -99,6 +99,10 @@ pub struct SearchResult {
     /// snippet, and what `indexed_after` / `indexed_before` filter on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acquired_at: Option<String>,
+    /// Light evidence row saved for this result (url + title + snippet +
+    /// published_at); absent when it could not be saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,7 +129,7 @@ pub struct FetchRequest {
     /// 86400 are rejected (the cache never holds anything older anyway).
     #[serde(default)]
     pub max_age_s: Option<u64>,
-    /// Most links to return per page (1..=1000). Absent = 50 (the
+    /// Most links to return per page (1..=1000). Absent = 10 (the
     /// provider charges nothing for them). 0 = no links. Ignored when
     /// `raw` is true because a raw response is not rewritten as markdown.
     #[serde(default)]
@@ -272,6 +276,12 @@ pub struct BatchOutcome {
     pub results: Vec<BatchItemOutcome>,
 }
 
+pub(crate) const FETCH_TRUNCATED_HINT: &str = "Content truncated: continue with offset=next_offset (see Link header rel=next), or call research_extract with profile=summary for key facts.";
+
+fn truncation_hint(truncated: Option<bool>) -> Option<String> {
+    (truncated == Some(true)).then(|| FETCH_TRUNCATED_HINT.to_string())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FetchOutcome {
     pub provider: String,
@@ -319,6 +329,9 @@ pub struct FetchOutcome {
     /// Convenience offset for the next page when `truncated` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<u64>,
+    /// Actionable continuation hint when `truncated` is true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     /// The evidence row this fetch saved (or the existing row the
     /// content deduplicated to) in the CALLER's workspace — so every
     /// fetch result is immediately citable. None only when no evidence
@@ -805,6 +818,202 @@ pub(crate) fn parse_http_url(raw: &str) -> Option<ParsedUrl> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Canonical URL key + link shaping (search dedupe and fetch links)
+// ---------------------------------------------------------------------------
+
+/// Query parameters dropped from canonical URL keys (key names compared
+/// case-insensitively). `utm_*` is dropped by prefix as well. Kept in one
+/// place so the list is easy to tune.
+pub(crate) const URL_TRACKING_PARAMS: &[&str] = &[
+    "gclid", "fbclid", "msclkid", "dclid", "ref", "ref_src", "mc_cid", "mc_eid", "_hsenc", "_hsmi",
+    "igshid",
+];
+
+pub(crate) const FETCH_LINK_ASSET_EXTENSIONS: &[&str] = &[
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp", ".avif", ".woff", ".woff2",
+    ".css", ".js",
+];
+
+pub(crate) const FETCH_LINK_BADGE_HOSTS: &[&str] = &[
+    "img.shields.io",
+    "shields.io",
+    "badgen.net",
+    "badge.fury.io",
+    "camo.githubusercontent.com",
+    "github.githubassets.com",
+];
+
+/// Split `host[:port]` (IPv6 brackets supported), returning the host and an
+/// explicit all-digit port when present.
+fn split_host_port(hostport: &str) -> (&str, Option<&str>) {
+    if hostport.starts_with('[') {
+        if let Some((host, after)) = hostport.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+            // `host` includes the opening `[`; the closing `]` is one byte
+            // after it.
+            return (&hostport[..host.len() + 1], port);
+        }
+    }
+    match hostport.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, Some(port))
+        }
+        _ => (hostport, None),
+    }
+}
+
+/// Canonical identity of an absolute http(s) URL for de-duplication.
+/// Returns the trimmed input unchanged when it is not an absolute http(s) URL.
+///
+/// Key format: `<host>[:<port>]/<path>[?<sorted-query>]`. The scheme is
+/// omitted so http/https collapse; `www.`, default ports, fragments,
+/// trailing slashes, tracking query parameters and query parameter order are
+/// normalized away. Path case and percent-encoding are preserved.
+pub(crate) fn canonical_url_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_string();
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return trimmed.to_string();
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let (host_raw, port) = split_host_port(hostport);
+    if host_raw.is_empty() {
+        return trimmed.to_string();
+    }
+    let host_lower = host_raw.to_ascii_lowercase();
+    let host_trimmed = host_lower.strip_prefix("www.").unwrap_or(&host_lower);
+    if host_trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let mut host = host_trimmed.to_string();
+    let port_suffix = match port {
+        Some(p) if (scheme == "http" && p == "80") || (scheme == "https" && p == "443") => {
+            String::new()
+        }
+        Some(p) => format!(":{}", p),
+        None => String::new(),
+    };
+    let after_authority = &rest[authority_end..];
+    let without_fragment = after_authority.split('#').next().unwrap_or("");
+    let (path_raw, query_raw) = match without_fragment.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (without_fragment, None),
+    };
+    let mut path = if path_raw.is_empty() {
+        "/".to_string()
+    } else {
+        path_raw.to_string()
+    };
+    while path.len() > 1 && path.ends_with('/') {
+        path.pop();
+    }
+    // raw.githubusercontent.com/<owner>/<repo>/<ref>/<rest...> is the raw
+    // form of github.com/<owner>/<repo>/blob/<ref>/<rest...>.
+    if host == "raw.githubusercontent.com" {
+        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        if segments.len() >= 4
+            && segments[..3].iter().all(|s| !s.is_empty())
+            && segments[3..].iter().any(|s| !s.is_empty())
+        {
+            host = "github.com".to_string();
+            path = format!(
+                "/{}/{}/blob/{}/{}",
+                segments[0],
+                segments[1],
+                segments[2],
+                segments[3..].join("/")
+            );
+        }
+    }
+    let mut query = String::new();
+    if let Some(query_raw) = query_raw {
+        let mut segments: Vec<(String, &str)> = Vec::new();
+        for segment in query_raw.split('&').filter(|s| !s.is_empty()) {
+            let (key_raw, _) = segment.split_once('=').unwrap_or((segment, ""));
+            let key = key_raw.to_ascii_lowercase();
+            if key.starts_with("utm_") || URL_TRACKING_PARAMS.contains(&key.as_str()) {
+                continue;
+            }
+            segments.push((key, segment));
+        }
+        // Stable sort: repeated keys keep their original relative order, so
+        // ?sort=price&sort=date never collapses into ?sort=date&sort=price.
+        segments.sort_by(|a, b| a.0.cmp(&b.0));
+        if !segments.is_empty() {
+            query.push('?');
+            query.push_str(
+                &segments
+                    .iter()
+                    .map(|(_, segment)| *segment)
+                    .collect::<Vec<_>>()
+                    .join("&"),
+            );
+        }
+    }
+    format!("{}{}{}{}", host, port_suffix, path, query)
+}
+
+/// Keep only usable page links: http(s) only, no asset/badge links,
+/// canonical-deduped (first wins), capped to the requested count.
+pub(crate) fn shape_fetch_links(links: Vec<FetchLink>, requested: Option<u32>) -> Vec<FetchLink> {
+    let Some(cap) = requested.map(|n| n as usize) else {
+        return Vec::new();
+    };
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut shaped = Vec::new();
+    for mut link in links {
+        let url = link.url.trim();
+        if url.is_empty() {
+            continue;
+        }
+        let Some((scheme, rest)) = url.split_once("://") else {
+            continue;
+        };
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            continue;
+        }
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let hostport = authority.rsplit('@').next().unwrap_or(authority);
+        let (host_raw, _) = split_host_port(hostport);
+        let host_lower = host_raw.to_ascii_lowercase();
+        let badge_host = host_lower.strip_prefix("www.").unwrap_or(&host_lower);
+        if FETCH_LINK_BADGE_HOSTS.contains(&badge_host) {
+            continue;
+        }
+        let path = &rest[authority_end..];
+        let path_end = path.find(['?', '#']).unwrap_or(path.len());
+        let path_lower = path[..path_end].to_ascii_lowercase();
+        if FETCH_LINK_ASSET_EXTENSIONS
+            .iter()
+            .any(|ext| path_lower.ends_with(ext))
+        {
+            continue;
+        }
+        let key = canonical_url_key(url);
+        if !seen.insert(key) {
+            continue;
+        }
+        link.url = url.to_string();
+        shaped.push(link);
+        if shaped.len() >= cap {
+            break;
+        }
+    }
+    shaped
+}
+
 /// True when the IP is private / loopback / link-local (SSRF guard).
 /// Covers 10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, ::1, fe80::/10.
 fn ip_is_private(ip: std::net::IpAddr) -> bool {
@@ -1063,12 +1272,12 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
     match deps.search.search_public(&body).await {
         UpstreamOutcome::Ok(items) => {
             deps.metrics.record_provider(ROUTE_SEARCH, "search-public");
-            let (results, next_offset) =
+            let (mut results, next_offset) =
                 shape_search_page_for_request(items, req, freshness_sort, limit);
             // Each search result is saved as LIGHT evidence (url, title,
             // snippet, published_at; no full fetch of the page — Fable's
             // auto-fetch ban).
-            save_search_evidence(deps, &results);
+            save_search_evidence(deps, &mut results);
             Ok(SearchOutcome {
                 provider: "search-public".into(),
                 results,
@@ -1095,10 +1304,10 @@ pub async fn search(deps: &Deps<'_>, req: &SearchRequest) -> Result<SearchOutcom
             match deps.search.search_keyed(&body).await {
                 UpstreamOutcome::Ok(items) => {
                     deps.metrics.record_provider(ROUTE_SEARCH, "search-keyed");
-                    let (results, next_offset) =
+                    let (mut results, next_offset) =
                         shape_search_page_for_request(items, req, freshness_sort, limit);
                     // Light evidence for keyed results too (no auto-fetch).
-                    save_search_evidence(deps, &results);
+                    save_search_evidence(deps, &mut results);
                     Ok(SearchOutcome {
                         provider: "search-keyed".into(),
                         results,
@@ -1125,6 +1334,7 @@ fn map_search_items(items: Vec<crate::upstream::ProviderSearchItem>) -> Vec<Sear
             snippet: i.snippet,
             published_at: i.published_at.filter(|s| !s.is_empty()),
             acquired_at: i.acquired_at.filter(|s| !s.is_empty()),
+            evidence_id: None,
         })
         .collect()
 }
@@ -1162,7 +1372,33 @@ fn shape_search_results(
     if freshness_sort {
         sort_results_by_freshness(&mut results);
     }
-    results
+    dedupe_search_results(results)
+}
+
+/// Collapse search results that share a canonical URL key. Iterates in the
+/// final response order and keeps the first (highest-ranked, or newest-first
+/// on a freshness sort) occurrence; fills a missing `published_at` /
+/// `acquired_at` on the kept row from dropped duplicates. The kept row's
+/// `url`, `title`, `snippet` and `evidence_id` are untouched.
+fn dedupe_search_results(results: Vec<SearchResult>) -> Vec<SearchResult> {
+    let mut kept: Vec<SearchResult> = Vec::with_capacity(results.len());
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for result in results {
+        let key = canonical_url_key(&result.url);
+        if let Some(&index) = seen.get(&key) {
+            let existing = &mut kept[index];
+            if existing.published_at.is_none() {
+                existing.published_at = result.published_at;
+            }
+            if existing.acquired_at.is_none() {
+                existing.acquired_at = result.acquired_at;
+            }
+        } else {
+            seen.insert(key, kept.len());
+            kept.push(result);
+        }
+    }
+    kept
 }
 
 /// Failure when only the public endpoint was tried (no key configured).
@@ -1462,7 +1698,12 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn page_as_outcome(page: Page, url: String, window: FetchWindow) -> FetchOutcome {
+fn page_as_outcome(
+    page: Page,
+    url: String,
+    window: FetchWindow,
+    links_requested: Option<u32>,
+) -> FetchOutcome {
     let Page {
         provider,
         final_url,
@@ -1484,15 +1725,16 @@ fn page_as_outcome(page: Page, url: String, window: FetchWindow) -> FetchOutcome
         window.max_chars,
         upstream_may_have_more,
     );
+    let truncated = Some(more);
     FetchOutcome {
         provider,
         url,
         final_url,
         title,
         markdown,
-        truncated: Some(more),
+        truncated,
         cached: false,
-        links,
+        links: shape_fetch_links(links, links_requested),
         total_chars,
         published_at,
         status: None,
@@ -1501,6 +1743,7 @@ fn page_as_outcome(page: Page, url: String, window: FetchWindow) -> FetchOutcome
         offset: window.offset,
         max_chars: window.max_chars,
         next_offset: continuation_offset(window.offset, window_len, more),
+        hint: truncation_hint(truncated),
         evidence_id: None, // set by fetch() after the evidence save
         fetched_at: now_secs(),
         served_at: 0, // stamped by fetch() at response time
@@ -1682,6 +1925,7 @@ async fn fetch_raw_uncached(
         offset: window.offset,
         max_chars: window.max_chars,
         next_offset: continuation_offset(window.offset, window_len, more),
+        hint: truncation_hint(Some(more)),
         evidence_id: None,
         fetched_at: now_secs(),
         served_at: 0,
@@ -1776,6 +2020,7 @@ pub async fn fetch(deps: &Deps<'_>, req: &FetchRequest) -> Result<FetchOutcome, 
                 offset: window.offset,
                 max_chars: window.max_chars,
                 next_offset,
+                hint: truncation_hint(hit.truncated),
                 evidence_id,
                 fetched_at: hit.fetched_at,
                 served_at: now_secs(),
@@ -1941,7 +2186,7 @@ async fn fetch_uncached(
 
     if adequate {
         let page = page.expect("adequate implies a page");
-        let outcome = page_as_outcome(page, url, window);
+        let outcome = page_as_outcome(page, url, window, links);
         deps.metrics.record_provider(ROUTE_FETCH, &outcome.provider);
         if use_cache {
             cache_page(deps, &hash, &outcome);
@@ -1969,7 +2214,7 @@ async fn fetch_uncached(
         // failure.
         return match page {
             Some(page) => {
-                let outcome = page_as_outcome(page, url, window);
+                let outcome = page_as_outcome(page, url, window, links);
                 deps.metrics.record_provider(ROUTE_FETCH, &outcome.provider);
                 if use_cache {
                     cache_page(deps, &hash, &outcome);
@@ -2050,6 +2295,7 @@ async fn fetch_uncached(
                 offset: window.offset,
                 max_chars: window.max_chars,
                 next_offset: continuation_offset(window.offset, window_len, truncated),
+                hint: truncation_hint(Some(truncated)),
                 evidence_id: None, // set by fetch() after the evidence save
                 fetched_at: now_secs(),
                 served_at: 0, // stamped by fetch() at response time
@@ -2076,7 +2322,7 @@ async fn fetch_uncached(
             // produced (as-is, cached), or surface the combined failure.
             match page {
                 Some(page) => {
-                    let outcome = page_as_outcome(page, url, window);
+                    let outcome = page_as_outcome(page, url, window, links);
                     deps.metrics.record_provider(ROUTE_FETCH, &outcome.provider);
                     if use_cache {
                         cache_page(deps, &hash, &outcome);
@@ -2278,6 +2524,7 @@ pub async fn fetch_batch(
                         offset: 0,
                         max_chars: MAX_MARKDOWN_CHARS as u32,
                         next_offset,
+                        hint: truncation_hint(hit.truncated),
                         evidence_id,
                         fetched_at: hit.fetched_at,
                         served_at: now_secs(),
@@ -2429,7 +2676,7 @@ pub async fn fetch_batch(
             continue;
         };
         let hash = Store::url_hash(&url);
-        let mut outcome = page_as_outcome(page, url.clone(), batch_window);
+        let mut outcome = page_as_outcome(page, url.clone(), batch_window, links);
         deps.metrics.record_provider(ROUTE_FETCH, &outcome.provider);
         if use_cache {
             cache_page(deps, &hash, &outcome);
@@ -2812,10 +3059,10 @@ pub(crate) fn light_content_input(url: &str, title: &str, snippet: &str) -> Stri
 /// Save every search result as LIGHT evidence (url, title, snippet,
 /// published_at — no full fetch of the page, per the Fable auto-fetch
 /// ban). Best-effort: a failure never fails the search response.
-fn save_search_evidence(deps: &Deps<'_>, results: &[SearchResult]) {
+fn save_search_evidence(deps: &Deps<'_>, results: &mut [SearchResult]) {
     for r in results {
         let input = light_content_input(&r.url, &r.title, &r.snippet);
-        if let Err(e) = deps.store.evidence_put(
+        match deps.store.evidence_put(
             deps.agent,
             &input,
             &r.url,
@@ -2827,7 +3074,10 @@ fn save_search_evidence(deps: &Deps<'_>, results: &[SearchResult]) {
             "",
             None, // light rows carry no capture (nothing was fetched)
         ) {
-            tracing::warn!(event = "evidence_save_failed", error = %e, "evidence");
+            Ok(id) => r.evidence_id = Some(id),
+            Err(e) => {
+                tracing::warn!(event = "evidence_save_failed", error = %e, "evidence");
+            }
         }
     }
 }
@@ -4622,6 +4872,7 @@ mod tests {
                 snippet: String::new(),
                 published_at: Some("2025-01-01T00:00:00Z".into()),
                 acquired_at: None,
+                evidence_id: None,
             },
             SearchResult {
                 url: "https://example.com/undated".into(),
@@ -4629,6 +4880,7 @@ mod tests {
                 snippet: String::new(),
                 published_at: None,
                 acquired_at: None,
+                evidence_id: None,
             },
             SearchResult {
                 url: "https://example.com/new".into(),
@@ -4636,6 +4888,7 @@ mod tests {
                 snippet: String::new(),
                 published_at: Some("2026-01-01T00:00:00Z".into()),
                 acquired_at: None,
+                evidence_id: None,
             },
         ];
         sort_results_by_freshness(&mut results);
@@ -4660,6 +4913,7 @@ mod tests {
                 // 10:00 UTC, although its wall-clock hour is larger.
                 published_at: Some("2025-01-01T12:00:00+02:00".into()),
                 acquired_at: None,
+                evidence_id: None,
             },
             SearchResult {
                 url: "https://example.com/malformed".into(),
@@ -4667,6 +4921,7 @@ mod tests {
                 snippet: String::new(),
                 published_at: Some("not-a-date".into()),
                 acquired_at: None,
+                evidence_id: None,
             },
             SearchResult {
                 url: "https://example.com/utc".into(),
@@ -4674,6 +4929,7 @@ mod tests {
                 snippet: String::new(),
                 published_at: Some("2025-01-01T11:30:00Z".into()),
                 acquired_at: None,
+                evidence_id: None,
             },
         ];
         sort_results_by_freshness(&mut results);
@@ -4715,6 +4971,521 @@ mod tests {
             "https://evil-example.com/list/cs.AI",
             "arxiv.org/list/cs.AI"
         ));
+    }
+
+    fn link(url: &str, text: &str) -> FetchLink {
+        FetchLink {
+            url: url.to_string(),
+            text: text.to_string(),
+        }
+    }
+
+    fn search_item(url: &str, title: &str) -> crate::upstream::ProviderSearchItem {
+        crate::upstream::ProviderSearchItem {
+            title: title.to_string(),
+            url: url.to_string(),
+            snippet: format!("snippet for {title}"),
+            published_at: None,
+            acquired_at: None,
+        }
+    }
+
+    /// Spawn a loopback HTTP mock that records each request body and
+    /// replies with a fixed response body. Returns (base_url, bodies).
+    async fn spawn_http_mock(
+        response_body: String,
+        content_type: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut body_start = None;
+                loop {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let start = pos + 4;
+                        body_start = Some(start);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        let content_length = head.lines().find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        });
+                        if let Some(len) = content_length {
+                            if buf.len() < start + len {
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if let Some(start) = body_start {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[start..]).to_string());
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (format!("http://{}", addr), requests)
+    }
+
+    #[test]
+    fn fetch_links_default_is_ten() {
+        assert_eq!(crate::upstream::FETCH_LINKS_PER_PAGE, 10);
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_links_above_one_thousand() {
+        let h = TestHarness::new("linkcap");
+        let deps = h.deps();
+        let req = FetchRequest {
+            url: "https://example.com/x".into(),
+            max_age_s: None,
+            links: Some(1_001),
+            raw: false,
+            offset: 0,
+            max_chars: None,
+        };
+        match fetch(&deps, &req).await {
+            Err(CoreError::BadInput(m)) => assert_eq!(m, "links must be between 0 and 1000"),
+            other => panic!("expected BadInput, got {:?}", other.map(|o| o.provider)),
+        }
+    }
+
+    #[test]
+    fn shape_fetch_links_filters_assets_badges_and_non_http() {
+        let links = vec![
+            link("", "empty"),
+            link("   ", "blank"),
+            link("/relative/path", "relative"),
+            link("ftp://example.com/file", "ftp"),
+            link("mailto:a@example.com", "mail"),
+            link("https://example.com/image.PNG", "upper ext"),
+            link("https://example.com/theme/site.CSS", "css"),
+            link("https://example.com/logo.svg", "svg"),
+            link("https://example.com/app.js", "js"),
+            link("https://example.com/font.woff2", "font"),
+            link("https://img.shields.io/badge/x", "shields img"),
+            link("https://shields.io/badge/x", "shields"),
+            link("http://www.shields.io/badge/x", "www shields"),
+            link("https://badgen.net/badge/x", "badgen"),
+            link("https://badge.fury.io/js/x", "fury"),
+            link("https://camo.githubusercontent.com/abc", "camo"),
+            link("https://github.githubassets.com/favicons/x.png", "assets"),
+            link("https://example.com/page.html", "html kept"),
+            link("https://example.com/doc.pdf", "pdf kept"),
+            link("https://example.com/file?file=a.png", "query png kept"),
+            link("HTTPS://Example.com/upper", "upper scheme"),
+        ];
+        let shaped = shape_fetch_links(links, Some(100));
+        let urls: Vec<&str> = shaped.iter().map(|l| l.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/page.html",
+                "https://example.com/doc.pdf",
+                "https://example.com/file?file=a.png",
+                "HTTPS://Example.com/upper",
+            ]
+        );
+    }
+
+    #[test]
+    fn shape_fetch_links_dedupes_canonically_and_caps() {
+        let links = vec![
+            link("https://example.com/a/?utm_source=x", "first A"),
+            link("http://www.example.com/a", "duplicate A"),
+            link("https://example.com/b", "B"),
+            link("https://example.com/c", "C"),
+        ];
+        let shaped = shape_fetch_links(links.clone(), Some(2));
+        assert_eq!(shaped.len(), 2);
+        assert_eq!(shaped[0].url, "https://example.com/a/?utm_source=x");
+        assert_eq!(shaped[0].text, "first A");
+        assert_eq!(shaped[1].url, "https://example.com/b");
+        assert!(shape_fetch_links(links.clone(), Some(0)).is_empty());
+        assert!(shape_fetch_links(links.clone(), None).is_empty());
+        assert_eq!(shape_fetch_links(links, Some(10)).len(), 3);
+    }
+
+    #[test]
+    fn canonical_url_key_collapses_equivalent_urls() {
+        let cases = [
+            (
+                "http://www.Example.com:80/a/?utm_source=x&b=2&a=1#top",
+                "example.com/a?a=1&b=2",
+            ),
+            ("https://example.com/a?a=1&b=2", "example.com/a?a=1&b=2"),
+            ("https://example.com/", "example.com/"),
+            ("https://example.com", "example.com/"),
+            (
+                "https://raw.githubusercontent.com/o/r/main/docs/x.md",
+                "github.com/o/r/blob/main/docs/x.md",
+            ),
+            (
+                "https://github.com/o/r/blob/main/docs/x.md",
+                "github.com/o/r/blob/main/docs/x.md",
+            ),
+            ("https://example.com/a///", "example.com/a"),
+            ("http://example.com:8080/a", "example.com:8080/a"),
+            ("https://example.com:443/a", "example.com/a"),
+            ("https://user@example.com/a", "example.com/a"),
+            ("https://example.com/a#frag", "example.com/a"),
+            (
+                "https://example.com/a?gclid=1&fbclid=2&msclkid=3&dclid=4&ref=5&ref_src=6&mc_cid=7&mc_eid=8&_hsenc=9&_hsmi=10&igshid=11&utm_medium=x&keep=1",
+                "example.com/a?keep=1",
+            ),
+            ("https://example.com/a?b=2&a=1", "example.com/a?a=1&b=2"),
+            (
+                "https://example.com/a?sort=price&sort=date",
+                "example.com/a?sort=price&sort=date",
+            ),
+            ("https://example.com/a?flag&a=1", "example.com/a?a=1&flag"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(canonical_url_key(raw), expected, "key for {raw}");
+        }
+    }
+
+    #[test]
+    fn canonical_url_key_keeps_distinctions() {
+        assert_ne!(
+            canonical_url_key("https://example.com/A"),
+            canonical_url_key("https://example.com/a")
+        );
+        assert_ne!(
+            canonical_url_key("https://example.com/a?sort=price&sort=date"),
+            canonical_url_key("https://example.com/a?sort=date&sort=price")
+        );
+        assert_ne!(
+            canonical_url_key("http://example.com:8080/a"),
+            canonical_url_key("http://example.com/a")
+        );
+        assert_ne!(
+            canonical_url_key("https://example.com/a?x=1"),
+            canonical_url_key("https://example.com/a?x=2")
+        );
+        assert_eq!(canonical_url_key("  not a url  "), "not a url");
+        assert_eq!(
+            canonical_url_key("mailto:a@example.com"),
+            "mailto:a@example.com"
+        );
+        assert_eq!(
+            canonical_url_key("https://example.com/a%20b"),
+            "example.com/a%20b"
+        );
+        assert_eq!(
+            canonical_url_key("https://raw.githubusercontent.com/o/r/main"),
+            "raw.githubusercontent.com/o/r/main"
+        );
+        assert_eq!(
+            canonical_url_key("https://example.com/a//b"),
+            "example.com/a//b"
+        );
+        assert_eq!(canonical_url_key("http://[::1]:8080/a"), "[::1]:8080/a");
+    }
+
+    #[test]
+    fn search_dedupe_keeps_first_and_backfills_timestamps() {
+        let items = vec![
+            search_item("https://example.com/a?utm_source=1", "First A"),
+            {
+                let mut dup = search_item("http://www.example.com/a/", "Duplicate A");
+                dup.snippet = "duplicate".into();
+                dup.published_at = Some("2026-01-01".into());
+                dup.acquired_at = Some("2026-01-02".into());
+                dup
+            },
+            search_item("https://example.com/b", "B"),
+            {
+                let mut again = search_item("https://example.com/a", "A again");
+                again.published_at = Some("2026-02-01".into());
+                again.acquired_at = Some("2026-02-02".into());
+                again
+            },
+        ];
+        let shaped = shape_search_results(items, None, false);
+        assert_eq!(shaped.len(), 2);
+        assert_eq!(shaped[0].url, "https://example.com/a?utm_source=1");
+        assert_eq!(shaped[0].title, "First A");
+        assert_eq!(shaped[0].snippet, "snippet for First A");
+        assert_eq!(shaped[0].published_at.as_deref(), Some("2026-01-01"));
+        assert_eq!(shaped[0].acquired_at.as_deref(), Some("2026-01-02"));
+        assert_eq!(shaped[1].title, "B");
+        assert!(shaped.iter().all(|r| r.evidence_id.is_none()));
+    }
+
+    #[test]
+    fn search_dedupe_does_not_overwrite_kept_timestamps() {
+        let mut first = search_item("https://example.com/x", "First");
+        first.published_at = Some("2026-01-01".into());
+        first.acquired_at = Some("2026-01-02".into());
+        let mut dup = search_item("https://example.com/x?utm_source=1", "Duplicate");
+        dup.published_at = Some("2027-01-01".into());
+        dup.acquired_at = Some("2027-01-02".into());
+        let shaped = shape_search_results(vec![first, dup], None, false);
+        assert_eq!(shaped.len(), 1);
+        assert_eq!(shaped[0].title, "First");
+        assert_eq!(shaped[0].published_at.as_deref(), Some("2026-01-01"));
+        assert_eq!(shaped[0].acquired_at.as_deref(), Some("2026-01-02"));
+    }
+
+    #[test]
+    fn search_dedupe_runs_after_freshness_sort_and_keeps_site_filter() {
+        let mut old = search_item("http://www.example.com/a", "old duplicate");
+        old.published_at = Some("2025-01-01".into());
+        let mut newest = search_item("https://example.com/a", "newest");
+        newest.published_at = Some("2026-01-01".into());
+        let other = search_item("https://docs.example.com/b", "other page");
+        let shaped = shape_search_results(vec![old, newest, other], Some("example.com"), true);
+        assert_eq!(shaped.len(), 2);
+        assert_eq!(shaped[0].title, "newest");
+        assert_eq!(shaped[0].url, "https://example.com/a");
+        assert_eq!(shaped[1].url, "https://docs.example.com/b");
+    }
+
+    #[test]
+    fn search_dedupe_before_pagination_never_hides_distinct_results() {
+        let items = || {
+            vec![
+                search_item("https://example.com/a", "A"),
+                search_item("http://www.example.com/a/?utm_source=1", "A duplicate"),
+                search_item("https://example.com/b", "B"),
+                search_item("https://example.com/c", "C"),
+            ]
+        };
+        let req = |offset: u64, limit: u32| SearchRequest {
+            query: "q".into(),
+            limit: Some(limit),
+            offset,
+            ..Default::default()
+        };
+        let (page, next) = shape_search_page_for_request(items(), &req(0, 1), false, 1);
+        assert_eq!(
+            page.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(),
+            vec!["https://example.com/a"]
+        );
+        assert_eq!(next, Some(1));
+        let (page, next) = shape_search_page_for_request(items(), &req(1, 1), false, 1);
+        assert_eq!(page[0].url, "https://example.com/b");
+        assert_eq!(next, Some(2));
+        let (page, next) = shape_search_page_for_request(items(), &req(2, 1), false, 1);
+        assert_eq!(page[0].url, "https://example.com/c");
+        assert_eq!(next, None);
+
+        let (page, next) = shape_search_page_for_request(items(), &req(0, 2), false, 2);
+        assert_eq!(
+            page.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(),
+            vec!["https://example.com/a", "https://example.com/b"]
+        );
+        assert_eq!(next, Some(2));
+        let (page, next) = shape_search_page_for_request(items(), &req(2, 2), false, 2);
+        assert_eq!(page[0].url, "https://example.com/c");
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn search_result_evidence_id_is_omitted_when_absent() {
+        let result = SearchResult {
+            url: "https://example.com/x".into(),
+            title: "X".into(),
+            snippet: "s".into(),
+            published_at: None,
+            acquired_at: None,
+            evidence_id: None,
+        };
+        let json = serde_json::to_value(&result).unwrap();
+        assert!(json.get("evidence_id").is_none());
+        assert_eq!(json.get("published_at"), Some(&serde_json::Value::Null));
+        let result = SearchResult {
+            evidence_id: Some("ev_123".into()),
+            ..result
+        };
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["evidence_id"], "ev_123");
+    }
+
+    #[tokio::test]
+    async fn search_evidence_save_failure_leaves_evidence_id_none() {
+        let h = TestHarness::new("light-fail");
+        let path =
+            std::env::temp_dir().join(format!("rgw-core-light-fail-{}.db", std::process::id()));
+        {
+            let other = rusqlite::Connection::open(&path).unwrap();
+            other.execute_batch("DROP TABLE evidence").unwrap();
+        }
+        let mut results = vec![SearchResult {
+            url: "https://example.com/fail".into(),
+            title: "Fail".into(),
+            snippet: "save fails".into(),
+            published_at: None,
+            acquired_at: None,
+            evidence_id: None,
+        }];
+        let deps = h.deps();
+        save_search_evidence(&deps, &mut results);
+        assert!(results[0].evidence_id.is_none());
+    }
+
+    #[test]
+    fn truncation_hint_only_for_truncated() {
+        assert_eq!(
+            truncation_hint(Some(true)).as_deref(),
+            Some(FETCH_TRUNCATED_HINT)
+        );
+        assert_eq!(truncation_hint(Some(false)), None);
+        assert_eq!(truncation_hint(None), None);
+    }
+
+    #[test]
+    fn page_as_outcome_sets_hint_only_when_truncated_and_serializes() {
+        let window = FetchWindow {
+            offset: 0,
+            max_chars: MAX_MARKDOWN_CHARS as u32,
+            capture_chars: MAX_MARKDOWN_CHARS as u32,
+        };
+        let page = Page {
+            provider: "search-public".into(),
+            final_url: None,
+            title: None,
+            content: "x".repeat(10),
+            truncated: true,
+            total_chars: Some(10),
+            published_at: None,
+            links: vec![
+                link("https://example.com/a", "A"),
+                link("https://example.com/a.png", "image"),
+            ],
+        };
+        let outcome = page_as_outcome(page, "https://example.com".into(), window, Some(10));
+        assert_eq!(outcome.truncated, Some(true));
+        assert_eq!(outcome.hint.as_deref(), Some(FETCH_TRUNCATED_HINT));
+        assert_eq!(outcome.links.len(), 1);
+        let json = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(json["hint"], FETCH_TRUNCATED_HINT);
+
+        let complete = Page {
+            provider: "search-public".into(),
+            final_url: None,
+            title: None,
+            content: "x".repeat(10),
+            truncated: false,
+            total_chars: Some(10),
+            published_at: None,
+            links: Vec::new(),
+        };
+        let outcome = page_as_outcome(complete, "https://example.com".into(), window, None);
+        assert_eq!(outcome.truncated, Some(false));
+        assert!(outcome.hint.is_none());
+        let json = serde_json::to_value(&outcome).unwrap();
+        assert!(json.get("hint").is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_resolves_links_default_filtering_and_zero() {
+        let content = "page body long enough to be adequate for the fetch pipeline check without any fallback being needed at all, padded to more than two hundred characters so the provider content is considered adequate and the mock page is returned as-is by the core fetch flow.";
+        let total_chars = content.chars().count();
+        let response = serde_json::json!({
+            "results": [{
+                "url": "https://example.com/page",
+                "title": "Page",
+                "content": content,
+                "total_chars": total_chars,
+                "links": [
+                    {"url": "https://example.com/a?utm_source=x", "text": "A"},
+                    {"url": "http://www.example.com/a", "text": "A dup"},
+                    {"url": "https://example.com/logo.png", "text": "logo"},
+                    {"url": "https://example.com/b", "text": "B"}
+                ]
+            }]
+        })
+        .to_string();
+        let (base, requests) = spawn_http_mock(response, "application/json").await;
+        let h = TestHarness::new("links-fetch");
+        let search = SearchProviderClient::new(base, String::new(), String::new());
+        let deps = Deps {
+            search: &search,
+            firecrawl: &h.firecrawl,
+            direct: &h.direct,
+            store: &h.store,
+            limits: &h.limits,
+            metrics: &h.metrics,
+            singleflight: &h.flight,
+            agent: "tester",
+            enforce_public_targets: false,
+        };
+        let req = FetchRequest {
+            url: "https://example.com/page".into(),
+            max_age_s: Some(0),
+            links: None,
+            raw: false,
+            offset: 0,
+            max_chars: None,
+        };
+        let outcome = fetch(&deps, &req).await.expect("mock fetch");
+        assert_eq!(outcome.links.len(), 2);
+        assert_eq!(outcome.links[0].url, "https://example.com/a?utm_source=x");
+        assert_eq!(outcome.links[1].url, "https://example.com/b");
+        assert!(outcome.hint.is_none());
+        let recorded = requests.lock().unwrap().clone();
+        let sent: serde_json::Value = serde_json::from_str(&recorded[0]).unwrap();
+        assert_eq!(sent["content"]["links"], 10, "default links sent upstream");
+
+        // links: 0 sends no links field to the provider.
+        let req0 = FetchRequest {
+            links: Some(0),
+            ..req
+        };
+        let outcome = fetch(&deps, &req0).await.expect("mock fetch zero links");
+        assert!(outcome.links.is_empty());
+        let recorded = requests.lock().unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&recorded[1]).unwrap();
+        assert!(
+            sent["content"].get("links").is_none(),
+            "links:0 omits links: {}",
+            sent
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_raw_truncated_carries_hint() {
+        let (base, _) = spawn_http_mock("abcdefghij".to_string(), "text/plain").await;
+        let h = TestHarness::new("raw-hint");
+        let deps = h.deps();
+        let req = FetchRequest {
+            url: format!("{base}/raw"),
+            max_age_s: None,
+            links: None,
+            raw: true,
+            offset: 0,
+            max_chars: Some(5),
+        };
+        let out = fetch(&deps, &req).await.expect("raw fetch");
+        assert_eq!(out.truncated, Some(true));
+        assert_eq!(out.hint.as_deref(), Some(FETCH_TRUNCATED_HINT));
+        assert_eq!(out.body.as_deref(), Some("abcde"));
+        assert_eq!(out.next_offset, Some(5));
     }
 
     #[test]
@@ -4855,6 +5626,10 @@ mod tests {
         let deps = h.deps();
         let out = fetch(&deps, &req).await.expect("cache hit");
         assert!(out.cached);
+        assert!(
+            out.hint.is_none(),
+            "non-truncated cache hit carries no hint"
+        );
         let (items, total) = h.store.evidence_list("tester", 10, None).unwrap();
         assert_eq!(total, 1, "fetch saves exactly one evidence");
         // P0 #2 (a): the fetch response itself carries the evidence id.
@@ -4908,6 +5683,7 @@ mod tests {
         .await
         .expect("cache hit");
         assert!(out.cached);
+        assert_eq!(out.hint.as_deref(), Some(FETCH_TRUNCATED_HINT));
         assert_eq!(out.truncated, Some(true), "cached truncation flag surfaces");
         assert_eq!(
             out.next_offset,
@@ -4975,6 +5751,10 @@ mod tests {
             out1.truncated, None,
             "legacy unknown flag is never guessed to false on a hit"
         );
+        assert!(
+            out1.hint.is_none(),
+            "unknown truncated flag carries no hint"
+        );
 
         // Second hit of the same URL: fetched_at STAYS at the original
         // capture time, served_at is at least as new, truncated is
@@ -5027,13 +5807,14 @@ mod tests {
     #[tokio::test]
     async fn search_results_saved_as_light_evidence() {
         let h = TestHarness::new("light");
-        let results = vec![
+        let mut results = vec![
             SearchResult {
                 url: "https://example.com/1".into(),
                 title: "One".into(),
                 snippet: "first result".into(),
                 published_at: Some("2026-11-29".into()),
                 acquired_at: None,
+                evidence_id: None,
             },
             SearchResult {
                 url: "https://example.com/2".into(),
@@ -5041,19 +5822,32 @@ mod tests {
                 snippet: "second result".into(),
                 published_at: None,
                 acquired_at: None,
+                evidence_id: None,
             },
         ];
         {
             let deps = h.deps();
-            save_search_evidence(&deps, &results);
+            save_search_evidence(&deps, &mut results);
         }
+        let first_ids: Vec<Option<String>> =
+            results.iter().map(|r| r.evidence_id.clone()).collect();
+        assert!(first_ids.iter().all(Option::is_some));
         {
-            // Saving the same results again must not duplicate rows.
+            // Saving the same results again must not duplicate rows and
+            // dedupes to the SAME evidence ids.
             let deps = h.deps();
-            save_search_evidence(&deps, &results);
+            save_search_evidence(&deps, &mut results);
         }
+        let second_ids: Vec<Option<String>> =
+            results.iter().map(|r| r.evidence_id.clone()).collect();
+        assert_eq!(first_ids, second_ids, "content-hash dedupe keeps ids");
         let (items, total) = h.store.evidence_list("tester", 10, None).unwrap();
         assert_eq!(total, 2);
+        // Each saved result carries the id of its stored evidence row.
+        for result in &results {
+            let id = result.evidence_id.as_deref().expect("evidence id set");
+            assert!(items.iter().any(|item| item.id == id), "id {id} stored");
+        }
         let first = h.store.evidence_get(&items[0].id).unwrap();
         assert_eq!(first.markdown, "", "light evidence has no markdown");
         assert_eq!(first.source.as_deref(), Some("search"));
@@ -5659,6 +6453,7 @@ mod tests {
             offset: 0,
             max_chars: MAX_MARKDOWN_CHARS as u32,
             next_offset: None,
+            hint: truncation_hint(Some(false)),
             evidence_id,
             fetched_at: now_secs(),
             served_at: now_secs(),
