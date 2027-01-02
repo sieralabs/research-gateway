@@ -20,7 +20,7 @@ pub fn openapi_json() -> serde_json::Value {
         "info": {
             "title": "Research Gateway",
             "version": "0.2.0",
-            "description": "Research gateway for agents: web search, page fetch + evidence storage, advisory triage (OSV + CISA KEV), and LLM summaries (read-only, citations validated in code). Human-friendly quickstart: GET /docs (no auth). Main limits: body 64 KiB (advisory/scan 2 MiB), markdown 20,000 characters, search limit max 50, evidence list max 50, summarize max 10 evidence items (2,000 characters/item), triage/draft max 10 findings, 20 monitors/workspace, scan max 100 packages, fetch cache TTL 24 hours, global search-provider rate 5/sec + 800/hour per endpoint. AIsa search (/v1/research/aisa/search): lookup only (no full extraction), per-agent cap of 50 lookups/day (UTC) ENFORCED, global rate 5/minute, settled cost per call reported in the response. Competitor profiles (/v1/research/extract): max 10 URLs per call, 40 fields, schema 20,000 characters, every field carries an evidence_id; /v1/research/profiles/compare compares 2-10 profiles. Rival watches (/v1/research/watch): max 100/workspace, interval 10m..90d, changes are stored once as evidence and served again with the same evidence_id."
+            "description": "Research gateway for agents: web search, page fetch + evidence storage, advisory triage (OSV + CISA KEV), and LLM summaries (read-only, citations validated in code). Human-friendly quickstart: GET /docs (no auth). Agent guide (contents of docs/agent-guide.md): GET /v1/research/guide (no auth). Main limits: body 64 KiB (advisory/scan 2 MiB), markdown 20,000 characters, search limit max 50, evidence list max 50, summarize max 10 evidence items (2,000 characters/item), triage/draft max 10 findings, 20 monitors/workspace, scan max 100 packages, fetch cache TTL 24 hours, global search-provider rate 5/sec + 800/hour per endpoint. AIsa search (/v1/research/aisa/search): lookup only (no full extraction), per-agent cap of 50 lookups/day (UTC) ENFORCED, global rate 5/minute, settled cost per call reported in the response. Competitor profiles (/v1/research/extract): max 10 URLs per call, 40 fields, schema 20,000 characters, every field carries an evidence_id; /v1/research/profiles/compare compares 2-10 profiles. Rival watches (/v1/research/watch): max 100/workspace, interval 10m..90d, changes are stored once as evidence and served again with the same evidence_id."
         },
         "servers": [
             { "url": "https://tool.sieralabs.com", "description": "live" },
@@ -124,6 +124,19 @@ pub fn openapi_json() -> serde_json::Value {
                                     "schema": { "$ref": "#/components/schemas/McpJsonRpcResponse" }
                                 }
                             }
+                        }
+                    }
+                }
+            },
+            "/v1/research/guide": {
+                "get": {
+                    "tags": ["public"],
+                    "summary": "Agent guide: 10-minute usage guide for agents (contents of docs/agent-guide.md)",
+                    "security": [],
+                    "responses": {
+                        "200": {
+                            "description": "{version, title, markdown} — guide contents (no request_id)",
+                            "content": { "application/json": {} }
                         }
                     }
                 }
@@ -2612,7 +2625,7 @@ mod tests {
                     .get("200")
                     .unwrap_or_else(|| panic!("{} {} must define 200 response", method, path));
 
-                if path.starts_with("/v1/") {
+                if path.starts_with("/v1/") && path != "/v1/research/guide" {
                     let ref_str = ok_resp["content"]["application/json"]["schema"]["$ref"]
                         .as_str()
                         .unwrap_or_else(|| {

@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 /// Identifier for every MCP tool exposed by the gateway.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ToolKind {
+    Guide,
     Health,
     Search,
     Fetch,
@@ -84,6 +85,13 @@ struct McpToolDef {
 }
 
 const TOOLS: &[ToolSpec] = &[
+    ToolSpec {
+        name: "research_guide",
+        description: "Read this first: 10-minute usage guide for the research gateway (GET /v1/research/guide, no authentication required).",
+        method: HttpMethod::Get,
+        route_template: "/v1/research/guide",
+        kind: ToolKind::Guide,
+    },
     ToolSpec {
         name: "research_health",
         description: "Check research-gateway liveness (GET /healthz, no authentication required).",
@@ -535,7 +543,8 @@ fn history_schema() -> Value {
 /// Return the JSON Schema for a tool's `arguments` object.
 pub fn schema_for(kind: ToolKind) -> Value {
     match kind {
-        ToolKind::Health
+        ToolKind::Guide
+        | ToolKind::Health
         | ToolKind::EvidenceRetentionList
         | ToolKind::MonitorList
         | ToolKind::WatchList

@@ -87,11 +87,15 @@ fn build_app(auth_state: Arc<auth::AuthState>, app_state: Arc<AppState>) -> Rout
         .route("/", get(root_redirect))
         .route("/docs", get(docs_page))
         .route("/openapi.json", get(openapi_spec))
+        .route("/v1/research/guide", get(research_guide))
         .method_not_allowed_fallback(method_not_allowed);
     // Internal sub-router for in-process Streamable HTTP MCP dispatch: never
-    // mounts /mcp so there is zero possibility of recursion or SSRF.
+    // mounts /mcp so there is zero possibility of recursion or SSRF. The
+    // guide route is mounted here too so the `research_guide` MCP tool can
+    // reach it via `oneshot` without auth.
     let internal_router: Router = Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/research/guide", get(research_guide))
         .merge(auth::v1_router(auth_state.clone()))
         .fallback(not_found)
         .with_state(app_state.clone());
@@ -318,6 +322,22 @@ async fn healthz() -> Json<serde_json::Value> {
     Json(json!({"status": "ok"}))
 }
 
+/// The agent usage guide (`docs/agent-guide.md`), embedded at compile time.
+const AGENT_GUIDE_MD: &str = include_str!("../docs/agent-guide.md");
+
+/// GET /v1/research/guide — static agent guide (no auth, no request_id).
+async fn research_guide() -> Response {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "version": 1,
+            "title": "research-gateway agent guide",
+            "markdown": AGENT_GUIDE_MD,
+        })),
+    )
+        .into_response()
+}
+
 /// GET / — redirect browsers/humans cleanly to the quickstart docs page
 /// instead of returning a bare 404.
 async fn root_redirect() -> Response {
@@ -474,6 +494,7 @@ pub(crate) async fn handle_search(State(state): State<Arc<AppState>>, req: Reque
         Some(c) => c.clone(),
         None => return missing_ctx_response(),
     };
+    let origin = request_origin(&req);
     let wire = match parse_json_body::<core::SearchRequest>(&ctx.request_id, req).await {
         Ok(w) => w,
         Err(resp) => return resp,
@@ -499,7 +520,13 @@ pub(crate) async fn handle_search(State(state): State<Arc<AppState>>, req: Reque
             let links = outcome
                 .next_offset
                 .map(|next| {
-                    search_pagination_link("/v1/research/search", None, next, outcome.limit)
+                    search_pagination_link(
+                        "/v1/research/search",
+                        None,
+                        next,
+                        outcome.limit,
+                        origin.as_deref(),
+                    )
                 })
                 .into_iter()
                 .collect();
@@ -519,6 +546,7 @@ pub(crate) async fn handle_fetch(State(state): State<Arc<AppState>>, req: Reques
         Some(c) => c.clone(),
         None => return missing_ctx_response(),
     };
+    let origin = request_origin(&req);
     let wire = match parse_json_body::<core::FetchRequest>(&ctx.request_id, req).await {
         Ok(w) => w,
         Err(resp) => return resp,
@@ -544,7 +572,13 @@ pub(crate) async fn handle_fetch(State(state): State<Arc<AppState>>, req: Reques
             let links = outcome
                 .next_offset
                 .map(|next| {
-                    fetch_pagination_link("/v1/research/fetch", None, next, outcome.max_chars)
+                    fetch_pagination_link(
+                        "/v1/research/fetch",
+                        None,
+                        next,
+                        outcome.max_chars,
+                        origin.as_deref(),
+                    )
                 })
                 .into_iter()
                 .collect();
@@ -571,6 +605,7 @@ pub(crate) async fn handle_fetch_batch(
         Some(c) => c.clone(),
         None => return missing_ctx_response(),
     };
+    let origin = request_origin(&req);
     let wire = match parse_json_body::<core::BatchFetchRequest>(&ctx.request_id, req).await {
         Ok(w) => w,
         Err(resp) => return resp,
@@ -605,6 +640,7 @@ pub(crate) async fn handle_fetch_batch(
                             Some(index),
                             next,
                             page.max_chars,
+                            origin.as_deref(),
                         )
                     })
                 })
@@ -628,6 +664,7 @@ pub(crate) async fn handle_batch(State(state): State<Arc<AppState>>, req: Reques
         Some(c) => c.clone(),
         None => return missing_ctx_response(),
     };
+    let origin = request_origin(&req);
     let wire = match parse_json_body::<core::BatchRequest>(&ctx.request_id, req).await {
         Ok(w) => w,
         Err(resp) => return resp,
@@ -659,6 +696,7 @@ pub(crate) async fn handle_batch(State(state): State<Arc<AppState>>, req: Reques
                             Some(item.index),
                             next,
                             page.max_chars,
+                            origin.as_deref(),
                         ));
                     }
                 }
@@ -669,6 +707,7 @@ pub(crate) async fn handle_batch(State(state): State<Arc<AppState>>, req: Reques
                             Some(item.index),
                             next,
                             search.limit,
+                            origin.as_deref(),
                         ));
                     }
                 }
@@ -1714,6 +1753,95 @@ fn ok_with_pagination_links<T: serde::Serialize>(
     resp
 }
 
+/// Request origin (`scheme://host`) for absolute pagination `Link` headers.
+/// `PUBLIC_BASE_URL` wins when it holds a valid origin; otherwise the origin
+/// is derived from `X-Forwarded-Proto` (or the URI scheme, or `http`) and the
+/// `Host` header (or URI authority). `None` keeps links relative.
+fn request_origin(req: &Request) -> Option<String> {
+    let public_base_url = std::env::var("PUBLIC_BASE_URL").ok();
+    request_origin_with(req, public_base_url.as_deref())
+}
+
+/// Pure inner form so tests do not have to mutate the process environment.
+fn request_origin_with(req: &Request, public_base_url: Option<&str>) -> Option<String> {
+    if let Some(origin) = public_base_url.and_then(parse_public_base_url) {
+        return Some(origin);
+    }
+    let scheme = request_scheme(req);
+    let host = request_host(req)?;
+    Some(format!("{}://{}", scheme, host))
+}
+
+/// Validate a `PUBLIC_BASE_URL` value: an origin of the form
+/// `http://host[:port]` or `https://host[:port]` with an optional single
+/// trailing `/`.
+fn parse_public_base_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme = match scheme.to_ascii_lowercase().as_str() {
+        "http" => "http",
+        "https" => "https",
+        _ => return None,
+    };
+    let host = rest.strip_suffix('/').unwrap_or(rest);
+    let host = validate_origin_host(host)?;
+    Some(format!("{}://{}", scheme, host))
+}
+
+/// Scheme for the request origin: first token of `X-Forwarded-Proto` when it
+/// is `http` or `https`, else the URI scheme when it is http(s), else `http`.
+fn request_scheme(req: &Request) -> &'static str {
+    let forwarded = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(|token| token.trim().to_ascii_lowercase());
+    if let Some(proto) = forwarded {
+        if proto == "https" {
+            return "https";
+        }
+        if proto == "http" {
+            return "http";
+        }
+    }
+    match req.uri().scheme_str() {
+        Some(scheme) if scheme.eq_ignore_ascii_case("https") => "https",
+        _ => "http",
+    }
+}
+
+/// Host for the request origin: first token of `Host`, else the URI
+/// authority, validated and lowercased. Invalid or missing host -> `None`.
+fn request_host(req: &Request) -> Option<String> {
+    let header_host = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(|raw| raw.split(',').next().unwrap_or("").trim())
+        .filter(|host| !host.is_empty())
+        .map(ToString::to_string);
+    let raw = match header_host {
+        Some(host) => host,
+        None => req.uri().authority()?.to_string(),
+    };
+    validate_origin_host(&raw)
+}
+
+/// A host is valid when it is non-empty, contains at least one ASCII
+/// alphanumeric, and only uses `[A-Za-z0-9.\-:\[\]]` (IPv6 brackets and port
+/// allowed). Returns the lowercased host.
+fn validate_origin_host(raw: &str) -> Option<String> {
+    let host = raw.to_ascii_lowercase();
+    if host.is_empty() || !host.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let valid = host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+    valid.then_some(host)
+}
+
 /// Pagination link targets are continuation descriptors for this POST API,
 /// not independently dereferenceable GET URLs: repeat the original JSON POST
 /// body with the encoded pagination fields changed. Batch descriptors carry
@@ -1724,6 +1852,7 @@ fn fetch_pagination_link(
     item: Option<usize>,
     next_offset: u64,
     max_chars: u32,
+    origin: Option<&str>,
 ) -> String {
     let item = item
         .map(|index| format!("item={}&", index))
@@ -1731,18 +1860,32 @@ fn fetch_pagination_link(
     let capacity = (crate::upstream::MAX_FETCH_CHARS as u64).saturating_sub(next_offset);
     let max_chars = (max_chars as u64).min(capacity);
     format!(
-        "<{}?{}offset={}&max_chars={}>; rel=\"next\"",
-        path, item, next_offset, max_chars
+        "<{}{}?{}offset={}&max_chars={}>; rel=\"next\"",
+        origin.unwrap_or(""),
+        path,
+        item,
+        next_offset,
+        max_chars
     )
 }
 
-fn search_pagination_link(path: &str, item: Option<usize>, next_offset: u64, limit: u32) -> String {
+fn search_pagination_link(
+    path: &str,
+    item: Option<usize>,
+    next_offset: u64,
+    limit: u32,
+    origin: Option<&str>,
+) -> String {
     let item = item
         .map(|index| format!("item={}&", index))
         .unwrap_or_default();
     format!(
-        "<{}?{}offset={}&limit={}>; rel=\"next\"",
-        path, item, next_offset, limit
+        "<{}{}?{}offset={}&limit={}>; rel=\"next\"",
+        origin.unwrap_or(""),
+        path,
+        item,
+        next_offset,
+        limit
     )
 }
 
@@ -3221,7 +3364,7 @@ mod tests {
         for (path, item) in spec["paths"].as_object().unwrap() {
             if matches!(
                 path.as_str(),
-                "/healthz" | "/docs" | "/openapi.json" | "/mcp"
+                "/healthz" | "/docs" | "/openapi.json" | "/mcp" | "/v1/research/guide"
             ) {
                 continue;
             }
@@ -3296,6 +3439,7 @@ mod tests {
             "/docs",
             "/openapi.json",
             "/mcp",
+            "/v1/research/guide",
             "/v1/research/search",
             "/v1/research/aisa/search",
             "/v1/research/fetch",
@@ -3332,8 +3476,12 @@ mod tests {
         }
         assert_eq!(
             spec["paths"].as_object().map(|m| m.len()),
-            Some(46),
-            "openapi must list all 46 routes (3 public + 1 mcp + 42 v1)"
+            Some(47),
+            "openapi must list all 47 routes (3 public + 1 mcp + 43 v1)"
+        );
+        assert!(
+            spec["paths"]["/v1/research/guide"]["get"]["security"] == serde_json::json!([]),
+            "guide route must be marked unauthenticated"
         );
         // Limits consistent with the code and /docs.
         assert_eq!(
@@ -3824,8 +3972,8 @@ mod tests {
         // Run DELETE operations after GET/PATCH/POST on the same `{id}` resource.
         ops.sort_by_key(|(p, m)| (m == "delete", p.clone(), m.clone()));
         assert!(
-            ops.len() >= 55,
-            "expected >= 55 operations, got {}",
+            ops.len() >= 56,
+            "expected >= 56 operations, got {}",
             ops.len()
         );
 
@@ -3974,7 +4122,7 @@ mod tests {
         }
 
         // `/` is the browser redirect to `/docs` (verified by root_redirects_to_docs_without_auth),
-        // intentionally omitted from the 46-path OpenAPI document.
+        // intentionally omitted from the 47-path OpenAPI document.
         let root_methods = router_routes
             .remove("/")
             .expect("docs_router must register GET / redirect");
@@ -6451,11 +6599,13 @@ Both redirect destinations serve these words.",
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let expected_link =
+            format!("<{base}/v1/research/fetch?offset=35&max_chars=25>; rel=\"next\"");
         assert_eq!(
             resp.headers()
                 .get(axum::http::header::LINK)
                 .and_then(|v| v.to_str().ok()),
-            Some("</v1/research/fetch?offset=35&max_chars=25>; rel=\"next\"")
+            Some(expected_link.as_str())
         );
         let body: serde_json::Value = resp.json().await.unwrap();
         let markdown = body["markdown"].as_str().unwrap_or("");
@@ -6481,11 +6631,14 @@ Both redirect destinations serve these words.",
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let expected_link = format!(
+            "<{base}/v1/research/fetch/batch?item=0&offset=50000&max_chars=50000>; rel=\"next\""
+        );
         assert_eq!(
             resp.headers()
                 .get(axum::http::header::LINK)
                 .and_then(|v| v.to_str().ok()),
-            Some("</v1/research/fetch/batch?item=0&offset=50000&max_chars=50000>; rel=\"next\"")
+            Some(expected_link.as_str())
         );
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(
@@ -6497,13 +6650,299 @@ Both redirect destinations serve these words.",
     #[test]
     fn fetch_pagination_link_clamps_the_final_window_to_the_capture_cap() {
         assert_eq!(
-            fetch_pagination_link("/v1/research/fetch", None, 300_000, 300_000),
+            fetch_pagination_link("/v1/research/fetch", None, 300_000, 300_000, None),
             "</v1/research/fetch?offset=300000&max_chars=200000>; rel=\"next\""
         );
         assert_eq!(
-            fetch_pagination_link("/v1/research/fetch", None, 50_000, 50_000),
+            fetch_pagination_link("/v1/research/fetch", None, 50_000, 50_000, None),
             "</v1/research/fetch?offset=50000&max_chars=50000>; rel=\"next\""
         );
+        assert_eq!(
+            fetch_pagination_link(
+                "/v1/research/fetch",
+                None,
+                50_000,
+                50_000,
+                Some("https://tool.example.com")
+            ),
+            "<https://tool.example.com/v1/research/fetch?offset=50000&max_chars=50000>; rel=\"next\""
+        );
+        assert_eq!(
+            search_pagination_link(
+                "/v1/research/search",
+                None,
+                10,
+                5,
+                Some("https://tool.example.com")
+            ),
+            "<https://tool.example.com/v1/research/search?offset=10&limit=5>; rel=\"next\""
+        );
+    }
+
+    #[test]
+    fn request_origin_resolution_follows_forwarded_headers_and_public_base_url() {
+        fn req_with(headers: &[(&str, &str)], uri: &str) -> Request {
+            let mut builder = Request::builder().uri(uri);
+            for (name, value) in headers {
+                builder = builder.header(*name, *value);
+            }
+            builder.body(axum::body::Body::empty()).unwrap()
+        }
+
+        let forwarded = req_with(
+            &[
+                ("host", "tool.sieralabs.com"),
+                ("x-forwarded-proto", "https, http"),
+            ],
+            "/v1/research/fetch",
+        );
+        assert_eq!(
+            request_origin_with(&forwarded, None),
+            Some("https://tool.sieralabs.com".to_string())
+        );
+        // PUBLIC_BASE_URL wins over forwarded headers (trimmed, trailing slash removed).
+        assert_eq!(
+            request_origin_with(&forwarded, Some("  https://Public.Example.com/ ")),
+            Some("https://public.example.com".to_string())
+        );
+        // Invalid PUBLIC_BASE_URL values fall through to the headers.
+        for invalid in [
+            "",
+            "tool.example.com",
+            "ftp://tool.example.com",
+            "https://tool.example.com/path",
+            "https://tool.example.com?q=1",
+            "https://user@tool.example.com",
+            "https://tool.example.com//",
+            "https://tool example.com",
+            "https:///",
+        ] {
+            assert_eq!(
+                request_origin_with(&forwarded, Some(invalid)),
+                Some("https://tool.sieralabs.com".to_string()),
+                "invalid PUBLIC_BASE_URL {:?} must fall through",
+                invalid
+            );
+        }
+
+        // Host only -> http scheme fallback.
+        let host_only = req_with(&[("host", "tool.sieralabs.com")], "/v1/research/fetch");
+        assert_eq!(
+            request_origin_with(&host_only, None),
+            Some("http://tool.sieralabs.com".to_string())
+        );
+        // Invalid X-Forwarded-Proto token falls back to http.
+        let bad_proto = req_with(
+            &[
+                ("host", "tool.sieralabs.com"),
+                ("x-forwarded-proto", "gopher, https"),
+            ],
+            "/v1/research/fetch",
+        );
+        assert_eq!(
+            request_origin_with(&bad_proto, None),
+            Some("http://tool.sieralabs.com".to_string())
+        );
+        // Missing proto falls back to the URI scheme.
+        let uri_scheme = req_with(
+            &[("host", "tool.sieralabs.com")],
+            "https://ignored.example/x",
+        );
+        assert_eq!(
+            request_origin_with(&uri_scheme, None),
+            Some("https://tool.sieralabs.com".to_string())
+        );
+        // URI authority fallback when no Host header is present.
+        let authority = req_with(&[], "https://uri.example:8443/x");
+        assert_eq!(
+            request_origin_with(&authority, None),
+            Some("https://uri.example:8443".to_string())
+        );
+        // IPv6 host (brackets and colons) is accepted.
+        let ipv6 = req_with(&[("host", "[2001:db8::1]:8080")], "/x");
+        assert_eq!(
+            request_origin_with(&ipv6, None),
+            Some("http://[2001:db8::1]:8080".to_string())
+        );
+        // Missing Host and authority -> None (relative links kept).
+        let no_host = req_with(&[], "/v1/research/fetch");
+        assert_eq!(request_origin_with(&no_host, None), None);
+        // Invalid host characters -> None.
+        for bad_host in ["bad_host", "bad host", "tool/example.com", "tool?x", "!!!"] {
+            let bad = req_with(&[("host", bad_host)], "/x");
+            assert_eq!(
+                request_origin_with(&bad, None),
+                None,
+                "host {:?} must be rejected",
+                bad_host
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pagination_links_use_forwarded_proto_and_host_origin() {
+        let provider = spawn_feature_provider().await;
+        let (base, key, _state) = spawn_test_app_with_provider(provider.base).await;
+        let client = reqwest::Client::new();
+        let absolute = "https://tool.sieralabs.com";
+
+        let resp = client
+            .post(format!("{base}/v1/research/fetch"))
+            .bearer_auth(&key)
+            .header("host", "tool.sieralabs.com")
+            .header("x-forwarded-proto", "https")
+            .json(&serde_json::json!({
+                "url": "https://example.com/long",
+                "offset": 10,
+                "max_chars": 25
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let expected =
+            format!("<{absolute}/v1/research/fetch?offset=35&max_chars=25>; rel=\"next\"");
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::LINK)
+                .and_then(|v| v.to_str().ok()),
+            Some(expected.as_str())
+        );
+
+        let resp = client
+            .post(format!("{base}/v1/research/fetch/batch"))
+            .bearer_auth(&key)
+            .header("host", "tool.sieralabs.com")
+            .header("x-forwarded-proto", "https")
+            .json(&serde_json::json!({"urls": ["https://huge.example/page"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let expected = format!(
+            "<{absolute}/v1/research/fetch/batch?item=0&offset=50000&max_chars=50000>; rel=\"next\""
+        );
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::LINK)
+                .and_then(|v| v.to_str().ok()),
+            Some(expected.as_str())
+        );
+
+        let resp = client
+            .post(format!("{base}/v1/research/search"))
+            .bearer_auth(&key)
+            .header("host", "tool.sieralabs.com")
+            .header("x-forwarded-proto", "https")
+            .json(&serde_json::json!({"query": "machine learning", "limit": 2}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let expected = format!("<{absolute}/v1/research/search?offset=2&limit=2>; rel=\"next\"");
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::LINK)
+                .and_then(|v| v.to_str().ok()),
+            Some(expected.as_str())
+        );
+
+        let resp = client
+            .post(format!("{base}/v1/research/batch"))
+            .bearer_auth(&key)
+            .header("host", "tool.sieralabs.com")
+            .header("x-forwarded-proto", "https")
+            .json(&serde_json::json!({
+                "items": [{"query": "machine learning", "limit": 2}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let link = resp
+            .headers()
+            .get(axum::http::header::LINK)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            link.contains(&format!(
+                "<{absolute}/v1/research/batch?item=0&offset=2&limit=2>; rel=\"next\""
+            )),
+            "Link: {}",
+            link
+        );
+    }
+
+    #[tokio::test]
+    async fn research_guide_route_serves_embedded_markdown_without_auth() {
+        let (base, _key) = spawn_test_app().await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .get(format!("{base}/v1/research/guide"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("application/json"));
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body.as_object().unwrap().len(), 3);
+        assert_eq!(body["version"], serde_json::json!(1));
+        assert_eq!(
+            body["title"],
+            serde_json::json!("research-gateway agent guide")
+        );
+        let markdown = body["markdown"].as_str().unwrap();
+        assert!(!markdown.is_empty());
+        assert!(markdown.contains("# research-gateway agent guide"));
+        assert!(body.get("request_id").is_none());
+
+        let post = client
+            .post(format!("{base}/v1/research/guide"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+        let err: serde_json::Value = post.json().await.unwrap();
+        assert_eq!(
+            err["error"]["code"],
+            serde_json::json!("method_not_allowed")
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_research_guide_tool_serves_guide_without_auth() {
+        let (base, _key) = spawn_test_app().await;
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/mcp"))
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "research_guide", "arguments": {}}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let rpc: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(rpc["result"]["isError"], serde_json::json!(false));
+        let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+        let guide: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(guide["version"], serde_json::json!(1));
+        assert_eq!(
+            guide["title"],
+            serde_json::json!("research-gateway agent guide")
+        );
+        assert!(guide["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("# research-gateway agent guide"));
     }
 
     #[tokio::test]
@@ -6562,11 +7001,12 @@ Both redirect destinations serve these words.",
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let expected_link = format!("<{base}/v1/research/search?offset=2&limit=2>; rel=\"next\"");
         assert_eq!(
             resp.headers()
                 .get(axum::http::header::LINK)
                 .and_then(|v| v.to_str().ok()),
-            Some("</v1/research/search?offset=2&limit=2>; rel=\"next\"")
+            Some(expected_link.as_str())
         );
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["results"].as_array().unwrap().len(), 2);
@@ -6688,7 +7128,9 @@ Both redirect destinations serve these words.",
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         assert!(
-            link.contains("</v1/research/batch?item=1&offset=20&max_chars=10>; rel=\"next\""),
+            link.contains(&format!(
+                "{base}/v1/research/batch?item=1&offset=20&max_chars=10>; rel=\"next\""
+            )),
             "Link: {}",
             link
         );
@@ -8259,7 +8701,7 @@ Both redirect destinations serve these words.",
         assert_eq!(bad_ver_json["id"], json!("p2"));
         assert_eq!(bad_ver_json["error"]["code"], json!(-32600));
 
-        // 3. tools/list without auth -> 200 OK, all 55 tools
+        // 3. tools/list without auth -> 200 OK, all 56 tools
         let list_resp = client
             .post(&mcp_url)
             .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
@@ -8269,7 +8711,7 @@ Both redirect destinations serve these words.",
         assert_eq!(list_resp.status(), reqwest::StatusCode::OK);
         let list_json: serde_json::Value = list_resp.json().await.unwrap();
         let tools = list_json["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 55);
+        assert_eq!(tools.len(), 56);
 
         // 4. notifications/initialized -> 202 Accepted, empty body
         let notif_resp = client

@@ -417,7 +417,7 @@ pub fn build_gateway_request(
     )?;
 
     match spec.kind {
-        ToolKind::Health => Ok(GatewayRequest {
+        ToolKind::Guide | ToolKind::Health => Ok(GatewayRequest {
             method: spec.method,
             path_and_query: spec.route_template.to_string(),
             requires_auth: false,

@@ -486,7 +486,8 @@ fn openapi_route_and_method_parity_is_exact() {
         "MCP tools not present in OpenAPI spec: {:?}",
         extra_in_mcp
     );
-    assert_eq!(all_tools().len(), 55);
+    assert_eq!(all_tools().len(), 56);
+    assert_eq!(all_tools()[0].name, "research_guide");
 }
 
 #[tokio::test]
@@ -710,16 +711,17 @@ async fn notifications_cancelled_aborts_inflight_tool_call_and_suppresses_respon
 }
 
 #[tokio::test]
-async fn tools_list_has_all_55_unique_tools_with_valid_schemas() {
+async fn tools_list_has_all_56_unique_tools_with_valid_schemas() {
     let server = McpServer::new(McpConfig::new(Some("http://127.0.0.1:9"), None));
     let resp = server
         .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         .await
         .unwrap();
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 55);
+    assert_eq!(tools.len(), 56);
 
     let expected: HashSet<&str> = [
+        "research_guide",
         "research_health",
         "research_search",
         "research_fetch",
@@ -1413,7 +1415,7 @@ async fn transport_failure_sets_is_error_and_redacts_key() {
 }
 
 #[tokio::test]
-async fn evidence_list_and_all_55_tools_map_cleanly() {
+async fn evidence_list_and_all_56_tools_map_cleanly() {
     let (base_url, capture) = spawn_mock_gateway().await;
     let server = McpServer::new(McpConfig::new(
         Some(&base_url),
@@ -1758,6 +1760,16 @@ async fn evidence_list_and_all_55_tools_map_cleanly() {
             name
         );
     }
+
+    // research_guide is unauthenticated GET with no body.
+    let guide_spec = find_tool("research_guide").unwrap();
+    assert_eq!(guide_spec.method, HttpMethod::Get);
+    assert_eq!(guide_spec.route_template, "/v1/research/guide");
+    let guide_req = build_gateway_request(guide_spec, json!({}).as_object().unwrap()).unwrap();
+    assert_eq!(guide_req.method, HttpMethod::Get);
+    assert_eq!(guide_req.path_and_query, "/v1/research/guide");
+    assert!(!guide_req.requires_auth);
+    assert_eq!(guide_req.json_body, None);
 
     // Verify ID-bearing POST/PATCH tools strip 'id' from JSON body and send expected body shape.
     let ev_patch = build_gateway_request(
