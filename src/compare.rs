@@ -5,9 +5,9 @@
 //! "how do we differ from them, and what changed?":
 //!
 //! * `POST /v1/research/extract` runs one URL list through a fixed set of
-//!   competitor fields (hackathon / project / company preset, or a custom
-//!   JSON schema) and stores one profile per URL. Every field value cites
-//!   the evidence id of the capture it came from, including fields the
+//!   competitor fields (hackathon / project / company / summary preset, or
+//!   a custom JSON schema) and stores one profile per URL. Every field value
+//!   cites the evidence id of the capture it came from, including fields the
 //!   extractor could not fill (they are marked empty, never omitted).
 //! * `GET /v1/research/profiles/compare` lines two or more stored profiles
 //!   up field by field: one row per field, one cell per profile, each cell
@@ -82,6 +82,7 @@ pub const MAX_CHANGES_LIMIT: u32 = 50;
 pub const PRESET_HACKATHON: &str = "hackathon";
 pub const PRESET_PROJECT: &str = "project";
 pub const PRESET_COMPANY: &str = "company";
+pub const PRESET_SUMMARY: &str = "summary";
 pub const PRESET_CUSTOM: &str = "custom";
 
 // ---------------------------------------------------------------------------
@@ -94,7 +95,7 @@ pub struct ExtractRequest {
     /// in request order.
     #[serde(default)]
     pub urls: Vec<String>,
-    /// Preset name: hackathon | project | company | custom.
+    /// Preset name: hackathon | project | company | summary | custom.
     #[serde(default)]
     pub profile: Option<String>,
     /// Root JSON schema (required when `profile` is "custom"; rejected
@@ -321,6 +322,22 @@ pub fn preset_schema(kind: &str) -> Option<Value> {
                 "One-sentence description of what the company sells",
             ),
         ],
+        PRESET_SUMMARY => vec![
+            ("summary", "Short plain-language summary of the page"),
+            (
+                "key_facts",
+                "Most important facts stated on the page, as a short list",
+            ),
+            (
+                "entities",
+                "People, organizations, products, and places named on the page",
+            ),
+            (
+                "dates",
+                "Dates, deadlines, and time ranges stated on the page",
+            ),
+            ("open_questions", "Questions the page leaves unanswered"),
+        ],
         _ => return None,
     };
     let mut properties = serde_json::Map::new();
@@ -362,7 +379,7 @@ pub fn resolve_schema(req: &ExtractRequest) -> Result<(String, Value), CoreError
         (Some(name), None) => match preset_schema(name) {
             Some(schema) => Ok((name.to_string(), schema)),
             None => Err(CoreError::BadInput(format!(
-                "unknown profile \"{}\"; use one of hackathon, project, company, custom",
+                "unknown profile \"{}\"; use one of hackathon, project, company, summary, custom",
                 name
             ))),
         },
@@ -371,7 +388,7 @@ pub fn resolve_schema(req: &ExtractRequest) -> Result<(String, Value), CoreError
             Ok((PRESET_CUSTOM.to_string(), schema.clone()))
         }
         (None, None) => Err(CoreError::BadInput(
-            "`profile` is required: one of hackathon, project, company, custom (with `schema`)"
+            "`profile` is required: one of hackathon, project, company, summary, custom (with `schema`)"
                 .to_string(),
         )),
     }
@@ -2487,7 +2504,12 @@ mod tests {
 
     #[test]
     fn presets_are_objects_with_nullable_fields() {
-        for kind in [PRESET_HACKATHON, PRESET_PROJECT, PRESET_COMPANY] {
+        for kind in [
+            PRESET_HACKATHON,
+            PRESET_PROJECT,
+            PRESET_COMPANY,
+            PRESET_SUMMARY,
+        ] {
             let schema = preset_schema(kind).expect("preset");
             let props = schema["properties"].as_object().expect("properties");
             assert!(props.len() >= 5, "{} has too few fields", kind);
@@ -2509,6 +2531,66 @@ mod tests {
             assert!(validate_custom_schema(&schema).is_ok());
         }
         assert!(preset_schema("nope").is_none());
+    }
+
+    #[test]
+    fn summary_preset_has_key_fact_fields_and_resolves() {
+        let schema = preset_schema(PRESET_SUMMARY).expect("summary preset");
+        let props = schema["properties"].as_object().expect("properties");
+        for field in [
+            "summary",
+            "key_facts",
+            "entities",
+            "dates",
+            "open_questions",
+        ] {
+            let spec = props
+                .get(field)
+                .unwrap_or_else(|| panic!("missing field {}", field));
+            assert_eq!(
+                spec["type"],
+                serde_json::json!(["string", "null"]),
+                "summary field {} must be nullable",
+                field
+            );
+            assert!(
+                spec["description"].as_str().unwrap_or("").len() > 5,
+                "summary field {} needs a description",
+                field
+            );
+        }
+
+        let summary_only = ExtractRequest {
+            profile: Some("summary".into()),
+            ..Default::default()
+        };
+        let (kind, resolved) = resolve_schema(&summary_only).expect("summary resolves");
+        assert_eq!(kind, "summary");
+        assert_eq!(resolved, schema);
+
+        let unknown = ExtractRequest {
+            profile: Some("nope".into()),
+            ..Default::default()
+        };
+        let err = match resolve_schema(&unknown) {
+            Err(CoreError::BadInput(msg)) => msg,
+            other => panic!("expected bad input, got {:?}", other),
+        };
+        assert!(
+            err.contains("hackathon, project, company, summary, custom"),
+            "unknown-profile error must list summary: {}",
+            err
+        );
+
+        let err = match resolve_schema(&ExtractRequest::default()) {
+            Err(CoreError::BadInput(msg)) => msg,
+            other => panic!("expected bad input, got {:?}", other),
+        };
+        assert!(
+            err.contains("hackathon, project, company, summary, custom (with `schema`)"),
+            "missing-profile error must list summary: {}",
+            err
+        );
     }
 
     #[test]
