@@ -2,6 +2,10 @@
 
 > A 10-minute guide for agents using the Siera research gateway. The same text is served by
 > `GET /v1/research/guide` (JSON `{version, title, markdown}`, no auth) and the `research_guide` MCP tool.
+>
+> Status note: this guide is published ahead of the agent UX implementation lanes. Until those
+> follow-up PRs land, the guide endpoint/tool, the core toolset, the 10-link default, search
+> `evidence_id`, and the `summary` preset are the target behavior, not yet live.
 
 ## What this gateway is
 
@@ -70,7 +74,9 @@ searching the same content again returns the same id.
 **(b) Cite search hits without fetching.**
 `research_search` results are saved directly as light evidence (url, title, snippet,
 `published_at`) and each result carries `evidence_id`. Use that id in `research_summarize`,
-reports, or your answer when a snippet is enough; fetch only when you need page content.
+reports, or your answer when a snippet is enough; fetch only when you need page content. If an
+evidence save fails, that result is still returned without `evidence_id`: cite its URL/title/
+snippet, or save it with `research_evidence_create` when you need an id for `research_summarize`.
 
 **(c) Handle truncation.**
 A fetch sets `truncated: true` when the markdown was cut, plus `hint` and `next_offset`. Either
@@ -149,7 +155,7 @@ curl -sS https://tool.sieralabs.com/openapi.json
 - **Strict schemas:** MCP input schemas set `additionalProperties: false` — unknown arguments are
   rejected (JSON-RPC invalid params). Pass only documented parameters (HTTP bodies ignore unknown
   fields, but do not rely on that).
-- **Auth:** `POST /mcp` handshake, `research_health` and `research_guide` need no key; all
+- **Auth:** `POST /mcp` handshake, `research_health` and `research_guide` need no key; all other
   `/v1/research/*` calls (and their MCP tools) need a key. For local stdio MCP, set `GATEWAY_URL`
   and `GATEWAY_API_KEY` (or `GATEWAY_AGENT`).
 - **Cache:** fetches are cached 24h; `max_age_s: 0` forces a live read; `raw: true` returns the

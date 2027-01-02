@@ -145,7 +145,10 @@ Algorithm:
    comparison), value = remainder. Drop segments whose key starts with `utm_` or is one of
    `gclid`, `fbclid`, `msclkid`, `dclid`, `ref`, `ref_src`, `mc_cid`, `mc_eid`, `_hsenc`, `_hsmi`,
    `igshid`. Keep original segment text for surviving params; sort by `(lowercased_key, value)`
-   ascending; rejoin with `&`, prefixed with `?` only when non-empty.
+   ascending; rejoin with `&`, prefixed with `?` only when non-empty. Keep this list in one
+   constant (`URL_TRACKING_PARAMS`) so it is easy to tune. Known tradeoff: `ref` is on the list by
+   product decision (common campaign parameter), so sites that use `ref` as a real identifier
+   (`/report?ref=alpha` vs `/report?ref=beta`) collapse to one result; accepted for this pass.
 7. GitHub raw equivalence (after step 3): if host is `raw.githubusercontent.com` and the path has
    at least four segments (`<owner>/<repo>/<ref>/<rest…>`), rewrite host to `github.com` and path
    to `/<owner>/<repo>/blob/<ref>/<rest…>` (preserve case). This makes it equal to
@@ -169,9 +172,19 @@ and the duplicate has `Some`. The kept row's `url`, `title`, `snippet`, `evidenc
 untouched (original URL preserved in output). `shape_search_page_for_request` then computes
 `next_offset` from the deduped length and slices the page as today.
 
+**Pagination invariant (dedupe never hides a distinct result).** The upstream call captures the
+provider's full 50-result window (`capture_limit`), dedupe runs on the whole captured window
+before the `offset`/`limit` slice, and `next_offset` is derived from the deduped length
+(`shaped.len() > offset + limit`). Therefore a duplicate in the window never makes
+`next_offset` disappear while a distinct result remains: e.g. upstream `[A, A', B, C]` with
+`limit: 2` shapes to `[A, B, C]`, page 1 (offset 0) returns `[A, B]` with `next_offset: 2`, and
+page 2 returns `[C]`. With `limit: 1`, page 1 returns `[A]` with `next_offset: 1` (pointing at
+`B`). Add a unit test for exactly this case (`[A, A', B, C]`, `limit: 1` and `limit: 2`).
+
 **Tests (core).** Key normalization table above; dedupe keeps first and backfills
 `published_at`/`acquired_at`; duplicate sources reduced and original URL preserved; dedupe with
-`sort=freshness` keeps the newest; site filter unaffected.
+`sort=freshness` keeps the newest; site filter unaffected; duplicate-then-distinct pagination
+case above (`next_offset` still reaches `B`/`C`).
 
 ### 3.3 Item 3 — Search result `evidence_id` (lane `core`)
 
@@ -296,7 +309,7 @@ clients; `docs_router` bypasses auth) and on `internal_router` (so the MCP tool 
 `oneshot`). Response body is exactly `{version, title, markdown}` — no `request_id` (static,
 like `/healthz`). `docs/agent-guide.md` content is embedded at compile time.
 
-**MCP tool** (lane `mcp`, `src/mcp/tools.rs`):
+**MCP tool** (lane `mcp`; landed as a companion edit by the `http` PR per §3.10):
 ```rust
 ToolKind::Guide,
 
@@ -338,6 +351,17 @@ name set gains `"research_guide"`; rename test names mentioning `55` or keep nam
 counts — either is fine). Router/OpenAPI parity (`src/main.rs:3952`) requires the guide path in
 OpenAPI; update its "46-path" comment to 47. README mentions of `46 paths`/`55 tools` move to
 `47`/`56` (lane `docs`, verify counts from the running spec).
+
+**Atomic landing requirement.** Both parity tests are bidirectional and cover `/v1/research/*`:
+`router_and_openapi_routes_are_in_strict_parity` (main.rs) fails if a route exists without the
+OpenAPI path (or vice versa), and `openapi_route_and_method_parity_is_exact` (mcp/tests.rs) fails
+if an OpenAPI path exists without its MCP tool (or vice versa). Item 5 therefore lands as **one
+PR** containing all three pieces: the route/handler in `src/main.rs`, the OpenAPI path in
+`src/docs.rs`, and the `research_guide` tool (ToolKind::Guide, spec, schema, dispatch arm, test
+counts 56) in `src/mcp/**`. To keep the stated lane order (`core` → `extract` → `http` → `mcp` →
+`docs`), the `http` lane PR carries the guide route/handler plus those two minimal companion
+edits (`docs.rs` guide path + `mcp` guide tool/count), and the `mcp` lane rebases on it and skips
+re-adding the guide (see §3.10).
 
 **Tests.** `http`: `GET /v1/research/guide` returns 200 without auth, JSON `version == 1`,
 `title == "research-gateway agent guide"`, `markdown` contains `# research-gateway agent guide`
@@ -541,7 +565,9 @@ carries the hint; raw truncated fetch carries the hint.
   config table adds `GATEWAY_MCP_TOOLSET` and `PUBLIC_BASE_URL`, limits table updates `50` →
   `10` links/page (`:113`, `:409`), MCP tool metadata (title/annotations/output hints) note.
 - `docs/agent-guide.md`: keep it the single source of truth for agents; update alongside any
-  contract drift (it already documents items 1–8 as designed).
+  contract drift (it already documents items 1–8 as designed). This design PR adds a short
+  "Status note" saying the features are planned; the `docs` lane (which runs after the code
+  lanes) removes that note once the implementation PRs have merged.
 - `src/docs.rs` (lane `mcp`): OpenAPI schemas/descriptions per §3.5–§3.8; `info.description`
   mentions the guide, links default 10, dedupe, evidence_id on search.
 - `src/docs.html` (lane `mcp`, if needed): tool count `55` → `56` (`:50`, `:417`), fetch response
@@ -562,20 +588,28 @@ major`) run and addressed.
 | :--- | :--- | :--- | :--- | :--- |
 | `core` | `agent-ux/1-core` | `src/core.rs`, `src/upstream.rs` | 1, 2, 3, 8 | unit tests in `core.rs` / `upstream.rs`; update `SearchResult` / `FetchOutcome` literals and 50-link expectations |
 | `extract` | `agent-ux/2-extract` | `src/compare.rs` | 7 | preset schema/validation tests, error-message tests |
-| `mcp` | `agent-ux/3-mcp` | `src/mcp/**`, `src/docs.rs`, `src/docs.html` | 5 (tool + OpenAPI), 6, schema surfaces for 1/2/3/7/8 | parity counts 56, metadata/toolset/schema tests in `src/mcp/tests.rs` + `src/mcp/http.rs` |
-| `http` | `agent-ux/4-http` | `src/main.rs` | 4, 5 (route/handler), tests in `main.rs` | `request_origin_with` unit tests, absolute Link integration tests, guide route tests, update existing Link assertions, router parity comment |
-| `docs` | `agent-ux/5-docs` | `README.md`, `docs/**` (optional `.env.example`) | 9 | README/guide consistency (no code tests) |
+| `mcp` | `agent-ux/3-mcp` | `src/mcp/**`, `src/docs.rs`, `src/docs.html` | 6, schema surfaces for 1/2/3/7/8 (the guide tool + guide OpenAPI path have already landed with the `http` PR; do not re-add them) | metadata/toolset/schema tests in `src/mcp/tests.rs` + `src/mcp/http.rs`; keep count 56 |
+| `http` | `agent-ux/4-http` | `src/main.rs` (+ minimal companion edits in `src/docs.rs` and `src/mcp/**` for atomic item 5) | 4, 5 (route/handler, guide OpenAPI path, `research_guide` tool + count 56) | `request_origin_with` unit tests, absolute Link integration tests, guide route tests, update existing Link assertions, router parity comment, guide tool mapping test |
+| `docs` | `agent-ux/5-docs` | `README.md`, `docs/**` (optional `.env.example`) | 9 | README/guide consistency (no code tests); remove the guide "Status note" after code lanes merge |
 
-**Merge order:** `core` → `extract` → `mcp` → `http` → `docs` (recommended).
+**Merge order:** `core` → `extract` → `http` → `mcp` → `docs`.
 
-Dependency note: `http`'s `router_and_openapi_routes_are_in_strict_parity` test compares the
-router in `build_app` against `docs::openapi_json()` (`src/docs.rs`, owned by `mcp`). Once `http`
-mounts `/v1/research/guide`, that test passes only if the guide path is already in OpenAPI. Merging
-`mcp` before `http` (as recommended) keeps every PR green on its own; if `http` must merge first,
-it should either branch from the `mcp` branch or wait for `mcp` — do not edit `src/docs.rs` from
-the `http` lane. Conversely, the `mcp` lane's guide tool is self-contained (tool + OpenAPI path +
-tests) and its runtime call resolves once `http` lands. All four code lanes touch disjoint files,
-so `core`/`extract`/`mcp` can proceed in parallel; `docs` runs last (or parallel, doc edits only).
+Dependency note (item 5 atomic landing): both parity tests are bidirectional.
+`router_and_openapi_routes_are_in_strict_parity` (main.rs) compares `build_app`/`v1_router` routes
+with `docs::openapi_json()`, and `openapi_route_and_method_parity_is_exact` (mcp/tests.rs)
+compares OpenAPI paths with `all_tools()` for every `/v1/research/*` path. Consequently neither
+the route alone nor the OpenAPI path/tool alone can be green: adding only the route fails the
+main.rs parity test, adding only the OpenAPI path fails both tests (route missing, tool missing),
+adding only the tool fails the mcp parity test (OpenAPI path missing). The guide slice must land
+as one PR. To hold the stated order, the `http` lane PR includes `src/main.rs` (route, handler,
+item 4) **plus** the companion edits `/v1/research/guide` in `src/docs.rs` and `ToolKind::Guide` /
+`research_guide` / count 56 in `src/mcp/**`; the `mcp` lane then rebases on that PR and builds
+item 6 plus the remaining schema updates on top (it must not re-add the guide). Equivalent
+alternative if `mcp` goes first: the `mcp` PR carries the guide route/handler in `src/main.rs`
+and the `http` lane rebases for item 4 — either way, record the split in the PR description.
+`core` and `extract` are independent (disjoint files) and can run in parallel; `http` and `mcp`
+are sequential because the guide slice touches both file sets; `docs` runs last (or in parallel,
+doc edits only).
 
 ## 4. Resolved ambiguities (non-contradicting clarifications)
 
@@ -602,3 +636,11 @@ so `core`/`extract`/`mcp` can proceed in parallel; `docs` runs last (or parallel
 10. **No schema component added for the guide:** the guide response is described inline in OpenAPI
     (`content: {application/json: {}}`), so the OpenAPI `components.schemas` count stays unchanged
     unless `mcp` lane adds one (then README count follows).
+11. **Guide slice atomicity:** both parity tests are bidirectional, so item 5's route, OpenAPI path
+    and MCP tool land in one PR (`http` lane carries the companion edits; see §3.5/§3.10).
+12. **`ref` tracking tradeoff:** `ref` stays in the tracking-parameter drop list per the contract
+    even though some sites use it as a meaningful identifier; the list lives in one constant
+    (`URL_TRACKING_PARAMS`) so it can be narrowed later.
+13. **Strict unknown-parameter behavior:** MCP schemas reject unknown arguments
+    (`additionalProperties: false` + `reject_unknown_keys`); HTTP JSON bodies use serde defaults
+    and ignore unknown fields. The guide states this accurately (no contract change).
