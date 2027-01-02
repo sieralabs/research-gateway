@@ -80,8 +80,110 @@ pub struct ToolSpec {
 #[serde(rename_all = "camelCase")]
 struct McpToolDef {
     name: &'static str,
-    description: &'static str,
+    title: String,
+    description: String,
     input_schema: Value,
+    annotations: ToolAnnotations,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolAnnotations {
+    read_only_hint: bool,
+    idempotent_hint: bool,
+    open_world_hint: bool,
+}
+
+/// Toolset profile selecting which tools `tools/list` advertises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Toolset {
+    /// All registered tools (default).
+    #[default]
+    Full,
+    /// Small-context profile with the 11 core tools only.
+    Core,
+}
+
+impl Toolset {
+    /// Parse `"core"` / `"full"` (case-insensitive) into a [`Toolset`];
+    /// anything else returns `None`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("core") {
+            Some(Self::Core)
+        } else if trimmed.eq_ignore_ascii_case("full") {
+            Some(Self::Full)
+        } else {
+            None
+        }
+    }
+
+    /// Read `GATEWAY_MCP_TOOLSET`; unset, empty, or invalid → [`Toolset::Full`].
+    pub fn from_env() -> Self {
+        Self::from_env_value(std::env::var("GATEWAY_MCP_TOOLSET").ok().as_deref())
+    }
+
+    /// Pure env-value parser used by [`Toolset::from_env`].
+    pub(crate) fn from_env_value(raw: Option<&str>) -> Self {
+        raw.and_then(Self::parse).unwrap_or(Self::Full)
+    }
+}
+
+/// The 11-tool small-context profile, in `tools/list` order.
+pub const CORE_TOOL_NAMES: &[&str] = &[
+    "research_guide",
+    "research_health",
+    "research_search",
+    "research_fetch",
+    "research_fetch_batch",
+    "research_batch",
+    "research_extract",
+    "research_history",
+    "research_evidence_create",
+    "research_evidence_search",
+    "research_summarize",
+];
+
+/// Whether `name` is part of the core toolset profile.
+#[allow(dead_code)]
+pub fn is_core_tool(name: &str) -> bool {
+    CORE_TOOL_NAMES.contains(&name)
+}
+
+/// Humanized display title for a tool name (`research_fetch_batch` → `"Fetch batch"`).
+fn tool_title(name: &str) -> String {
+    let stripped = name.strip_prefix("research_").unwrap_or(name);
+    let spaced = stripped.replace('_', " ");
+    let mut chars = spaced.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = String::with_capacity(spaced.len());
+            out.extend(first.to_uppercase());
+            for c in chars {
+                out.extend(c.to_lowercase());
+            }
+            out
+        }
+        None => String::new(),
+    }
+}
+
+/// Compact output shape hint appended to core tool descriptions.
+fn output_hint(kind: ToolKind) -> &'static str {
+    match kind {
+        ToolKind::Guide => " Output: {version, title, markdown}.",
+        ToolKind::Health => " Output: {status: \"ok\"} (no request_id).",
+        ToolKind::Search => " Output: {provider, results:[{url, title, snippet, published_at (string|null), acquired_at?, evidence_id?}], offset, limit, next_offset?, request_id}.",
+        ToolKind::Fetch => " Output: {provider, url, final_url?, title?, markdown, truncated, cached, links:[{url, text}]?, total_chars?, published_at?, status?, headers?, body?, offset, max_chars, next_offset?, hint?, evidence_id?, fetched_at, served_at, request_id}.",
+        ToolKind::FetchBatch => " Output: {provider, results:[{url, page?, error?}], request_id}.",
+        ToolKind::Batch => " Output: {results:[{index, kind, url?, query?, search?, page?, error?}], request_id}.",
+        ToolKind::Extract => " Output: {profile, ok, failed, profiles:[{profile_id, url, status, evidence_id?, error?, fields:[{name, value, empty, evidence_id?}]}], request_id}.",
+        ToolKind::History => " Output: {url, snapshots:[{timestamp, iso, url, status?, digest?, mime?, wayback_url}], total, truncated, nearest?, collapse, source, request_id}.",
+        ToolKind::EvidenceCreate => " Output: {id, request_id}.",
+        ToolKind::EvidenceSearch => " Output: {workspace, query, total, results:[{id, url, title?, snippet?, fetched_at, published_at?}], request_id}.",
+        ToolKind::Summarize => " Output: {ringkasan, evidence_ids, belum_diketahui, claims:[{text, evidence_id, quote?}], model, usage?, processed, skipped:[{evidence_id, reason}], request_id}.",
+        _ => "",
+    }
 }
 
 const TOOLS: &[ToolSpec] = &[
@@ -101,21 +203,21 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "research_search",
-        description: "Search the web via the gateway (POST /v1/research/search).",
+        description: "Search the web via the gateway (POST /v1/research/search). Results are de-duplicated by canonical URL and each result carries an evidence_id when its light-evidence save succeeds (absent if saving fails).",
         method: HttpMethod::Post,
         route_template: "/v1/research/search",
         kind: ToolKind::Search,
     },
     ToolSpec {
         name: "research_fetch",
-        description: "Fetch and extract a single web page as markdown or raw body (POST /v1/research/fetch).",
+        description: "Fetch and extract a single web page as markdown or raw body (POST /v1/research/fetch). Saves evidence (evidence_id); links default to 10; truncated pages return next_offset and hint.",
         method: HttpMethod::Post,
         route_template: "/v1/research/fetch",
         kind: ToolKind::Fetch,
     },
     ToolSpec {
         name: "research_fetch_batch",
-        description: "Fetch up to 10 URLs (20 with a provider key) in one call with per-URL cache reuse and errors (POST /v1/research/fetch/batch).",
+        description: "Fetch up to 10 URLs (20 with a provider key) in one call with per-URL cache reuse and errors (POST /v1/research/fetch/batch). Links default to 10.",
         method: HttpMethod::Post,
         route_template: "/v1/research/fetch/batch",
         kind: ToolKind::FetchBatch,
@@ -241,7 +343,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "research_extract",
-        description: "Extract typed competitor/project/company profiles from URLs (POST /v1/research/extract).",
+        description: "Extract typed fields from 1-10 URLs using a preset (hackathon, project, company, summary) or a custom JSON schema (POST /v1/research/extract).",
         method: HttpMethod::Post,
         route_template: "/v1/research/extract",
         kind: ToolKind::Extract,
@@ -490,19 +592,39 @@ pub fn find_tool(name: &str) -> Option<&'static ToolSpec> {
     TOOLS.iter().find(|t| t.name == name)
 }
 
-/// Build the JSON-serializable `tools/list` definitions for all registered tools.
-pub fn tool_definitions() -> Vec<Value> {
-    TOOLS
-        .iter()
+/// Build the JSON-serializable `tools/list` definitions for the given toolset.
+pub fn tool_definitions_for(toolset: Toolset) -> Vec<Value> {
+    let specs: Vec<&'static ToolSpec> = match toolset {
+        Toolset::Full => TOOLS.iter().collect(),
+        Toolset::Core => CORE_TOOL_NAMES
+            .iter()
+            .filter_map(|name| find_tool(name))
+            .collect(),
+    };
+    specs
+        .into_iter()
         .map(|spec| {
+            let read_only = matches!(spec.method, HttpMethod::Get);
             let def = McpToolDef {
                 name: spec.name,
-                description: spec.description,
+                title: tool_title(spec.name),
+                description: format!("{}{}", spec.description, output_hint(spec.kind)),
                 input_schema: schema_for(spec.kind),
+                annotations: ToolAnnotations {
+                    read_only_hint: read_only,
+                    idempotent_hint: read_only,
+                    open_world_hint: true,
+                },
             };
             serde_json::to_value(def).unwrap_or_else(|_| json!({}))
         })
         .collect()
+}
+
+/// Build the JSON-serializable `tools/list` definitions for all registered tools.
+#[allow(dead_code)]
+pub fn tool_definitions() -> Vec<Value> {
+    tool_definitions_for(Toolset::Full)
 }
 
 fn empty_object_schema() -> Value {
@@ -592,7 +714,7 @@ pub fn schema_for(kind: ToolKind) -> Value {
             "properties": {
                 "url": { "type": "string", "description": "Absolute http/https URL to fetch (required)." },
                 "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "Freshness bound in seconds; 0 forces a live fetch." },
-                "links": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "Maximum links to return (default 50, 0 for none)." },
+                "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 10, "description": "Maximum links to return (default 10, 0 for none; image/badge/asset links are filtered out and links are canonical-deduped)." },
                 "raw": { "type": "boolean", "description": "Return raw response body without markdown extraction." },
                 "offset": { "type": "integer", "minimum": 0, "description": "Zero-based character offset into fetched content." },
                 "max_chars": { "type": "integer", "minimum": 1, "description": "Characters to return in this window." }
@@ -605,7 +727,7 @@ pub fn schema_for(kind: ToolKind) -> Value {
             "properties": {
                 "urls": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 20, "description": "Absolute http/https URLs to fetch (required; max 10 without provider key, 20 with one)." },
                 "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "Freshness bound in seconds; 0 forces a live fetch." },
-                "links": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "Maximum links to return per page (default 50, 0 for none)." },
+                "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 10, "description": "Maximum links to return per page (default 10, 0 for none; image/badge/asset links are filtered out and links are canonical-deduped)." },
                 "offset": { "type": "integer", "minimum": 0, "description": "Shared zero-based character offset for every URL." },
                 "max_chars": { "type": "integer", "minimum": 1, "maximum": 500000, "description": "Shared character window for every URL." }
             },
@@ -625,7 +747,7 @@ pub fn schema_for(kind: ToolKind) -> Value {
                                 "properties": {
                                     "url": { "type": "string", "description": "Absolute http/https URL to fetch (required)." },
                                     "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400 },
-                                    "links": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                                    "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 10, "description": "Maximum links to return (default 10, 0 for none; image/badge/asset links are filtered out and links are canonical-deduped)." },
                                     "raw": { "type": "boolean" },
                                     "offset": { "type": "integer", "minimum": 0 },
                                     "max_chars": { "type": "integer", "minimum": 1 }
@@ -660,7 +782,7 @@ pub fn schema_for(kind: ToolKind) -> Value {
                 "urls": { "type": "array", "items": { "type": "string" }, "description": "Shorthand list of URLs to fetch." },
                 "queries": { "type": "array", "items": { "type": "string" }, "description": "Shorthand list of search queries." },
                 "max_age_s": { "type": "integer", "minimum": 0, "maximum": 86400 },
-                "links": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                "links": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 10, "description": "Maximum links to return (default 10, 0 for none; image/badge/asset links are filtered out and links are canonical-deduped)." },
                 "raw": { "type": "boolean" },
                 "offset": { "type": "integer", "minimum": 0 },
                 "max_chars": { "type": "integer", "minimum": 1 }
@@ -790,7 +912,7 @@ pub fn schema_for(kind: ToolKind) -> Value {
             "type": "object",
             "properties": {
                 "urls": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "URLs to profile (required)." },
-                "profile": { "type": "string", "enum": ["hackathon", "project", "company", "custom"], "description": "Extraction preset or 'custom'." },
+                "profile": { "type": "string", "enum": ["hackathon", "project", "company", "summary", "custom"], "description": "Extraction preset ('hackathon', 'project', 'company', 'summary') or 'custom' (with schema)." },
                 "schema": { "type": "object", "description": "Custom JSON schema (used when profile is 'custom')." }
             },
             "required": ["urls"],

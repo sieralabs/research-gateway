@@ -8,9 +8,9 @@
 
 use super::{
     format_gateway_json_value, format_gateway_response, initialize_result_for, jsonrpc_error,
-    jsonrpc_ok_resp, prepare_tool_call, redact_json_value, redact_secrets, tool_definitions,
-    tool_error_result, validate_envelope, EnvelopeOutcome, HttpMethod, JSONRPC_INVALID_REQUEST,
-    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
+    jsonrpc_ok_resp, prepare_tool_call, redact_json_value, redact_secrets, tool_definitions_for,
+    tool_error_result, validate_envelope, EnvelopeOutcome, HttpMethod, Toolset,
+    JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
 };
 use axum::{
     body::Body,
@@ -75,6 +75,19 @@ fn extract_header_protocol_version(headers: &HeaderMap) -> Result<Option<&'stati
     resolve_supported_protocol_version(s).map(Some).ok_or(())
 }
 
+/// Parse `toolset=core|full` from the request query string. Unknown values or a
+/// missing parameter return `None` so the caller can fall back to the env default.
+fn toolset_from_query(query: Option<&str>) -> Option<Toolset> {
+    let query = query?;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == "toolset" {
+            return Toolset::parse(value);
+        }
+    }
+    None
+}
+
 fn extract_forwarded_auth(headers: &HeaderMap) -> ForwardedAuth {
     let mut secrets = Vec::new();
 
@@ -127,6 +140,7 @@ fn jsonrpc_http_response(
 
 /// Axum handler for `POST /mcp` implementing stateless Streamable HTTP MCP.
 pub async fn handle_mcp(Extension(state): Extension<Arc<McpHttpState>>, req: Request) -> Response {
+    let query_toolset = toolset_from_query(req.uri().query());
     let header_version = extract_header_protocol_version(req.headers());
     let fallback_version = header_version
         .as_ref()
@@ -214,7 +228,9 @@ pub async fn handle_mcp(Extension(state): Extension<Arc<McpHttpState>>, req: Req
                 );
             };
             let resp_ver = opt_ver.unwrap_or(DEFAULT_HTTP_PROTOCOL_VERSION);
-            let resp = dispatch_http_request(&state, &auth, id, &method, params.as_ref()).await;
+            let toolset = query_toolset.unwrap_or_else(Toolset::from_env);
+            let resp =
+                dispatch_http_request(&state, &auth, toolset, id, &method, params.as_ref()).await;
             jsonrpc_http_response(StatusCode::OK, resp_ver, resp)
         }
     }
@@ -223,6 +239,7 @@ pub async fn handle_mcp(Extension(state): Extension<Arc<McpHttpState>>, req: Req
 async fn dispatch_http_request(
     state: &McpHttpState,
     auth: &ForwardedAuth,
+    toolset: Toolset,
     req_id: Value,
     method: &str,
     params: Option<&Value>,
@@ -232,7 +249,7 @@ async fn dispatch_http_request(
         "tools/list" => jsonrpc_ok_resp(
             req_id,
             json!({
-                "tools": tool_definitions()
+                "tools": tool_definitions_for(toolset)
             }),
         ),
         "tools/call" => {
@@ -897,6 +914,98 @@ mod tests {
             assert_eq!(item["page"]["evidence_id"], json!(expected_ev));
             assert_eq!(item["page"]["next_offset"], json!(expected_next));
         }
+    }
+
+    #[test]
+    fn toolset_from_query_parses_core_and_full() {
+        assert_eq!(
+            toolset_from_query(Some("toolset=core")),
+            Some(Toolset::Core)
+        );
+        assert_eq!(
+            toolset_from_query(Some("toolset=full")),
+            Some(Toolset::Full)
+        );
+        assert_eq!(
+            toolset_from_query(Some("toolset=CORE")),
+            Some(Toolset::Core)
+        );
+        assert_eq!(
+            toolset_from_query(Some("foo=bar&toolset=core")),
+            Some(Toolset::Core)
+        );
+        assert_eq!(toolset_from_query(Some("toolset=bogus")), None);
+        assert_eq!(toolset_from_query(Some("toolset=")), None);
+        assert_eq!(toolset_from_query(Some("other=core")), None);
+        assert_eq!(toolset_from_query(None), None);
+    }
+
+    async fn send_mcp(app: &Router, uri: &str, payload: Value) -> Value {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, "Bearer test-key-123")
+            .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_mcp_toolset_query_filters_tools_list_but_not_tools_call() {
+        let internal = Router::new().route(
+            "/v1/research/metrics",
+            get(|| async { Json(json!({ "ok": true })) }),
+        );
+        let app = Router::new()
+            .route("/mcp", post(handle_mcp))
+            .layer(Extension(Arc::new(McpHttpState::new(internal))));
+
+        let list_payload = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+
+        // ?toolset=core advertises exactly the 11 core tools in order.
+        let core_resp = send_mcp(&app, "/mcp?toolset=core", list_payload.clone()).await;
+        let core_tools = core_resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(core_tools.len(), 11);
+        let core_names: Vec<&str> = core_tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(core_names, crate::mcp::CORE_TOOL_NAMES);
+
+        // ?toolset=full and default expose all 56 tools.
+        let full_resp = send_mcp(&app, "/mcp?toolset=full", list_payload.clone()).await;
+        assert_eq!(full_resp["result"]["tools"].as_array().unwrap().len(), 56);
+        let default_resp = send_mcp(&app, "/mcp", list_payload.clone()).await;
+        assert_eq!(
+            default_resp["result"]["tools"].as_array().unwrap().len(),
+            tool_definitions_for(Toolset::from_env()).len()
+        );
+        // Unknown toolset value falls back to the env default (Full when unset).
+        let invalid_resp = send_mcp(&app, "/mcp?toolset=bogus", list_payload).await;
+        assert_eq!(
+            invalid_resp["result"]["tools"].as_array().unwrap().len(),
+            tool_definitions_for(Toolset::from_env()).len()
+        );
+
+        // tools/call is never filtered: non-core tool still works under ?toolset=core.
+        let call_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "research_metrics" }
+        });
+        let call_resp = send_mcp(&app, "/mcp?toolset=core", call_payload).await;
+        assert_eq!(call_resp["result"]["isError"], json!(false));
+        let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("\"ok\": true"), "unexpected text: {}", text);
     }
 
     #[tokio::test]

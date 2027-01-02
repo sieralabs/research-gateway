@@ -19,7 +19,10 @@ pub use dispatch::{
     url_encode, GatewayRequest, HttpMethod, HOSTED_GATEWAY_URL, REQUEST_TIMEOUT,
 };
 #[allow(unused_imports)]
-pub use tools::{all_tools, find_tool, schema_for, tool_definitions, ToolKind, ToolSpec};
+pub use tools::{
+    all_tools, find_tool, is_core_tool, schema_for, tool_definitions, tool_definitions_for,
+    ToolKind, ToolSpec, Toolset, CORE_TOOL_NAMES,
+};
 
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -396,7 +399,7 @@ impl McpServer {
             "tools/list" => jsonrpc_ok_resp(
                 req_id,
                 json!({
-                    "tools": tool_definitions()
+                    "tools": tool_definitions_for(Toolset::from_env())
                 }),
             ),
             "tools/call" => self.handle_tools_call(req_id, params).await,
